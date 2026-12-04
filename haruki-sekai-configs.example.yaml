@@ -203,6 +203,15 @@ servers:
     master_aes_key_hex: ""
     master_aes_iv_hex: ""
     account_dir: ""
+    # TW/KR/CN default to account_provider: { kind: local }, using account_dir.
+    # Runtime credentials stay in memory. External mode skips account file sync.
+    # Set account_provider on a standby that also reads the external service.
+    # account_provider:
+    #   kind: external
+    #   base_url: "http://<provider-tailnet-host>:8088"
+    #   group: "sekai-api"
+    #   token_env: "NUVERSE_PROVIDER_PROJECT_TOKEN"
+    #   account_keys: ["tw-account-key"]
     master_dir: ""
     version_path: ""
     nuverse_master_data_url: ""
@@ -222,6 +231,12 @@ servers:
     master_aes_key_hex: "" # optional pair; otherwise uses the game API cipher
     master_aes_iv_hex: ""
     account_dir: ""
+    # account_provider:
+    #   kind: external
+    #   base_url: "http://<provider-tailnet-host>:8088"
+    #   group: "sekai-api"
+    #   token_env: "NUVERSE_PROVIDER_PROJECT_TOKEN"
+    #   account_keys: ["kr-account-key"]
     master_dir: ""
     version_path: ""
     nuverse_master_data_url: ""
@@ -311,6 +326,12 @@ servers:
     aes_key_hex: ""
     aes_iv_hex: ""
     account_dir: ""
+    # account_provider:
+    #   kind: external
+    #   base_url: "http://<provider-tailnet-host>:8088"
+    #   group: "sekai-api"
+    #   token_env: "NUVERSE_PROVIDER_CN_PROJECT_TOKEN" # requires a CN read grant
+    #   account_keys: ["cn-account-key"]
     master_dir: ""
     version_path: ""
     nuverse_master_data_url: ""

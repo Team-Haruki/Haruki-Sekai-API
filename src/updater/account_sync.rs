@@ -14,7 +14,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::client::SekaiClient;
-use crate::config::{AccountSyncPeer, Config, ServerRegion};
+use crate::config::{AccountProviderConfig, AccountSyncPeer, Config, ServerRegion};
 use crate::error::AppError;
 use crate::upstream::{AccountPushRequest, InternalApiResponse};
 
@@ -43,6 +43,10 @@ pub fn start(
             continue;
         }
         let tag = region.as_str().to_uppercase();
+        if matches!(server.account_provider, AccountProviderConfig::External(_)) {
+            warn!("{} account sync peers ignored for external accounts", tag);
+            continue;
+        }
         if sync.receive {
             warn!(
                 "{} account_sync.peers ignored: this node receives the region's accounts",

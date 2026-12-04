@@ -276,10 +276,10 @@ pub async fn post_login_probe(
     let _api_guard = session.lock_api().await;
     // Mirror the master updater's own login recovery: a 426 means the version
     // file moved on, so refresh it and retry once.
-    let login = match client.login(&session).await {
+    let login = match client.login_locked(&session).await {
         Ok(r) => Ok(r),
         Err(AppError::UpgradeRequired) => match client.refresh_version().await {
-            Ok(()) => client.login(&session).await,
+            Ok(()) => client.login_locked(&session).await,
             Err(e) => Err(e),
         },
         Err(e) => Err(e),

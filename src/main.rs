@@ -216,9 +216,9 @@ async fn collect_initialized_clients(
     for result in results {
         match result {
             Ok(Ok((region, client))) => {
-                if let Err(e) = client.clone().start_file_watcher() {
+                if let Err(e) = client.clone().start_account_updates() {
                     warn!(
-                        "Failed to start file watcher for {}: {}",
+                        "Failed to start account updates for {}: {}",
                         region.as_str(),
                         e
                     );

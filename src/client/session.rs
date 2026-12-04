@@ -4,10 +4,16 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use super::account::{AccountType, SekaiAccount};
+use super::account_provider::ProviderAccount;
+
+enum SessionAccount {
+    Local(Mutex<AccountType>),
+    Provider(ProviderAccount),
+}
 
 #[derive(Clone)]
 pub struct AccountSession {
-    pub account: Arc<Mutex<AccountType>>,
+    account: Arc<SessionAccount>,
     pub session_token: Arc<Mutex<Option<String>>>,
     api_lock: Arc<tokio::sync::Mutex<()>>,
     login_lock: Arc<tokio::sync::Mutex<()>>,
@@ -21,8 +27,21 @@ pub struct AccountSession {
 
 impl AccountSession {
     pub fn new(account: AccountType) -> Self {
+        Self::from_account(SessionAccount::Local(Mutex::new(account)))
+    }
+
+    pub(super) fn from_provider(key: String) -> Self {
+        let session = Self::from_account(SessionAccount::Provider(ProviderAccount {
+            key,
+            state: Mutex::default(),
+        }));
+        session.invalidate();
+        session
+    }
+
+    fn from_account(account: SessionAccount) -> Self {
         Self {
-            account: Arc::new(Mutex::new(account)),
+            account: Arc::new(account),
             session_token: Arc::new(Mutex::new(None)),
             api_lock: Arc::new(tokio::sync::Mutex::new(())),
             login_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -60,11 +79,33 @@ impl AccountSession {
     }
 
     pub fn user_id(&self) -> String {
-        self.account.lock().user_id().to_string()
+        match self.account.as_ref() {
+            SessionAccount::Local(account) => account.lock().user_id().to_string(),
+            SessionAccount::Provider(account) => account
+                .state
+                .lock()
+                .credential()
+                .map(|credential| credential.account.user_id.clone())
+                .unwrap_or_default(),
+        }
     }
 
     pub fn set_user_id(&self, user_id: String) {
-        self.account.lock().set_user_id(user_id);
+        if let SessionAccount::Local(account) = self.account.as_ref() {
+            account.lock().set_user_id(user_id);
+        }
+    }
+
+    pub(super) fn provider(&self) -> Option<&ProviderAccount> {
+        match self.account.as_ref() {
+            SessionAccount::Provider(account) => Some(account),
+            SessionAccount::Local(_) => None,
+        }
+    }
+
+    pub(super) fn is_usable(&self, now: i64) -> bool {
+        self.provider()
+            .is_none_or(|account| account.state.lock().usable(now))
     }
 
     pub async fn lock_api(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -97,7 +138,16 @@ impl AccountSession {
     }
 
     pub fn dump_account(&self) -> Result<Vec<u8>, crate::error::AppError> {
-        self.account.lock().dump()
+        match self.account.as_ref() {
+            SessionAccount::Local(account) => account.lock().dump(),
+            SessionAccount::Provider(account) => account
+                .state
+                .lock()
+                .credential()
+                .ok_or(crate::error::AppError::NoAccountError)?
+                .account
+                .dump(),
+        }
     }
 }
 
