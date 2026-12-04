@@ -685,18 +685,21 @@ impl SekaiClient {
         if self.account_provider.is_none() {
             return self.start_file_watcher();
         }
-        let client = Arc::downgrade(&self);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(POLL_INTERVAL).await;
-                let Some(client) = client.upgrade() else {
-                    break;
-                };
-                if let Err(error) = client.reload_accounts().await {
-                    warn!(region = %client.region.as_str().to_uppercase(), %error, "Account reload failed");
+        for session in self.sessions.read().iter() {
+            let session = Arc::clone(session);
+            let client = Arc::downgrade(&self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    let Some(client) = client.upgrade() else {
+                        break;
+                    };
+                    if let Some(provider) = &client.account_provider {
+                        client.poll_provider_account(provider, &session).await;
+                    }
                 }
-            }
-        });
+            });
+        }
         Ok(())
     }
 
@@ -890,11 +893,12 @@ impl SekaiClient {
         if !session.needs_login_on(self.egress.epoch()) {
             return Ok(());
         }
-        let _guard = session.lock_login().await;
+        let _login_guard = session.lock_login().await;
+        let _api_guard = session.lock_api().await;
         if !session.needs_login_on(self.egress.epoch()) {
             return Ok(());
         }
-        self.login(session).await.map(|_| ()).map_err(|e| {
+        self.login_locked(session).await.map(|_| ()).map_err(|e| {
             error!(
                 "{} Login before first use failed: {}",
                 self.region.as_str().to_uppercase(),
@@ -907,10 +911,10 @@ impl SekaiClient {
     fn prepare_request(
         &self,
         http: &Client,
-        session: &AccountSession,
         method: reqwest::Method,
         url: &str,
         device_id: Option<&str>,
+        session_token: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let mut req = http.request(method, url);
         let headers = self.headers.lock();
@@ -924,7 +928,7 @@ impl SekaiClient {
         if let Some(device_id) = device_id {
             req = req.header("device_id", device_id);
         }
-        if let Some(ref token) = session.get_session_token() {
+        if let Some(token) = session_token {
             req = req.header("X-Session-Token", token);
         }
         req = req.header("X-Request-Id", Uuid::new_v4().to_string());
@@ -1006,8 +1010,11 @@ impl SekaiClient {
             self.ensure_logged_in(session).await?;
             session.lock_api().await
         };
-        let sent = self.sent(session);
         let (epoch, http) = self.egress.active();
+        let sent = self.sent(session);
+        if session.provider().is_some() && (session.needs_login_on(epoch) || sent.token.is_none()) {
+            return Err(AppError::SessionError);
+        }
         let user_id = session.user_id();
         let url = format!("{}/api{}", self.config.api_url, path).replace("{userId}", &user_id);
         info!("Account #{} {} {}", user_id, method, path);
@@ -1028,7 +1035,13 @@ impl SekaiClient {
         let mut last_error = None;
         for attempt in 1..=max_attempts {
             let request = Self::build_api_request(
-                self.prepare_request(&http, session, method.clone(), &url, device_id),
+                self.prepare_request(
+                    &http,
+                    method.clone(),
+                    &url,
+                    device_id,
+                    sent.token.as_deref(),
+                ),
                 params,
                 packed.as_ref(),
                 request_timeout,
@@ -1246,7 +1259,12 @@ impl SekaiClient {
     ) -> Result<LoginResponse, AppError> {
         self.egress.check_gate()?;
         let (epoch, http) = self.egress.active();
-        let mut result = self.login_via(session, &http, None).await;
+        let mut result = match self.login_via(session, &http, None).await {
+            Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
+                self.retry_provider_login(session, &http, error).await
+            }
+            result => result,
+        };
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
             result = self.login_via(session, &http, None).await;
         }
@@ -1262,24 +1280,37 @@ impl SekaiClient {
             // Maintenance and cookie expiry are not the route's doing.
             Err(e @ (AppError::UnderMaintenance | AppError::CookieExpired)) => return Err(e),
             Err(e @ AppError::NoAccountError) => return Err(e),
-            Err(e @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
-                return Err(e);
-            }
             Err(e) => e,
         };
-        let Some(evaluation) = self.egress.note_failure(
-            epoch,
-            FailureKind::Login,
-            session.key(),
-            &error,
-            self.session_count(),
-        ) else {
+        let ambiguous_provider_rejection =
+            session.provider().is_some() && matches!(error, AppError::InvalidHttpStatus(403 | 500));
+        if ambiguous_provider_rejection && self.egress.len() == 1 {
+            self.defer_provider_login(session, &error);
+            return Err(error);
+        }
+        let failure = if ambiguous_provider_rejection {
+            FailureKind::ProviderLogin
+        } else {
+            FailureKind::Login
+        };
+        let Some(evaluation) =
+            self.egress
+                .note_failure(epoch, failure, session.key(), &error, self.session_count())
+        else {
+            if ambiguous_provider_rejection && epoch == self.egress.epoch() {
+                self.defer_provider_login(session, &error);
+            }
             return Err(error);
         };
         match self.probe_standbys(session, evaluation, &error).await {
             Ok(login) => Ok(login),
             Err(evaluation) => {
-                if matches!(error, AppError::NetworkError(_)) {
+                if ambiguous_provider_rejection {
+                    evaluation.rest();
+                    if epoch == self.egress.epoch() {
+                        self.defer_provider_login(session, &error);
+                    }
+                } else if matches!(error, AppError::NetworkError(_)) {
                     // The login never reached the game, so there is no
                     // verdict to act on and no login load to shed. Closing
                     // the gate would only keep the region down after the
@@ -1421,12 +1452,12 @@ impl SekaiClient {
         http: &Client,
         timeout: Option<Duration>,
     ) -> Result<LoginResponse, AppError> {
-        let (Some(provider), Some(account)) = (&self.account_provider, session.provider()) else {
+        let Some(account) = session.provider() else {
             return self
                 .send_login(session, http, timeout, &session.dump_account()?, None)
                 .await;
         };
-        let current = {
+        let credential = {
             let state = account.state.lock();
             state
                 .credential()
@@ -1434,44 +1465,56 @@ impl SekaiClient {
                 .cloned()
                 .ok_or(AppError::NoAccountError)?
         };
-        let first = self
-            .login_with_provider_credential(session, http, timeout, &current)
-            .await;
-        if !matches!(first, Err(AppError::InvalidHttpStatus(403 | 500))) {
-            return first;
-        }
+        self.login_with_provider_credential(session, http, timeout, &credential)
+            .await
+    }
 
-        // These statuses are ambiguous. Re-read the pinned account and only
-        // retry immediately if the Provider already has a different token.
-        let replacement = match provider.fetch(&account.key).await {
-            Ok(credential) => {
-                let mut state = account.state.lock();
-                if state.replace(credential) {
-                    session.invalidate();
-                }
-                state
-                    .credential()
-                    .filter(|credential| credential.fingerprint != current.fingerprint)
-                    .cloned()
-            }
+    async fn retry_provider_login(
+        &self,
+        session: &AccountSession,
+        http: &Client,
+        original: AppError,
+    ) -> Result<LoginResponse, AppError> {
+        let (Some(provider), Some(account)) = (&self.account_provider, session.provider()) else {
+            return Err(original);
+        };
+        // Re-read the pinned account before retrying the original route. The
+        // old fingerprint may still be accepted through another game route.
+        let incoming = match provider.fetch(&account.key).await {
+            Ok(credential) => credential,
             Err(error) => {
                 warn!(region = %self.region.as_str().to_uppercase(), %error, "Provider account recovery read failed");
-                None
+                return Err(original);
             }
         };
-        let result = match replacement {
-            Some(credential) => {
-                self.login_with_provider_credential(session, http, timeout, &credential)
-                    .await
+        let replacement = {
+            let mut state = account.state.lock();
+            let previous = state
+                .credential()
+                .cloned()
+                .ok_or(AppError::NoAccountError)?;
+            if state.replace(incoming) {
+                session.invalidate();
             }
-            None => first,
+            let current = state
+                .credential()
+                .cloned()
+                .ok_or(AppError::NoAccountError)?;
+            if current.fingerprint == previous.fingerprint {
+                return Err(original);
+            }
+            current
         };
-        if let Err(AppError::InvalidHttpStatus(status @ (403 | 500))) = &result {
+        self.login_with_provider_credential(session, http, None, &replacement)
+            .await
+    }
+
+    fn defer_provider_login(&self, session: &AccountSession, error: &AppError) {
+        if let Some(account) = session.provider() {
             account.state.lock().defer_login();
             session.invalidate();
-            warn!(region = %self.region.as_str().to_uppercase(), %status, "Provider account login deferred");
+            warn!(region = %self.region.as_str().to_uppercase(), %error, "Provider account login deferred");
         }
-        result
     }
 
     async fn login_with_provider_credential(
@@ -1511,7 +1554,8 @@ impl SekaiClient {
             let url = format!("{}/api/user/auth", self.config.api_url);
             (url, reqwest::Method::POST)
         };
-        let mut req = self.prepare_request(http, session, method, &url, device_id);
+        let token = session.get_session_token();
+        let mut req = self.prepare_request(http, method, &url, device_id, token.as_deref());
         if let Some(timeout) = timeout {
             req = req.timeout(timeout);
         }
@@ -1601,7 +1645,8 @@ impl SekaiClient {
             self.config.api_url,
             session.user_id()
         );
-        let (_, http) = self.egress.active();
+        let (epoch, http) = self.egress.active();
+        let token = session.get_session_token();
         let mut req = http.post(&url);
         let metadata_headers: Vec<(String, String)> = {
             let headers = self.headers.lock();
@@ -1622,6 +1667,9 @@ impl SekaiClient {
             }
         }
         if let Some(account) = session.provider() {
+            if session.needs_login_on(epoch) || token.is_none() {
+                return Err(AppError::SessionError);
+            }
             let credential = account
                 .state
                 .lock()
@@ -1630,7 +1678,7 @@ impl SekaiClient {
                 .ok_or(AppError::NoAccountError)?;
             req = req.header("device_id", credential.device_id.as_str());
         }
-        if let Some(token) = session.get_session_token() {
+        if let Some(token) = token {
             req = req.header("X-Session-Token", token);
         }
         req = req.header("X-Request-Id", Uuid::new_v4().to_string());
@@ -1747,7 +1795,8 @@ impl SekaiClient {
         session: &AccountSession,
         sent: &Sent,
     ) -> Result<bool, AppError> {
-        let _guard = session.lock_login().await;
+        let _login_guard = session.lock_login().await;
+        let _api_guard = session.lock_api().await;
         if session.get_session_token() != sent.token {
             return Ok(false);
         }
@@ -1755,7 +1804,7 @@ impl SekaiClient {
             "{} Session expired, re-logging in...",
             self.region.as_str().to_uppercase()
         );
-        self.login(session).await.map(|_| true).map_err(|e| {
+        self.login_locked(session).await.map(|_| true).map_err(|e| {
             error!(
                 "{} Re-login failed: {}",
                 self.region.as_str().to_uppercase(),
@@ -1792,17 +1841,21 @@ impl SekaiClient {
         sent: &Sent,
     ) -> Result<bool, AppError> {
         let _guard = session.lock_login().await;
-        if self.data_version_header() != sent.data_version
-            || session.get_session_token() != sent.token
-        {
-            return Ok(false);
-        }
-        warn!(
-            "{} Server upgrade required, refreshing version and re-logging in...",
-            self.region.as_str().to_uppercase()
-        );
-        self.refresh_version().await?;
-        match self.login(session).await {
+        let login = {
+            let _api_guard = session.lock_api().await;
+            if self.data_version_header() != sent.data_version
+                || session.get_session_token() != sent.token
+            {
+                return Ok(false);
+            }
+            warn!(
+                "{} Server upgrade required, refreshing version and re-logging in...",
+                self.region.as_str().to_uppercase()
+            );
+            self.refresh_version().await?;
+            self.login_locked(session).await
+        };
+        match login {
             Ok(login) => self.adopt_login_versions(session, login).await,
             // With the gate closed the login was not attempted, so waiting
             // for an app version update here would only stall the request.
@@ -2022,20 +2075,24 @@ impl SekaiClient {
         sent: &Sent,
     ) -> Result<bool, AppError> {
         let _guard = session.lock_login().await;
-        if session.get_session_token() != sent.token
-            || (refresh_version && self.data_version_header() != sent.data_version)
-        {
-            return Ok(false);
-        }
-        warn!(
-            "{} Raw game GET hit {} — recovering session...",
-            self.region.as_str().to_uppercase(),
-            status
-        );
-        if refresh_version {
-            self.refresh_version().await?;
-        }
-        match self.login(session).await {
+        let login = {
+            let _api_guard = session.lock_api().await;
+            if session.get_session_token() != sent.token
+                || (refresh_version && self.data_version_header() != sent.data_version)
+            {
+                return Ok(false);
+            }
+            warn!(
+                "{} Raw game GET hit {} — recovering session...",
+                self.region.as_str().to_uppercase(),
+                status
+            );
+            if refresh_version {
+                self.refresh_version().await?;
+            }
+            self.login_locked(session).await
+        };
+        match login {
             Ok(login) => {
                 if refresh_version {
                     self.adopt_login_versions(session, login).await;
@@ -2063,7 +2120,14 @@ impl SekaiClient {
         let path_clean = relative_path.trim_start_matches('/');
         let image_url = format!("{}/{}", self.config.api_url, path_clean);
         let (_, http) = self.egress.active();
-        let req = self.prepare_request(&http, &session, reqwest::Method::GET, &image_url, None);
+        let token = session.get_session_token();
+        let req = self.prepare_request(
+            &http,
+            reqwest::Method::GET,
+            &image_url,
+            None,
+            token.as_deref(),
+        );
         let resp = req
             .send()
             .await
@@ -2615,7 +2679,7 @@ mod tests {
             make_provider_client(ServerRegion::Tw, &game_url, &provider_url, &["one", "two"]).await;
         let old = provider_response(ServerRegion::Tw, "one", 1, 101, 10);
         let new = provider_response(ServerRegion::Tw, "one", 1, 111, 11);
-        let other = provider_response(ServerRegion::Tw, "two", 2, 202, 10);
+        let mut other = provider_response(ServerRegion::Tw, "two", 2, 202, 10);
         for (view, device) in [(&old, "101"), (&new, "111"), (&other, "202")] {
             game.replies.lock().insert(
                 view["access_token"].as_str().unwrap().to_string(),
@@ -2631,7 +2695,7 @@ mod tests {
         assert!(client.get_session().is_none());
         provider.accounts.lock().extend([
             ("one".into(), (StatusCode::OK, old.clone())),
-            ("two".into(), (StatusCode::OK, other)),
+            ("two".into(), (StatusCode::OK, other.clone())),
         ]);
         client.reload_accounts().await.unwrap();
         let mut sessions = [client.get_session().unwrap(), client.get_session().unwrap()];
@@ -2651,10 +2715,11 @@ mod tests {
             .lock()
             .insert("one".into(), (StatusCode::OK, old));
         client.reload_accounts().await.unwrap();
+        other["available"] = json!(false);
         provider
             .accounts
             .lock()
-            .insert("two".into(), (StatusCode::NOT_FOUND, JsonValue::Null));
+            .insert("two".into(), (StatusCode::OK, other));
         client.reload_accounts().await.unwrap();
         assert!(Arc::ptr_eq(&client.get_session().unwrap(), &one));
         assert!(two.get_session_token().is_none());
@@ -2682,7 +2747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_login_retries_only_a_different_fingerprint_and_quarantines_403_500() {
+    async fn provider_login_retries_only_a_different_fingerprint_and_backs_off_403_500() {
         let provider = ProviderStub::default();
         let game = GameLoginStub::default();
         let refresh_calls = Arc::new(AtomicUsize::new(0));
@@ -2757,6 +2822,82 @@ mod tests {
         );
         provider_task.abort();
         game_task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_login_tries_standby_and_a_rejected_probe_preserves_that_session() {
+        let region = ServerRegion::Kr;
+        let provider = ProviderStub::default();
+        let primary = GameLoginStub::default();
+        let standby = GameLoginStub::default();
+        let view = provider_response(region, "one", 1, 101, 10);
+        let token = view["access_token"].as_str().unwrap();
+        primary
+            .replies
+            .lock()
+            .insert(token.into(), ("101", StatusCode::FORBIDDEN));
+        standby
+            .replies
+            .lock()
+            .insert(token.into(), ("101", StatusCode::OK));
+        provider
+            .accounts
+            .lock()
+            .insert("one".into(), (StatusCode::OK, view));
+        let (provider_url, provider_task) = spawn_app(
+            Router::new()
+                .route("/v1/account", axum::routing::get(provider_stub))
+                .with_state(provider.clone()),
+        )
+        .await;
+        let (primary_url, primary_task) = spawn_app(
+            Router::new()
+                .route("/api/user/auth", axum::routing::post(game_login_stub))
+                .with_state(primary.clone()),
+        )
+        .await;
+        let (standby_url, standby_task) = spawn_app(
+            Router::new()
+                .route("/api/user/auth", axum::routing::post(game_login_stub))
+                .with_state(standby.clone()),
+        )
+        .await;
+        let (mut client, root) =
+            make_provider_client(region, "http://game.test", &provider_url, &["one"]).await;
+        let primary_http = SekaiClient::build_egress_http_client(&primary_url).unwrap();
+        client.egress = EgressPool::new(
+            region,
+            vec![
+                EgressRoute {
+                    name: "primary".into(),
+                    client: primary_http.clone(),
+                },
+                EgressRoute {
+                    name: "standby".into(),
+                    client: SekaiClient::build_egress_http_client(&standby_url).unwrap(),
+                },
+            ],
+            crate::config::EgressFailback::Auto,
+        );
+        client.init().await.unwrap();
+        let session = client.get_session().unwrap();
+        client.login(&session).await.unwrap();
+        assert_eq!(client.egress.active_name(), "standby");
+        assert_eq!(primary.logins.lock().len(), 1);
+        assert_eq!(standby.logins.lock().len(), 1);
+        assert_eq!(session.get_session_token().as_deref(), Some("game-session"));
+
+        let _guard = session.lock_api().await;
+        let probe = client.login_via(&session, &primary_http, None).await;
+        assert!(matches!(probe, Err(AppError::InvalidHttpStatus(403))));
+        assert_eq!(session.get_session_token().as_deref(), Some("game-session"));
+        assert!(!session.needs_login_on(client.egress.epoch()));
+        assert_eq!(client.session_count(), 1);
+        assert_eq!(provider.reads.lock().len(), 2);
+        provider_task.abort();
+        primary_task.abort();
+        standby_task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 

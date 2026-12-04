@@ -30,7 +30,11 @@ impl AccountProvider {
         config: &ExternalAccountProviderConfig,
     ) -> Result<Self, AppError> {
         let token = std::env::var(&config.token_env).map_err(|_| {
-            AppError::Internal("Missing Provider project token environment variable".into())
+            AppError::Internal(format!(
+                "{} Provider project token environment variable {} is unavailable",
+                region.as_str().to_uppercase(),
+                config.token_env
+            ))
         })?;
         Self::with_token(region, config, &token)
     }
@@ -118,13 +122,18 @@ impl AccountProvider {
             .json()
             .await
             .map_err(|_| AppError::UpstreamData("Invalid Provider account response".into()))?;
-        if view.region != self.region
-            || view.group_name != self.group
-            || view.account_key != key
-            || !view.available
+        if view.region != self.region || view.group_name != self.group || view.account_key != key {
+            return Err(AppError::UpstreamData(
+                "Provider returned an unexpected account".into(),
+            ));
+        }
+        if !view.available
             || view.access_token_invalid
             || view.access_token_exp <= chrono::Utc::now().timestamp()
-            || view.access_token_sha256.len() != 64
+        {
+            return Ok(None);
+        }
+        if view.access_token_sha256.len() != 64
             || !view
                 .access_token_sha256
                 .bytes()
@@ -199,7 +208,6 @@ impl ProviderAccountState {
     /// Apply a keyed read while holding the session's API lock. Returns whether
     /// the existing rolling game session must be discarded.
     pub(super) fn replace(&mut self, credential: Option<Arc<ProviderCredential>>) -> bool {
-        self.revision += 1;
         let current = self.credential.as_ref();
         if let (Some(current), Some(next)) = (current, credential.as_ref()) {
             if next.last_modified < current.last_modified
@@ -210,6 +218,7 @@ impl ProviderAccountState {
                 return false;
             }
         }
+        self.revision += 1;
         if current.map(|c| &c.fingerprint) != credential.as_ref().map(|c| &c.fingerprint) {
             self.retry_after = None;
         }

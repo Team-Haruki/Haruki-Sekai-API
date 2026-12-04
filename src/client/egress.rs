@@ -52,6 +52,9 @@ const FAILBACK_BACKOFF_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 pub enum FailureKind {
     /// A login attempt failed (any error but maintenance/cookies).
     Login,
+    /// A Provider credential was rejected on this route after a keyed read.
+    /// Probe another route promptly before treating the account as unavailable.
+    ProviderLogin,
     /// A game call got no HTTP response at all.
     Call,
 }
@@ -433,6 +436,7 @@ impl EgressPool {
                 let needed = if state.gate.is_some() { (1, 1) } else { normal };
                 (state.streak, state.accounts.len(), needed)
             }
+            FailureKind::ProviderLogin => (1, 1, (1, 1)),
             FailureKind::Call => {
                 state.call_streak += 1;
                 state.call_accounts.insert(account);
