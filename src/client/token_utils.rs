@@ -19,6 +19,9 @@ struct JwtPayload {
 #[derive(Deserialize)]
 struct NuverseTokenPayload {
     sdk_open_id: Option<String>,
+    // Decode the device claim separately to preserve legacy user ID extraction
+    // even for local account files with unexpected device claim types.
+    device_id: Option<serde_json::Value>,
 }
 
 pub fn extract_user_id_from_jwt(token: &str) -> Result<String, AppError> {
@@ -40,8 +43,34 @@ pub fn extract_user_id_from_jwt(token: &str) -> Result<String, AppError> {
 }
 
 pub fn extract_user_id_from_nuverse_token(token: &str) -> Result<String, AppError> {
+    nuverse_token_payload(token)?
+        .sdk_open_id
+        .ok_or_else(|| AppError::ParseError("sdk_open_id not found in token".to_string()))
+}
+
+pub(super) fn provider_login_claims(token: &str) -> Result<(String, String), AppError> {
+    let payload = nuverse_token_payload(token)?;
+    let user_id = payload
+        .sdk_open_id
+        .and_then(|id| id.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .ok_or_else(|| AppError::ParseError("Invalid Provider sdk_open_id".to_string()))?;
+    let device_id = payload
+        .device_id
+        .and_then(|value| match value {
+            serde_json::Value::Number(number) => number.as_u64(),
+            serde_json::Value::String(text) => text.parse::<u64>().ok(),
+            _ => None,
+        })
+        .filter(|&id| id > 0)
+        .ok_or_else(|| AppError::ParseError("Invalid Provider device_id".to_string()))?;
+    Ok((user_id.to_string(), device_id.to_string()))
+}
+
+fn nuverse_token_payload(token: &str) -> Result<NuverseTokenPayload, AppError> {
     let decoded_jwt = base64::engine::general_purpose::STANDARD
         .decode(token)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(token))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token))
         .map_err(|e| AppError::ParseError(format!("Nuverse token base64 decode error: {}", e)))?;
     let jwt_str = String::from_utf8(decoded_jwt)
@@ -57,11 +86,8 @@ pub fn extract_user_id_from_nuverse_token(token: &str) -> Result<String, AppErro
         .decode(payload_b64)
         .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload_b64))
         .map_err(|e| AppError::ParseError(format!("Nuverse JWT payload decode error: {}", e)))?;
-    let payload: NuverseTokenPayload = sonic_rs::from_slice(&payload_bytes)
-        .map_err(|e| AppError::ParseError(format!("Nuverse token parse error: {}", e)))?;
-    payload
-        .sdk_open_id
-        .ok_or_else(|| AppError::ParseError("sdk_open_id not found in token".to_string()))
+    serde_json::from_slice(&payload_bytes)
+        .map_err(|_| AppError::ParseError("Invalid Nuverse token payload".to_string()))
 }
 
 #[cfg(test)]

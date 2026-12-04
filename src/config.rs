@@ -382,6 +382,22 @@ impl Default for CacheTtlConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum AccountProviderConfig {
+    #[default]
+    Local,
+    External(ExternalAccountProviderConfig),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExternalAccountProviderConfig {
+    pub base_url: String,
+    pub group: String,
+    pub token_env: String,
+    pub account_keys: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     #[serde(default)]
@@ -392,6 +408,9 @@ pub struct ServerConfig {
     pub version_path: String,
     #[serde(default)]
     pub account_dir: String,
+    /// Local files by default. TW/KR/CN can use pinned external accounts.
+    #[serde(default)]
+    pub account_provider: AccountProviderConfig,
     #[serde(default)]
     pub api_url: String,
     #[serde(default)]
@@ -1000,6 +1019,41 @@ egress_failback: manual
         assert_eq!(server.egress[2].url, None);
         assert_eq!(server.egress[2].name, "inherited");
         assert_eq!(server.egress_failback, EgressFailback::Manual);
+    }
+
+    #[test]
+    fn nuverse_account_provider_supports_default_local_explicit_local_and_external() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+backend: {}
+servers:
+  tw: {account_dir: tw-accounts}
+  kr:
+    account_dir: kr-accounts
+    account_provider: {kind: local}
+  cn:
+    account_provider:
+      kind: external
+      base_url: https://provider.example
+      group: sekai-api
+      token_env: CN_PROJECT_TOKEN
+      account_keys: [cn-account]
+"#,
+        )
+        .unwrap();
+        for region in [ServerRegion::Tw, ServerRegion::Kr] {
+            assert!(matches!(
+                config.servers[&region].account_provider,
+                AccountProviderConfig::Local
+            ));
+        }
+        let AccountProviderConfig::External(provider) =
+            &config.servers[&ServerRegion::Cn].account_provider
+        else {
+            panic!("expected external CN account provider");
+        };
+        assert_eq!(provider.account_keys, ["cn-account"]);
+        assert_eq!(provider.token_env, "CN_PROJECT_TOKEN");
     }
 
     #[test]
