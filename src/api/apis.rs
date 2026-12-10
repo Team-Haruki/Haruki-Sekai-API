@@ -18,10 +18,27 @@ pub struct ApiResponse {
     body: JsonValue,
 }
 
+/// `?cache=false` makes one request skip the response cache: the game is
+/// asked (through the same single-flight slot as everyone else) and the
+/// answer replaces the cached one. Absent or `true` uses the cache.
+#[derive(Debug, Default, Deserialize)]
+pub struct CacheQuery {
+    #[serde(default)]
+    pub cache: Option<String>,
+}
+
+impl CacheQuery {
+    fn read_cache(&self) -> Result<bool, AppError> {
+        parse_optional_bool(self.cache.as_deref(), "cache", true)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct MySekaiHousingCompetitionListQuery {
     #[serde(rename = "isLottery", default)]
     pub is_lottery: Option<String>,
+    #[serde(default)]
+    pub cache: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,21 +85,6 @@ async fn proxy_game_api(
     })
 }
 
-async fn proxy_game_api_with_params(
-    state: &AppState,
-    server: &str,
-    path: &str,
-    params: &HashMap<String, String>,
-) -> Result<ApiResponse, AppError> {
-    let router = get_router(state, server)?;
-    let (data, status) = router.get_game_api(path, Some(params)).await?;
-
-    Ok(ApiResponse {
-        status: StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
-        body: data,
-    })
-}
-
 fn json_string_response(status: StatusCode, json: String) -> Response {
     (status, [("content-type", "application/json")], json).into_response()
 }
@@ -118,8 +120,27 @@ fn decode_cache_entry(entry: &str) -> Option<(u64, &str)> {
     Some((fresh_until.parse().ok()?, json))
 }
 
+/// How one cached read behaves.
+#[derive(Clone, Copy)]
+struct CachePolicy {
+    /// Freshness window in seconds; 0 turns the cache off for the endpoint.
+    ttl_secs: f64,
+    /// How long past the freshness window an entry may still be served while
+    /// it is refreshed in the background; 0 never serves stale data.
+    max_stale_secs: f64,
+    /// Whether this request may be answered from the cache (`?cache=false`
+    /// clears it).
+    read: bool,
+    /// A query parameter the game call carries. It is part of the cache
+    /// key: different values are different responses.
+    param: Option<(&'static str, &'static str)>,
+    /// Applied to a successful body before it is serialized and cached.
+    normalize: Option<fn(ServerRegion, &mut JsonValue)>,
+}
+
 /// `proxy_game_api` with a stale-while-revalidate Redis response cache for
-/// global read-only endpoints (ranking / system / information). A fresh hit
+/// read-only endpoints whose answer does not depend on the calling account
+/// (ranking / system / information, profile, housing list). A fresh hit
 /// returns the cached JSON directly, skipping the upstream call, AES decrypt,
 /// Nuverse restore, re-serialization, and the per-account request lock. A
 /// stale hit (past the freshness window but inside `max_stale`) still returns
@@ -158,15 +179,30 @@ async fn fetch_and_cache(
     server: &str,
     path: &str,
     cache_key: &str,
-    ttl_secs: f64,
-    max_stale_secs: f64,
+    policy: CachePolicy,
 ) -> Result<(u16, Arc<str>), AppError> {
-    let resp = proxy_game_api(state, server, path).await?;
-    let status = resp.status.as_u16();
-    let json: Arc<str> =
-        Arc::from(sonic_rs::to_string(&resp.body).unwrap_or_else(|_| "{}".to_string()));
-    if status == 200 && ttl_secs > 0.0 {
-        cache_set(state, cache_key, &json, ttl_secs, max_stale_secs).await;
+    let router = get_router(state, server)?;
+    let params = policy
+        .param
+        .map(|(name, value)| HashMap::from([(name.to_string(), value.to_string())]));
+    let (mut body, status) = router.get_game_api(path, params.as_ref()).await?;
+    if let (Some(normalize), true, Ok(region)) = (
+        policy.normalize,
+        (200..300).contains(&status),
+        server.parse::<ServerRegion>(),
+    ) {
+        normalize(region, &mut body);
+    }
+    let json: Arc<str> = Arc::from(sonic_rs::to_string(&body).unwrap_or_else(|_| "{}".to_string()));
+    if status == 200 && policy.ttl_secs > 0.0 {
+        cache_set(
+            state,
+            cache_key,
+            &json,
+            policy.ttl_secs,
+            policy.max_stale_secs,
+        )
+        .await;
     }
     Ok((status, json))
 }
@@ -179,8 +215,7 @@ fn spawn_revalidation(
     server: &str,
     path: &str,
     cache_key: &str,
-    ttl_secs: f64,
-    max_stale_secs: f64,
+    policy: CachePolicy,
 ) {
     let state = state.clone();
     let server = server.to_string();
@@ -190,7 +225,7 @@ fn spawn_revalidation(
         let (outcome, is_leader) = state
             .coalescer
             .coalesce(&cache_key, || {
-                fetch_and_cache(&state, &server, &path, &cache_key, ttl_secs, max_stale_secs)
+                fetch_and_cache(&state, &server, &path, &cache_key, policy)
             })
             .await;
         if is_leader {
@@ -205,27 +240,49 @@ async fn proxy_game_api_cached(
     state: &Arc<AppState>,
     server: &str,
     path: &str,
-    ttl_secs: f64,
-    max_stale_secs: f64,
+    policy: CachePolicy,
 ) -> Result<Response, AppError> {
-    let cache_key = format!("haruki_sekai_resp:{server}:{path}");
+    let cache_key = match policy.param {
+        Some((name, value)) => format!("haruki_sekai_resp:{server}:{path}?{name}={value}"),
+        None => format!("haruki_sekai_resp:{server}:{path}"),
+    };
 
-    if let Some(entry) = cache_get(state, &cache_key).await {
-        if let Some((fresh_until_ms, json)) = decode_cache_entry(&entry) {
-            if now_ms() >= fresh_until_ms {
-                spawn_revalidation(state, server, path, &cache_key, ttl_secs, max_stale_secs);
+    if policy.read && policy.ttl_secs > 0.0 {
+        if let Some(entry) = cache_get(state, &cache_key).await {
+            if let Some((fresh_until_ms, json)) = decode_cache_entry(&entry) {
+                let fresh = now_ms() < fresh_until_ms;
+                if fresh || policy.max_stale_secs > 0.0 {
+                    if !fresh {
+                        spawn_revalidation(state, server, path, &cache_key, policy);
+                    }
+                    return Ok(json_string_response(StatusCode::OK, json.to_string()));
+                }
+                // Past its window on an endpoint that never serves stale
+                // data (the key outlives the window by under a second).
             }
-            return Ok(json_string_response(StatusCode::OK, json.to_string()));
         }
     }
 
-    // Miss (or undecodable entry): coalesce concurrent callers onto a single
-    // upstream call; followers await and share the leader's outcome (success
-    // or failure).
+    // An endpoint with no window and no stale allowance is a plain proxy
+    // call: nothing is stored, and callers do not share a call or its error.
+    if policy.ttl_secs <= 0.0 && policy.max_stale_secs <= 0.0 {
+        let (status, json) = fetch_and_cache(state, server, path, &cache_key, policy).await?;
+        return Ok(json_string_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            json.to_string(),
+        ));
+    }
+
+    // Miss, undecodable or expired entry, or a caller that opted out of the cache:
+    // coalesce concurrent callers onto a single upstream call; followers
+    // await and share the leader's outcome (success or failure). An opted-out
+    // caller that joins a call already in flight gets that call's answer
+    // rather than starting a second one: it comes from the game, not from
+    // the cache, but was requested when the first caller arrived.
     let (outcome, _is_leader) = state
         .coalescer
         .coalesce(&cache_key, || {
-            fetch_and_cache(state, server, path, &cache_key, ttl_secs, max_stale_secs)
+            fetch_and_cache(state, server, path, &cache_key, policy)
         })
         .await;
 
@@ -281,7 +338,8 @@ pub async fn get_user_profile(
     State(state): State<Arc<AppState>>,
     axum::Extension(auth_user): axum::Extension<Option<crate::api::middleware::AuthUser>>,
     Path((server, user_id)): Path<(String, String)>,
-) -> Result<ApiResponse, AppError> {
+    Query(query): Query<CacheQuery>,
+) -> Result<Response, AppError> {
     if !user_id.chars().all(|c| c.is_ascii_digit()) {
         return Err(AppError::ParseError("user_id must be numeric".to_string()));
     }
@@ -292,37 +350,52 @@ pub async fn get_user_profile(
     // Nuverse userHonors/userProfileHonors array->dict restoration is handled by
     // the schema bundle inside get_game_api (restore_nuverse_api_response), so no
     // endpoint-specific fixup is needed here.
-    proxy_game_api(&state, &server, &path).await
+    //
+    // The short window only absorbs repeats of the same profile arriving
+    // within seconds of each other; it is never served stale.
+    let policy = CachePolicy {
+        ttl_secs: cache_ttls(&state, &server).profile,
+        max_stale_secs: 0.0,
+        read: query.read_cache()?,
+        param: None,
+        normalize: None,
+    };
+    proxy_game_api_cached(&state, &server, &path, policy).await
+}
+
+/// The policy of the endpoints that serve stale data while refreshing.
+fn swr_policy(
+    ttl_secs: f64,
+    max_stale_secs: f64,
+    query: &CacheQuery,
+) -> Result<CachePolicy, AppError> {
+    Ok(CachePolicy {
+        ttl_secs,
+        max_stale_secs,
+        read: query.read_cache()?,
+        param: None,
+        normalize: None,
+    })
 }
 
 pub async fn get_system(
     State(state): State<Arc<AppState>>,
     Path(server): Path<String>,
+    Query(query): Query<CacheQuery>,
 ) -> Result<Response, AppError> {
     let ttls = cache_ttls(&state, &server);
-    proxy_game_api_cached(
-        &state,
-        &server,
-        "/system",
-        ttls.static_endpoints,
-        ttls.max_stale,
-    )
-    .await
+    let policy = swr_policy(ttls.static_endpoints, ttls.max_stale, &query)?;
+    proxy_game_api_cached(&state, &server, "/system", policy).await
 }
 
 pub async fn get_information(
     State(state): State<Arc<AppState>>,
     Path(server): Path<String>,
+    Query(query): Query<CacheQuery>,
 ) -> Result<Response, AppError> {
     let ttls = cache_ttls(&state, &server);
-    proxy_game_api_cached(
-        &state,
-        &server,
-        "/information",
-        ttls.static_endpoints,
-        ttls.max_stale,
-    )
-    .await
+    let policy = swr_policy(ttls.static_endpoints, ttls.max_stale, &query)?;
+    proxy_game_api_cached(&state, &server, "/information", policy).await
 }
 
 fn normalize_housing_response(
@@ -342,7 +415,7 @@ pub async fn get_mysekai_housing_competition_list(
     State(state): State<Arc<AppState>>,
     Path((server, housing_id)): Path<(String, String)>,
     Query(query): Query<MySekaiHousingCompetitionListQuery>,
-) -> Result<ApiResponse, AppError> {
+) -> Result<Response, AppError> {
     if !housing_id.chars().all(|c| c.is_ascii_digit()) {
         return Err(AppError::ParseError(
             "housing_id must be numeric".to_string(),
@@ -354,16 +427,20 @@ pub async fn get_mysekai_housing_competition_list(
         "/user/{{userId}}/mysekai/housing-competition/{}/list",
         housing_id
     );
-    let mut params = HashMap::new();
-    params.insert(
-        "isLottery".to_string(),
-        if is_lottery { "True" } else { "False" }.to_string(),
-    );
-
-    normalize_housing_response(
-        &server,
-        proxy_game_api_with_params(&state, &server, &path, &params).await?,
-    )
+    let policy = CachePolicy {
+        // A lottery list is a draw: every call gets its own, so only the
+        // full list is reused.
+        ttl_secs: if is_lottery {
+            0.0
+        } else {
+            cache_ttls(&state, &server).housing_list
+        },
+        max_stale_secs: 0.0,
+        read: parse_optional_bool(query.cache.as_deref(), "cache", true)?,
+        param: Some(("isLottery", if is_lottery { "True" } else { "False" })),
+        normalize: Some(crate::client::housing::normalize_thumbnails),
+    };
+    proxy_game_api_cached(&state, &server, &path, policy).await
 }
 
 pub async fn post_mysekai_housing_competition_entry(
@@ -466,6 +543,7 @@ pub async fn get_custom_music_score_published_search(
 pub async fn get_event_ranking_top100(
     State(state): State<Arc<AppState>>,
     Path((server, event_id)): Path<(String, String)>,
+    Query(query): Query<CacheQuery>,
 ) -> Result<Response, AppError> {
     if !event_id.chars().all(|c| c.is_ascii_digit()) {
         return Err(AppError::ParseError("event_id must be numeric".to_string()));
@@ -475,19 +553,22 @@ pub async fn get_event_ranking_top100(
         event_id
     );
     let ttls = cache_ttls(&state, &server);
-    proxy_game_api_cached(&state, &server, &path, ttls.ranking_top100, ttls.max_stale).await
+    let policy = swr_policy(ttls.ranking_top100, ttls.max_stale, &query)?;
+    proxy_game_api_cached(&state, &server, &path, policy).await
 }
 
 pub async fn get_event_ranking_border(
     State(state): State<Arc<AppState>>,
     Path((server, event_id)): Path<(String, String)>,
+    Query(query): Query<CacheQuery>,
 ) -> Result<Response, AppError> {
     if !event_id.chars().all(|c| c.is_ascii_digit()) {
         return Err(AppError::ParseError("event_id must be numeric".to_string()));
     }
     let path = ranking_border_path(&server, &event_id);
     let ttls = cache_ttls(&state, &server);
-    proxy_game_api_cached(&state, &server, &path, ttls.ranking_border, ttls.max_stale).await
+    let policy = swr_policy(ttls.ranking_border, ttls.max_stale, &query)?;
+    proxy_game_api_cached(&state, &server, &path, policy).await
 }
 
 /// Nuverse servers (tw/kr/cn) moved the border endpoint under `/user/{userId}`
@@ -569,6 +650,17 @@ mod tests {
     use crate::upstream::{build_internal_http_client, InternalApiResponse, RegionRouter};
     use crate::RequestCoalescer;
 
+    fn no_cache() -> CacheQuery {
+        CacheQuery {
+            cache: Some("false".to_string()),
+        }
+    }
+
+    async fn body_json(response: Response) -> JsonValue {
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
     async fn response_handler() -> AxumResponse<Body> {
         let envelope = InternalApiResponse {
             ok: true,
@@ -631,6 +723,254 @@ mod tests {
         assert_eq!(decode_cache_entry(r#"{"a":1}"#), None);
     }
 
+    /// A Redis stand-in that answers GET and SETEX from a shared map (and OK
+    /// to the client's connection setup), so the cache is exercised for real.
+    async fn fake_redis() -> (
+        redis::aio::ConnectionManager,
+        Arc<parking_lot::Mutex<HashMap<String, String>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let store = Arc::new(parking_lot::Mutex::new(HashMap::<String, String>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shared = store.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let store = shared.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = socket.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let count: usize = line.trim().trim_start_matches('*').parse().unwrap();
+                        let mut args = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            line.clear();
+                            read.read_line(&mut line).await.unwrap();
+                            let len: usize = line.trim().trim_start_matches('$').parse().unwrap();
+                            let mut arg = vec![0u8; len + 2];
+                            read.read_exact(&mut arg).await.unwrap();
+                            arg.truncate(len);
+                            args.push(String::from_utf8(arg).unwrap());
+                        }
+                        let reply = match args[0].to_ascii_uppercase().as_str() {
+                            "GET" => match store.lock().get(&args[1]) {
+                                Some(value) => format!("${}\r\n{}\r\n", value.len(), value),
+                                None => "$-1\r\n".to_string(),
+                            },
+                            "SETEX" => {
+                                store.lock().insert(args[1].clone(), args[3].clone());
+                                "+OK\r\n".to_string()
+                            }
+                            _ => "+OK\r\n".to_string(),
+                        };
+                        if write.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let client = redis::Client::open(format!("redis://{address}")).unwrap();
+        let manager = redis::aio::ConnectionManager::new(client).await.unwrap();
+        (manager, store)
+    }
+
+    /// A router whose upstream numbers its answers and records each request.
+    async fn counting_state(
+        config: &str,
+    ) -> (
+        Arc<AppState>,
+        Arc<parking_lot::Mutex<HashMap<String, String>>>,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+    ) {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let app = Router::new().fallback(move |body: String| {
+            let seen = seen.clone();
+            async move {
+                let n = {
+                    let mut seen = seen.lock();
+                    seen.push(body);
+                    seen.len()
+                };
+                let envelope = InternalApiResponse {
+                    ok: true,
+                    status: Some(200),
+                    data: Some(json!({"n": n, "thumbnailPath": "kept"})),
+                    kind: None,
+                    message: None,
+                };
+                AxumResponse::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&envelope).unwrap()))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let upstream = UpstreamConfig {
+            url: format!("http://{address}"),
+            token: "token".to_string(),
+            priority: 0,
+            name: "mock".to_string(),
+        };
+        let router = RegionRouter::new(
+            ServerRegion::Jp,
+            None,
+            &[upstream],
+            build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        let (redis, store) = fake_redis().await;
+        let state = AppState {
+            config: serde_yaml::from_str(config).unwrap(),
+            clients: HashMap::new(),
+            routers: HashMap::from([(ServerRegion::Jp, Arc::new(router))]),
+            syncers: HashMap::new(),
+            version_locks: HashMap::new(),
+            db: None,
+            master_db: None,
+            redis: Some(redis),
+            jwt_secret: None,
+            coalescer: Arc::new(RequestCoalescer::default()),
+        };
+        (Arc::new(state), store, requests)
+    }
+
+    #[tokio::test]
+    async fn cache_parameter_decides_whether_the_cache_is_read() {
+        let (state, store, requests) = counting_state("backend: {}").await;
+        let profile = |cache: Option<&str>| {
+            let state = state.clone();
+            let query = CacheQuery {
+                cache: cache.map(str::to_string),
+            };
+            async move {
+                let response = get_user_profile(
+                    State(state),
+                    axum::Extension(None),
+                    Path(("jp".to_string(), "42".to_string())),
+                    Query(query),
+                )
+                .await
+                .unwrap();
+                body_json(response).await["n"].as_u64().unwrap()
+            }
+        };
+        // Default and an explicit `true` use the cache.
+        assert_eq!(profile(None).await, 1);
+        assert_eq!(profile(None).await, 1);
+        assert_eq!(profile(Some("true")).await, 1);
+        // `false` asks the game and replaces the entry for everyone else.
+        assert_eq!(profile(Some("false")).await, 2);
+        assert_eq!(profile(Some("False")).await, 3);
+        assert_eq!(profile(None).await, 3);
+        assert_eq!(requests.lock().len(), 3);
+        let key = "haruki_sekai_resp:jp:/user/{userId}/42/profile";
+        assert!(store.lock().contains_key(key));
+
+        // Past its window a profile is fetched again, never served stale...
+        store
+            .lock()
+            .insert(key.to_string(), encode_cache_entry(1, "{\"n\":0}"));
+        assert_eq!(profile(None).await, 4);
+        // ...while the ranking is served stale and refreshed behind it.
+        let top100 = || {
+            let state = state.clone();
+            async move {
+                let response = get_event_ranking_top100(
+                    State(state),
+                    Path(("jp".to_string(), "9".to_string())),
+                    Query(CacheQuery::default()),
+                )
+                .await
+                .unwrap();
+                body_json(response).await["n"].as_u64().unwrap()
+            }
+        };
+        assert_eq!(top100().await, 5);
+        let ranking_key = store
+            .lock()
+            .keys()
+            .find(|k| k.contains("ranking"))
+            .cloned()
+            .unwrap();
+        store
+            .lock()
+            .insert(ranking_key.clone(), encode_cache_entry(1, "{\"n\":0}"));
+        assert_eq!(top100().await, 0);
+        for _ in 0..100 {
+            if requests.lock().len() == 6 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(requests.lock().len(), 6);
+
+        // Only the full housing list is reused (a lottery list is a new
+        // draw each call), and the flag still travels as a request parameter.
+        let list = |lottery: &str| {
+            let state = state.clone();
+            let query = MySekaiHousingCompetitionListQuery {
+                is_lottery: Some(lottery.to_string()),
+                cache: None,
+            };
+            async move {
+                let response = get_mysekai_housing_competition_list(
+                    State(state),
+                    Path(("jp".to_string(), "3".to_string())),
+                    Query(query),
+                )
+                .await
+                .unwrap();
+                body_json(response).await["n"].as_u64().unwrap()
+            }
+        };
+        assert_eq!(list("false").await, 7);
+        assert_eq!(list("true").await, 8);
+        assert_eq!(list("false").await, 7);
+        assert_eq!(list("true").await, 9);
+        let sent = requests.lock().clone();
+        let params =
+            |i: usize| serde_json::from_str::<JsonValue>(&sent[i]).unwrap()["params"].clone();
+        assert_eq!(params(6), json!({"isLottery": "False"}));
+        assert_eq!(params(7), json!({"isLottery": "True"}));
+        assert_eq!(params(0), JsonValue::Null);
+        let base = "haruki_sekai_resp:jp:/user/{userId}/mysekai/housing-competition/3/list";
+        let cached = |value: &str| {
+            store
+                .lock()
+                .contains_key(&format!("{base}?isLottery={value}"))
+        };
+        assert!(cached("False") && !cached("True"));
+    }
+
+    #[tokio::test]
+    async fn a_zero_window_turns_an_endpoint_cache_off() {
+        let (state, store, requests) =
+            counting_state("backend: {}\nservers:\n  jp:\n    cache_ttls:\n      profile: 0\n")
+                .await;
+        for expected in 1..=2u64 {
+            let response = get_user_profile(
+                State(state.clone()),
+                axum::Extension(None),
+                Path(("jp".to_string(), "42".to_string())),
+                Query(CacheQuery::default()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(body_json(response).await["n"], expected);
+        }
+        assert_eq!(requests.lock().len(), 2);
+        assert!(store.lock().is_empty());
+    }
+
     #[tokio::test]
     async fn resolves_cache_ttls_per_region_with_defaults() {
         let (mut state, server) = state_with_router().await;
@@ -647,6 +987,7 @@ mod tests {
         assert_eq!(cn.max_stale, 60.0);
         assert_eq!(cn.ranking_border, 30.0);
         assert_eq!(cn.static_endpoints, 300.0);
+        assert_eq!((cn.profile, cn.housing_list), (5.0, 5.0));
 
         // Unconfigured region and unparsable server both fall back to defaults.
         for server in ["jp", "bogus"] {
@@ -691,14 +1032,18 @@ mod tests {
         assert!(get_user_profile(
             State(state.clone()),
             axum::Extension(None),
-            Path(("jp".to_string(), "abc".to_string()))
+            Path(("jp".to_string(), "abc".to_string())),
+            Query(CacheQuery::default())
         )
         .await
         .is_err());
         assert!(get_mysekai_housing_competition_list(
             State(state.clone()),
             Path(("jp".to_string(), "x".to_string())),
-            Query(MySekaiHousingCompetitionListQuery { is_lottery: None })
+            Query(MySekaiHousingCompetitionListQuery {
+                is_lottery: None,
+                cache: None,
+            })
         )
         .await
         .is_err());
@@ -730,16 +1075,48 @@ mod tests {
         .is_err());
         assert!(get_event_ranking_top100(
             State(state.clone()),
-            Path(("jp".to_string(), "x".to_string()))
+            Path(("jp".to_string(), "x".to_string())),
+            Query(CacheQuery::default())
         )
         .await
         .is_err());
         assert!(get_event_ranking_border(
             State(state.clone()),
-            Path(("jp".to_string(), "x".to_string()))
+            Path(("jp".to_string(), "x".to_string())),
+            Query(CacheQuery::default())
         )
         .await
         .is_err());
+        // The cache switch is a boolean; anything else is the caller's mistake.
+        let bad = || CacheQuery {
+            cache: Some("maybe".to_string()),
+        };
+        assert!(matches!(
+            get_system(State(state.clone()), Path("jp".to_string()), Query(bad())).await,
+            Err(AppError::ParseError(_))
+        ));
+        assert!(matches!(
+            get_user_profile(
+                State(state.clone()),
+                axum::Extension(None),
+                Path(("jp".to_string(), "1".to_string())),
+                Query(bad())
+            )
+            .await,
+            Err(AppError::ParseError(_))
+        ));
+        assert!(matches!(
+            get_mysekai_housing_competition_list(
+                State(state.clone()),
+                Path(("jp".to_string(), "1".to_string())),
+                Query(MySekaiHousingCompetitionListQuery {
+                    is_lottery: None,
+                    cache: Some("maybe".to_string()),
+                })
+            )
+            .await,
+            Err(AppError::ParseError(_))
+        ));
 
         for (user, score) in [("bad", "score"), ("1", ""), ("1", "."), ("1", "..")] {
             assert!(get_custom_music_score_published_search(
@@ -763,21 +1140,24 @@ mod tests {
             State(state.clone()),
             axum::Extension(Some(auth)),
             Path(("jp".to_string(), "123".to_string())),
+            Query(CacheQuery::default()),
         )
         .await
         .unwrap();
-        assert_eq!(profile.body["proxied"], true);
+        assert_eq!(body_json(profile).await["proxied"], true);
 
         let list = get_mysekai_housing_competition_list(
             State(state.clone()),
             Path(("jp".to_string(), "1".to_string())),
             Query(MySekaiHousingCompetitionListQuery {
                 is_lottery: Some("false".to_string()),
+                cache: Some("false".to_string()),
             }),
         )
         .await
         .unwrap();
-        assert_eq!(list.status, StatusCode::OK);
+        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(body_json(list).await["proxied"], true);
         let entry = post_mysekai_housing_competition_entry(
             State(state.clone()),
             Path(("jp".to_string(), "1".to_string(), "2".to_string())),
@@ -812,21 +1192,31 @@ mod tests {
         }
 
         for response in [
-            get_system(State(state.clone()), Path("jp".to_string()))
-                .await
-                .unwrap(),
-            get_information(State(state.clone()), Path("jp".to_string()))
-                .await
-                .unwrap(),
+            get_system(
+                State(state.clone()),
+                Path("jp".to_string()),
+                Query(CacheQuery::default()),
+            )
+            .await
+            .unwrap(),
+            get_information(
+                State(state.clone()),
+                Path("jp".to_string()),
+                Query(no_cache()),
+            )
+            .await
+            .unwrap(),
             get_event_ranking_top100(
                 State(state.clone()),
                 Path(("jp".to_string(), "1".to_string())),
+                Query(CacheQuery::default()),
             )
             .await
             .unwrap(),
             get_event_ranking_border(
                 State(state.clone()),
                 Path(("jp".to_string(), "1".to_string())),
+                Query(no_cache()),
             )
             .await
             .unwrap(),

@@ -261,6 +261,21 @@ servers:
     #     name: "near-game-server"
     # local_priority: 0
     #
+    # Response cache windows in seconds (fractions allowed; needs redis).
+    # The ranking and static endpoints serve an entry for up to `max_stale`
+    # past its window while refreshing it in the background. `profile` and
+    # `housing_list` (the full list only; a lottery draw is never cached) are
+    # short windows that only absorb repeats of the same request and are
+    # never served stale. 0 turns a cache off. A caller
+    # skips the cache for one request with `?cache=false`.
+    # cache_ttls:
+    #   ranking_top100: 1
+    #   ranking_border: 30
+    #   static: 300
+    #   profile: 5
+    #   housing_list: 5
+    #   max_stale: 30
+    #
     # Egress failover. Accounts, sessions and keys stay on this node; each
     # entry is one way out to the game server, in preference order (first =
     # primary). `url` is an HTTP CONNECT proxy on another node; omit it to

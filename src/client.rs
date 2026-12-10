@@ -10,5 +10,5 @@ mod token_utils;
 
 #[cfg(test)]
 pub(crate) use account::{AccountType, SekaiAccountCP};
-pub use sekai_client::{LoginResponse, SekaiClient};
+pub use sekai_client::{LoginResponse, RawTimeouts, SekaiClient};
 pub use session::AccountSession;

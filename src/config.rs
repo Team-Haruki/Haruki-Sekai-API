@@ -329,7 +329,9 @@ impl Default for MasterSyncConfig {
 }
 
 /// Freshness/staleness windows (seconds, fractions allowed) for the cached
-/// global read endpoints (ranking / system / information). Per-region so a hot
+/// read endpoints (ranking / system / information, profile, housing
+/// competition list). A caller skips the cache read for one request with
+/// `?cache=false`. Per-region so a hot
 /// region can be tuned without affecting the others. Fractional values matter
 /// for a periodic poller: a freshness window at or above the poll interval
 /// makes alternating polls hit a still-fresh entry and read duplicate data,
@@ -347,6 +349,15 @@ pub struct CacheTtlConfig {
     /// Freshness window for /system and /information.
     #[serde(rename = "static", default = "default_static_ttl")]
     pub static_endpoints: f64,
+    /// How long a user profile response is reused for the same target user.
+    /// Never served stale (`max_stale` does not apply); 0 disables it.
+    #[serde(default = "default_per_target_ttl")]
+    pub profile: f64,
+    /// How long a full MySekai housing competition list (`isLottery=false`)
+    /// is reused; a lottery draw is never cached. Never served stale
+    /// (`max_stale` does not apply); 0 disables it.
+    #[serde(default = "default_per_target_ttl")]
+    pub housing_list: f64,
     /// How long past its freshness window a cached response may still be served
     /// while a background revalidation refreshes it (stale-while-revalidate).
     /// Also bounds how long an unreachable upstream is masked by stale data.
@@ -371,12 +382,20 @@ fn default_max_stale() -> f64 {
     30.0
 }
 
+/// Short enough to only absorb repeats of the same request arriving within
+/// seconds of each other (about a tenth of the profile calls).
+fn default_per_target_ttl() -> f64 {
+    5.0
+}
+
 impl Default for CacheTtlConfig {
     fn default() -> Self {
         Self {
             ranking_top100: default_ranking_top100_ttl(),
             ranking_border: default_ranking_border_ttl(),
             static_endpoints: default_static_ttl(),
+            profile: default_per_target_ttl(),
+            housing_list: default_per_target_ttl(),
             max_stale: default_max_stale(),
         }
     }

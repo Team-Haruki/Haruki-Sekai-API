@@ -972,7 +972,11 @@ impl SekaiClient {
         params: Option<&HashMap<String, String>>,
         request_timeout: Option<Duration>,
     ) -> Result<Response, AppError> {
-        self.send_api(session, method, path, data, params, request_timeout)
+        let timeouts = SendTimeouts {
+            total: request_timeout,
+            headers: None,
+        };
+        self.send_api(session, method, path, data, params, timeouts)
             .await
             .map(|(response, _sent)| response)
     }
@@ -987,7 +991,7 @@ impl SekaiClient {
         path: &str,
         data: Option<&T>,
         params: Option<&HashMap<String, String>>,
-        request_timeout: Option<Duration>,
+        timeouts: SendTimeouts,
     ) -> Result<(Response, Sent), AppError> {
         let api_guard = if session.provider().is_some() {
             let guard = session.lock_api().await;
@@ -1044,17 +1048,35 @@ impl SekaiClient {
                 ),
                 params,
                 packed.as_ref(),
-                request_timeout,
+                timeouts.total,
             );
-            match request.send().await {
-                Ok(resp) => {
+            // `send` resolves once the headers are in. `None` means they did
+            // not arrive within `timeouts.headers`.
+            let outcome = match timeouts.headers {
+                Some(limit) => tokio::time::timeout(limit, request.send()).await.ok(),
+                None => Some(request.send().await),
+            };
+            match outcome {
+                Some(Ok(resp)) => {
                     self.egress.note_route_alive(epoch);
                     self.update_session_token(session, &resp);
                     return Ok((resp, sent));
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     self.log_request_error(&e, &user_id, attempt, max_attempts);
                     last_error = Some(AppError::NetworkError(e.to_string()));
+                }
+                None => {
+                    warn!(
+                        "{} Account #{} got no response headers in time (attempt {}/{})",
+                        self.region.as_str().to_uppercase(),
+                        user_id,
+                        attempt,
+                        max_attempts
+                    );
+                    last_error = Some(AppError::NetworkError(
+                        "timed out waiting for response headers".to_string(),
+                    ));
                 }
             }
             if attempt < max_attempts {
@@ -1728,7 +1750,14 @@ impl SekaiClient {
         while retry_count < max_retries {
             let epoch = self.egress.epoch();
             let (resp, sent) = self
-                .send_api(session, method.clone(), path, body, params, None)
+                .send_api(
+                    session,
+                    method.clone(),
+                    path,
+                    body,
+                    params,
+                    SendTimeouts::default(),
+                )
                 .await?;
             match self.handle_response_value(resp).await {
                 Ok((mut json_value, upstream_status)) => {
@@ -1951,10 +1980,10 @@ impl SekaiClient {
     pub async fn get_game_api_raw(
         &self,
         path: &str,
-        timeout: Duration,
+        timeouts: RawTimeouts,
     ) -> Result<Response, AppError> {
         let session = self.get_session().ok_or(AppError::NoClientAvailable)?;
-        self.get_game_api_raw_with_session(&session, path, timeout)
+        self.get_game_api_raw_with_session(&session, path, timeouts)
             .await
     }
 
@@ -1964,7 +1993,7 @@ impl SekaiClient {
         &self,
         session: &AccountSession,
         path: &str,
-        timeout: Duration,
+        timeouts: RawTimeouts,
     ) -> Result<Response, AppError> {
         let max_retries = 4;
         let mut retry_count = 0;
@@ -1978,7 +2007,10 @@ impl SekaiClient {
                     path,
                     None,
                     None,
-                    Some(timeout),
+                    SendTimeouts {
+                        total: Some(timeouts.total),
+                        headers: Some(timeouts.headers),
+                    },
                 )
                 .await?;
             match self.classify_raw_response(resp).await? {
@@ -2245,6 +2277,27 @@ impl SekaiClient {
             .map_err(|e| AppError::ParseError(format!("failed to decode base64: {}", e)))?;
         Ok(bytes)
     }
+}
+
+/// Client-side bounds of one game API call; unset ones fall back to the
+/// HTTP client's own.
+#[derive(Clone, Copy, Default)]
+struct SendTimeouts {
+    /// The whole request, body included.
+    total: Option<Duration>,
+    /// Until the response headers arrive, per attempt.
+    headers: Option<Duration>,
+}
+
+/// Time bounds of a raw game GET whose body the caller streams.
+#[derive(Debug, Clone, Copy)]
+pub struct RawTimeouts {
+    /// Until the response headers arrive, per attempt.
+    pub headers: Duration,
+    /// The whole request including its body. A large body on a slow route
+    /// takes far longer than its headers, so this is only the hard cap: the
+    /// caller watches the body for stalls instead (`helper::body_stream`).
+    pub total: Duration,
 }
 
 /// What a call was about to be sent with. A recovery compares it with the
@@ -4111,7 +4164,13 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(value["result"], "ok");
         let raw = game
-            .get_game_api_raw("/raw", Duration::from_secs(2))
+            .get_game_api_raw(
+                "/raw",
+                RawTimeouts {
+                    headers: Duration::from_secs(2),
+                    total: Duration::from_secs(2),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(raw.status(), StatusCode::OK);
@@ -4211,7 +4270,13 @@ mod tests {
         ));
         assert!(matches!(
             client
-                .get_game_api_raw("/x", Duration::from_millis(1))
+                .get_game_api_raw(
+                    "/x",
+                    RawTimeouts {
+                        headers: Duration::from_millis(1),
+                        total: Duration::from_millis(1),
+                    },
+                )
                 .await,
             Err(AppError::NoClientAvailable)
         ));
@@ -4349,6 +4414,71 @@ mod tests {
         for path in [root, broken_root] {
             std::fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    // A raw GET bounds its headers and its body separately: a body that
+    // keeps arriving may take far longer than the header bound, a body that
+    // stops arriving fails on the stall guard, and a request that never
+    // answers fails on the header bound.
+    #[tokio::test]
+    async fn raw_get_bounds_headers_and_body_progress_separately() {
+        use futures::StreamExt;
+        let app = Router::new()
+            .route(
+                "/api/silent",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/api/slow",
+                axum::routing::get(|| async {
+                    let chunks = futures::stream::iter(0..6).then(|_| async {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"0123456789abcdef"))
+                    });
+                    (
+                        [("content-type", "application/octet-stream")],
+                        Body::from_stream(chunks),
+                    )
+                }),
+            );
+        let (url, server) = spawn_app(app).await;
+        let (client, root) = make_client(ServerRegion::En, &url).await;
+        client.sessions.write().push(session(ServerRegion::En, "1"));
+        let timeouts = RawTimeouts {
+            headers: Duration::from_secs(1),
+            total: Duration::from_secs(20),
+        };
+        let dest = root.join("body.bin");
+
+        // The body takes 1.8 s against a 1 s header bound.
+        let resp = client.get_game_api_raw("/slow", timeouts).await.unwrap();
+        let stall = Some(Duration::from_secs(5));
+        let len = crate::client::helper::stream_response_to_file(resp, &dest, stall)
+            .await
+            .unwrap();
+        assert_eq!(len, 96);
+        assert_eq!(std::fs::read(&dest).unwrap().len(), 96);
+
+        let resp = client.get_game_api_raw("/slow", timeouts).await.unwrap();
+        let stall = Some(Duration::from_millis(20));
+        let error = crate::client::helper::stream_response_to_file(resp, &dest, stall)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, AppError::NetworkError(m) if m.contains("no data")));
+
+        let started = std::time::Instant::now();
+        let error = client
+            .get_game_api_raw("/silent", timeouts)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, AppError::NetworkError(m) if m.contains("response headers")));
+        // Two attempts of 1 s around the retry pause, not the 20 s total.
+        assert!(started.elapsed() < Duration::from_secs(15));
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

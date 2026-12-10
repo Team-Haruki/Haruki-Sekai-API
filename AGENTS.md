@@ -275,7 +275,16 @@ See `docs/failover.md` for the three roles and their config. Rules:
   job it starts (after its own CDN probe); older updaters ignore the field
 - Downloaded payloads are decoded table by table with rows streamed (`master_stream.rs`),
   so the producer's peak memory is bounded by one row rather than the whole payload.
-  Keep new master consumers on that path — never `unpack_ordered` a whole master
+  Keep new master consumers on that path — never `unpack_ordered` a whole master.
+  Object-shaped Nuverse `compact*` tables are the exception: they are held whole as JSON,
+  but decoded column by column (`read_whole_table`, no whole msgpack tree next to the JSON
+  one), and the row table derived from one is written row by row from its columns
+  (`compact_derived_rows`), never materialized next to it. One payload is decoded at a time
+  across regions (`DECODE_GATE` in `master.rs`), so those peaks do not stack
+- A master payload download (CP split, Nuverse blob, relayed `/internal/game-stream`) is
+  bounded by its headers (`MASTER_HEADER_TIMEOUT_SECS`) and by lack of progress
+  (`MASTER_STALL_TIMEOUT_SECS`), with `MASTER_TOTAL_TIMEOUT_SECS` only as the hard cap. Do
+  not put a short total timeout on it: a split is tens of megabytes and a retry starts over
 - Ingestion streams row batches bounded by row count *and* size (`ROWS_PER_BATCH`,
   `BATCH_BYTES` in `ingest_engine.rs`: a few master files have ~1k rows of 25-50 KB each);
   `master_database.ingest_concurrency` / `ingest.parse_concurrency` bound its memory.
@@ -502,6 +511,10 @@ the current `v3.24` index.
 1. Add handler function in `src/api/apis.rs`
 2. Register route in `src/api/routes.rs` (protected routes go under the auth middleware layer)
 3. If the endpoint proxies game API calls, use `proxy_game_api()` or model after existing handlers
+4. A read whose answer does not depend on the calling account can go through
+   `proxy_game_api_cached()` with a `CachePolicy` (window from `cache_ttls`, per region). Take
+   `Query<CacheQuery>` so `?cache=false` skips the cache read for that request (the default
+   uses the cache); only user-independent data may share an entry
 
 ### Adding a New Error Variant
 1. Add variant to `AppError` enum in `src/error.rs`

@@ -414,8 +414,9 @@ impl Registry {
     pub async fn publish(&self, region: ServerRegion) -> Result<(MasterManifest, bool), AppError> {
         let (manifest, changed, previous) = {
             // The lock covers manifest build and state write only; the
-            // subscriber fan-out (up to one timeout per unreachable peer)
-            // runs after it is released so a concurrent refresh is not held up.
+            // subscriber fan-out (up to one client timeout when a peer is
+            // unreachable) runs after it is released so a concurrent refresh
+            // is not held up.
             let _guard = match self.publish_locks.get(&region) {
                 Some(lock) => lock.lock().await,
                 None => return Err(AppError::InvalidServerRegion(region.as_str().to_string())),
@@ -709,33 +710,41 @@ impl Registry {
         }
     }
 
+    /// Tell every subscriber about a publish. The notices go out together:
+    /// sent one after another, a subscriber that is down held up all the
+    /// later ones (the ingest webhook among them) for the client timeout.
     async fn notify_subscribers(&self, region: ServerRegion, payload: &serde_json::Value) {
-        for peer in &self.config.registry.subscribers {
-            let endpoint = format!("{}/internal/master-updated", peer.url.trim_end_matches('/'));
-            let mut req = self.http.post(&endpoint).json(payload);
-            if !peer.token.is_empty() {
-                req = req.bearer_auth(&peer.token);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => info!(
-                    "{} Notified subscriber {}",
-                    region.as_str().to_uppercase(),
-                    peer.url
-                ),
-                Ok(resp) => warn!(
-                    "{} Subscriber {} returned {}",
-                    region.as_str().to_uppercase(),
-                    peer.url,
-                    resp.status()
-                ),
-                Err(e) => warn!(
-                    "{} Failed to notify subscriber {}: {}",
-                    region.as_str().to_uppercase(),
-                    peer.url,
-                    e
-                ),
-            }
-        }
+        const NOTIFY_CONCURRENCY: usize = 4;
+        use futures::StreamExt;
+        futures::stream::iter(&self.config.registry.subscribers)
+            .for_each_concurrent(NOTIFY_CONCURRENCY, |peer| async move {
+                let endpoint =
+                    format!("{}/internal/master-updated", peer.url.trim_end_matches('/'));
+                let mut req = self.http.post(&endpoint).json(payload);
+                if !peer.token.is_empty() {
+                    req = req.bearer_auth(&peer.token);
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => info!(
+                        "{} Notified subscriber {}",
+                        region.as_str().to_uppercase(),
+                        peer.url
+                    ),
+                    Ok(resp) => warn!(
+                        "{} Subscriber {} returned {}",
+                        region.as_str().to_uppercase(),
+                        peer.url,
+                        resp.status()
+                    ),
+                    Err(e) => warn!(
+                        "{} Failed to notify subscriber {}: {}",
+                        region.as_str().to_uppercase(),
+                        peer.url,
+                        e
+                    ),
+                }
+            })
+            .await;
     }
 
     /// Schedule the per-region fallback polls (`master_sync.poll_cron`), each

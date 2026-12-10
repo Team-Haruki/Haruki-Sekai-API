@@ -30,12 +30,52 @@ pub async fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<
     Ok(())
 }
 
+/// A response body as a chunk stream. With `stall` set, the stream fails once
+/// no bytes have arrived for that long, so a dead route is noticed while a
+/// slow one that still delivers is left to finish; the request's own total
+/// timeout stays the hard cap.
+pub fn body_stream(
+    resp: reqwest::Response,
+    stall: Option<std::time::Duration>,
+) -> impl futures::Stream<Item = Result<bytes::Bytes, AppError>> + Send {
+    use futures::StreamExt;
+    futures::stream::unfold(
+        Some(Box::pin(resp.bytes_stream())),
+        move |state| async move {
+            let mut stream = state?;
+            let next = match stall {
+                Some(limit) => match tokio::time::timeout(limit, stream.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        let error = AppError::NetworkError(format!(
+                            "body stream: no data for {} s",
+                            limit.as_secs()
+                        ));
+                        return Some((Err(error), None));
+                    }
+                },
+                None => stream.next().await,
+            };
+            match next {
+                Some(Ok(chunk)) => Some((Ok(chunk), Some(stream))),
+                Some(Err(e)) => Some((
+                    Err(AppError::NetworkError(format!("body stream: {}", e))),
+                    None,
+                )),
+                None => None,
+            }
+        },
+    )
+}
+
 /// Stream an HTTP response body to `path` chunk by chunk (the whole body is
-/// never held in memory). Returns the byte count. The target is truncated
-/// first; callers stage into a temp location and decide what to keep.
+/// never held in memory), failing on a stall as in [`body_stream`]. Returns
+/// the byte count. The target is truncated first; callers stage into a temp
+/// location and decide what to keep.
 pub async fn stream_response_to_file(
     resp: reqwest::Response,
     path: &Path,
+    stall: Option<std::time::Duration>,
 ) -> Result<u64, AppError> {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -43,10 +83,10 @@ pub async fn stream_response_to_file(
         crate::utils::FILE_STREAM_CHUNK,
         tokio::fs::File::create(path).await?,
     );
-    let mut stream = resp.bytes_stream();
+    let mut stream = std::pin::pin!(body_stream(resp, stall));
     let mut total = 0u64;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| AppError::NetworkError(format!("body stream: {}", e)))?;
+        let chunk = chunk?;
         file.write_all(&chunk).await?;
         total += chunk.len() as u64;
     }

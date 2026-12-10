@@ -21,7 +21,19 @@ const ASSET_UPDATER_CONFLICT_RETRY_DELAY_SECS: u64 = 60;
 const ASSET_UPDATER_MAX_CONFLICT_RETRIES: u8 = 10;
 const CP_MASTER_SPLIT_MAX_RETRIES: u8 = 3;
 const CP_MASTER_SPLIT_RETRY_DELAY_SECS: u64 = 2;
-const CP_MASTER_SPLIT_TIMEOUT_SECS: u64 = 120;
+/// One payload is decoded at a time across all regions. Every region's check
+/// fires on the same cron second, and a Nuverse compact table costs over a
+/// hundred megabytes while it is decoded, so concurrent decodes would stack
+/// their peaks on a node with little memory to spare. A decode takes seconds.
+static DECODE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Bounds of one master payload download. A split can be tens of megabytes
+/// and the route to the game slow, so the body is bounded by lack of progress
+/// rather than by a total time: a total of 120 s used to fail a 58 MB split
+/// at 120 s again and again, each attempt starting over.
+pub(crate) const MASTER_HEADER_TIMEOUT_SECS: u64 = 120;
+pub(crate) const MASTER_STALL_TIMEOUT_SECS: u64 = 60;
+pub(crate) const MASTER_TOTAL_TIMEOUT_SECS: u64 = 30 * 60;
 
 /// The asset updater answers 409 both for "a job is already running" (worth
 /// retrying) and for "region `xx` is disabled" on a node that does not own the
@@ -363,7 +375,8 @@ impl RemoteMasterSource {
                 ),
             });
         }
-        stream_response_to_file(resp, dest).await
+        // The bulk client's read timeout already catches a stalled relay.
+        stream_response_to_file(resp, dest, None).await
     }
 }
 
@@ -1003,7 +1016,12 @@ treating difference as an update",
         let cipher_path = cipher_path.to_path_buf();
         let master_dir = PathBuf::from(master_dir);
         let region_upper = self.region.as_str().to_uppercase();
+        let permit = DECODE_GATE
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(format!("master decode gate: {}", e)))?;
         tokio::task::spawn_blocking(move || -> Result<std::collections::HashSet<String>, AppError> {
+            let _permit = permit;
             let cipher_len = std::fs::metadata(&cipher_path)?.len();
             let reader = cryptor.decrypt_reader(std::io::BufReader::with_capacity(
                 1 << 20,
@@ -1109,21 +1127,37 @@ treating difference as an update",
         let http_client = &self.client.http_client;
         let mut last_err = AppError::NetworkError("Nuverse master download failed".to_string());
         for attempt in 1..=CP_MASTER_SPLIT_MAX_RETRIES {
-            match http_client.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    match stream_response_to_file(resp, dest).await {
+            // The client's own total timeout suits API calls, not a blob of
+            // tens of megabytes: bound the headers and the progress instead.
+            let request = http_client
+                .get(url)
+                .timeout(Duration::from_secs(MASTER_TOTAL_TIMEOUT_SECS));
+            let sent = tokio::time::timeout(
+                Duration::from_secs(MASTER_HEADER_TIMEOUT_SECS),
+                request.send(),
+            )
+            .await;
+            match sent {
+                Ok(Ok(resp)) if resp.status().is_success() => {
+                    let stall = Duration::from_secs(MASTER_STALL_TIMEOUT_SECS);
+                    match stream_response_to_file(resp, dest, Some(stall)).await {
                         Ok(len) => return Ok(len),
                         Err(e) => last_err = e,
                     }
                 }
-                Ok(resp) => {
+                Ok(Ok(resp)) => {
                     last_err = AppError::NetworkError(format!(
                         "Nuverse master download returned HTTP {} for {}",
                         resp.status(),
                         url
                     ));
                 }
-                Err(e) => last_err = AppError::NetworkError(e.to_string()),
+                Ok(Err(e)) => last_err = AppError::NetworkError(e.to_string()),
+                Err(_) => {
+                    last_err = AppError::NetworkError(
+                        "timed out waiting for response headers".to_string(),
+                    );
+                }
             }
             if attempt < CP_MASTER_SPLIT_MAX_RETRIES {
                 warn!(
@@ -1182,7 +1216,10 @@ treating difference as an update",
                     .get_game_api_raw_with_session(
                         session,
                         api_path,
-                        Duration::from_secs(CP_MASTER_SPLIT_TIMEOUT_SECS),
+                        crate::client::RawTimeouts {
+                            headers: Duration::from_secs(MASTER_HEADER_TIMEOUT_SECS),
+                            total: Duration::from_secs(MASTER_TOTAL_TIMEOUT_SECS),
+                        },
                     )
                     .await?;
                 // The raw GET passes 400/404/409 octet bodies through for
@@ -1195,7 +1232,12 @@ treating difference as an update",
                         body: format!("master split {} returned status {}", api_path, status),
                     });
                 }
-                stream_response_to_file(resp, dest).await
+                stream_response_to_file(
+                    resp,
+                    dest,
+                    Some(Duration::from_secs(MASTER_STALL_TIMEOUT_SECS)),
+                )
+                .await
             }
             .await;
             match result {
