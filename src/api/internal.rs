@@ -28,9 +28,9 @@ use crate::upstream::{
 };
 use crate::AppState;
 
-/// Timeout for a relayed master-split GET; matches the CP master split timeout
-/// used by the local master updater.
-const GAME_STREAM_TIMEOUT_SECS: u64 = 120;
+use crate::updater::master::{
+    MASTER_HEADER_TIMEOUT_SECS, MASTER_STALL_TIMEOUT_SECS, MASTER_TOTAL_TIMEOUT_SECS,
+};
 
 fn envelope_response(envelope: &InternalApiResponse) -> Response {
     // serde_json (preserve_order) keeps game response key order intact;
@@ -465,13 +465,21 @@ pub async fn post_game_stream(
     match client
         .get_game_api_raw(
             &req.path,
-            std::time::Duration::from_secs(GAME_STREAM_TIMEOUT_SECS),
+            crate::client::RawTimeouts {
+                headers: std::time::Duration::from_secs(MASTER_HEADER_TIMEOUT_SECS),
+                total: std::time::Duration::from_secs(MASTER_TOTAL_TIMEOUT_SECS),
+            },
         )
         .await
     {
         Ok(resp) => {
             let game_status = resp.status().as_u16();
-            let stream = resp.bytes_stream();
+            // Same bounds as the local master download: the relayed body
+            // ends on a stall, not after a fixed time.
+            let stream = crate::client::helper::body_stream(
+                resp,
+                Some(std::time::Duration::from_secs(MASTER_STALL_TIMEOUT_SECS)),
+            );
             (
                 StatusCode::OK,
                 [

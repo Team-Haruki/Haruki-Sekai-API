@@ -153,11 +153,25 @@ impl NuverseSchemaStore {
         }
     }
 
+    /// Schema-restore one top-level master table without expanding it (the
+    /// first half of [`restore_master_table`]).
+    ///
+    /// [`restore_master_table`]: Self::restore_master_table
+    pub fn restore_master_whole(&self, key: &str, value: JsonValue) -> Result<JsonValue, AppError> {
+        match self.master.get(key).and_then(|name| self.schema(name)) {
+            Some(schema) => restore_master_value(schema, value, &self.registry),
+            None => Ok(value),
+        }
+    }
+
     /// Restore one top-level master table. Yields the (schema-restored) table
     /// itself first and, for a `compactFoo` column-oriented table, the derived
     /// row-oriented `foo` table after it. Callers that persist tables one at a
     /// time must give derived tables precedence over a raw table of the same
     /// name, which is what [`restore_master_msgpack`] does for whole payloads.
+    ///
+    /// This holds the expanded table in memory next to the compact one;
+    /// writers should stream it with [`compact_derived_rows`] instead.
     ///
     /// [`restore_master_msgpack`]: Self::restore_master_msgpack
     pub fn restore_master_table(
@@ -165,17 +179,9 @@ impl NuverseSchemaStore {
         key: String,
         value: JsonValue,
     ) -> Result<Vec<(String, JsonValue)>, AppError> {
-        let value = match self.master.get(&key).and_then(|name| self.schema(name)) {
-            Some(schema) => restore_master_value(schema, value, &self.registry)?,
-            None => value,
-        };
-        let derived = key.strip_prefix("compact").and_then(|suffix| {
-            let first = suffix.chars().next()?;
-            let table = value.as_object()?;
-            let mut derived_key = first.to_lowercase().collect::<String>();
-            derived_key.push_str(&suffix[first.len_utf8()..]);
-            Some((derived_key, expand_compact_master_table(table)))
-        });
+        let value = self.restore_master_whole(&key, value)?;
+        let derived = compact_derived_rows(&key, &value)
+            .map(|(derived_key, rows)| (derived_key, JsonValue::Array(rows.collect())));
         let mut tables = Vec::with_capacity(2);
         tables.push((key, value));
         tables.extend(derived);
@@ -214,48 +220,63 @@ impl NuverseSchemaStore {
     }
 }
 
-fn expand_compact_master_table(data: &JsonMap<String, JsonValue>) -> JsonValue {
+/// For a column-oriented `compactFoo` table, the name of the row-oriented
+/// table derived from it (`foo`) and that table's rows, built one at a time.
+/// A large compact table expands to several times its own size, so a writer
+/// that takes the rows from here never holds the expanded table.
+pub fn compact_derived_rows<'a>(
+    key: &str,
+    value: &'a JsonValue,
+) -> Option<(String, impl Iterator<Item = JsonValue> + 'a)> {
+    let suffix = key.strip_prefix("compact")?;
+    let first = suffix.chars().next()?;
+    let table = value.as_object()?;
+    let mut derived_key = first.to_lowercase().collect::<String>();
+    derived_key.push_str(&suffix[first.len_utf8()..]);
+    Some((derived_key, compact_master_rows(table)))
+}
+
+fn compact_master_rows(data: &JsonMap<String, JsonValue>) -> impl Iterator<Item = JsonValue> + '_ {
     let enums = data.get("__ENUM__").and_then(JsonValue::as_object);
+    // Each column with the enum dictionary its values index into, if any.
     let columns = data
         .iter()
         .filter_map(|(key, value)| {
             if key == "__ENUM__" {
                 return None;
             }
-            value.as_array().map(|values| (key, values))
+            let dictionary = enums
+                .and_then(|enums| enums.get(key))
+                .and_then(JsonValue::as_array);
+            value.as_array().map(|values| (key, values, dictionary))
         })
         .collect::<Vec<_>>();
     let row_count = columns
         .iter()
-        .map(|(_, values)| values.len())
+        .map(|(_, values, _)| values.len())
         .min()
         .unwrap_or(0);
-    let rows = (0..row_count)
-        .map(|index| {
-            columns
-                .iter()
-                .map(|(key, values)| {
-                    let value = match enums
-                        .and_then(|enums| enums.get(*key))
-                        .and_then(JsonValue::as_array)
-                    {
-                        Some(_) if values[index].is_null() => JsonValue::Null,
-                        Some(enum_values) => match values[index].as_u64() {
-                            Some(value) => enum_values
-                                .get(value as usize)
-                                .cloned()
-                                .unwrap_or(JsonValue::Null),
-                            None => values[index].clone(),
-                        },
-                        None => values[index].clone(),
-                    };
-                    ((*key).clone(), value)
-                })
-                .collect::<JsonMap<_, _>>()
-        })
-        .map(JsonValue::Object)
-        .collect();
-    JsonValue::Array(rows)
+    (0..row_count).map(move |index| {
+        let row = columns
+            .iter()
+            .map(|(key, values, dictionary)| {
+                let cell = &values[index];
+                let value = match dictionary {
+                    Some(_) if cell.is_null() => JsonValue::Null,
+                    Some(dictionary) => match cell.as_u64() {
+                        Some(value) => dictionary
+                            .get(value as usize)
+                            .cloned()
+                            .unwrap_or(JsonValue::Null),
+                        None => cell.clone(),
+                    },
+                    None => cell.clone(),
+                };
+                ((*key).clone(), value)
+            })
+            .collect::<JsonMap<_, _>>();
+        JsonValue::Object(row)
+    })
 }
 
 fn restore_master_value(

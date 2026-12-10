@@ -8,7 +8,10 @@
 //! one entry at a time from a `Read`; array-shaped tables (the normal row
 //! list) are further delivered row by row, so the peak is bounded by one row
 //! of the largest table plus the output buffer. Only object-shaped tables
-//! (the Nuverse `compact*` column stores) are materialized whole.
+//! (the Nuverse `compact*` column stores) are materialized whole; the row
+//! table derived from one is written row by row from its columns, because
+//! holding the expansion as well roughly doubled the peak (about 300 MB for
+//! the 152k-row `compactCostume3dModels`).
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -17,7 +20,7 @@ use std::path::Path;
 use serde_json::Value as JsonValue;
 use tracing::warn;
 
-use crate::client::nuverse_schema::NuverseSchemaStore;
+use crate::client::nuverse_schema::{compact_derived_rows, NuverseSchemaStore};
 use crate::crypto::msgpack_value_to_json;
 use crate::error::AppError;
 
@@ -113,14 +116,67 @@ pub fn walk_master_payload<R: Read>(
             }
             sink.end_rows(&key)?;
         } else {
-            let value = rmpv::decode::read_value(&mut rd)
-                .map_err(|e| decode_err(&format!("master table {} decode error", key), e))?;
-            let json = msgpack_value_to_json(&value)?;
-            drop(value);
+            let json = read_whole_table(&mut rd, &key, WHOLE_TABLE_DEPTH)?;
             sink.table(key, json)?;
         }
     }
     Ok(len as usize)
+}
+
+/// How many container levels of a whole table are converted piece by piece:
+/// the table's own entries and the elements of each entry, which is every
+/// large container of a compact table (columns, and the columns of its enum
+/// dictionary).
+const WHOLE_TABLE_DEPTH: u8 = 2;
+
+/// Decode one non-array table into JSON, the same value
+/// `msgpack_value_to_json` gives for it. Containers down to `depth` are
+/// converted an element at a time, so the msgpack tree of a 150k-row compact
+/// table never sits in memory next to its JSON tree; that pair, not the
+/// table itself, was the producer's memory peak.
+fn read_whole_table<R: Read>(
+    rd: &mut Peek<R>,
+    key: &str,
+    depth: u8,
+) -> Result<JsonValue, AppError> {
+    use rmp::Marker;
+    let err =
+        |e: &dyn std::fmt::Display| decode_err(&format!("master table {} decode error", key), e);
+    if depth > 0 {
+        let marker = rd.peek()?.map(Marker::from_u8);
+        match marker {
+            Some(Marker::FixMap(_) | Marker::Map16 | Marker::Map32) => {
+                let len = rmp::decode::read_map_len(rd).map_err(|e| err(&e))?;
+                let mut map = serde_json::Map::new();
+                for _ in 0..len {
+                    let name = match rmpv::decode::read_value(rd).map_err(|e| err(&e))? {
+                        rmpv::Value::String(s) => s.into_str().unwrap_or_default(),
+                        rmpv::Value::Integer(i) => i.to_string(),
+                        // As `msgpack_value_to_json`: an entry under any
+                        // other key type is dropped, its value unconverted.
+                        _ => {
+                            rmpv::decode::read_value(rd).map_err(|e| err(&e))?;
+                            continue;
+                        }
+                    };
+                    map.insert(name, read_whole_table(rd, key, depth - 1)?);
+                }
+                return Ok(JsonValue::Object(map));
+            }
+            Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32) => {
+                let len = rmp::decode::read_array_len(rd).map_err(|e| err(&e))? as usize;
+                // The length is the payload's claim; grow past this as items arrive.
+                let mut items = Vec::with_capacity(len.min(1 << 16));
+                for _ in 0..len {
+                    items.push(read_whole_table(rd, key, depth - 1)?);
+                }
+                return Ok(JsonValue::Array(items));
+            }
+            _ => {}
+        }
+    }
+    let value = rmpv::decode::read_value(rd).map_err(|e| err(&e))?;
+    msgpack_value_to_json(&value)
 }
 
 /// Sink that turns walked tables into `<master_dir>/<table>.json` files.
@@ -206,6 +262,77 @@ impl<'a> MasterTableWriter<'a> {
         self.produced.insert(format!("{}.json", key));
         Ok(())
     }
+
+    /// Write a table derived from a compact one, taking its rows one at a
+    /// time so the expanded table is never held in memory. A derived table
+    /// replaces a raw table of the same name, so nothing is checked against
+    /// `derived` here, and its rows are already in their final shape.
+    fn write_derived(
+        &mut self,
+        key: &str,
+        rows: impl Iterator<Item = JsonValue>,
+    ) -> Result<(), AppError> {
+        self.check_key(key)?;
+        let target = self.master_dir.join(format!("{}.json", key));
+        let tmp = self
+            .master_dir
+            .join(format!(".{}.{}.tmp", key, uuid::Uuid::new_v4()));
+        let result = (|| -> Result<(), AppError> {
+            let mut writer =
+                std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp)?);
+            writer.write_all(b"[")?;
+            let mut count = 0usize;
+            for row in rows {
+                write_row(&mut writer, count == 0, key, &row)?;
+                count += 1;
+            }
+            finish_rows(writer, count, &tmp, &target)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
+        self.written += 1;
+        self.produced.insert(format!("{}.json", key));
+        Ok(())
+    }
+}
+
+/// Append one row to an open row table in the `sonic_rs::to_string_pretty`
+/// layout of a whole table.
+fn write_row(
+    writer: &mut std::io::BufWriter<std::fs::File>,
+    first: bool,
+    key: &str,
+    row: &JsonValue,
+) -> Result<(), AppError> {
+    let pretty = sonic_rs::to_string_pretty(row)
+        .map_err(|e| AppError::ParseError(format!("serialize {} row: {}", key, e)))?;
+    writer.write_all(if first { b"\n  " } else { b",\n  " })?;
+    for (i, line) in pretty.split('\n').enumerate() {
+        if i > 0 {
+            writer.write_all(b"\n  ")?;
+        }
+        writer.write_all(line.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Close a row table and rename it into place.
+fn finish_rows(
+    mut writer: std::io::BufWriter<std::fs::File>,
+    rows: usize,
+    tmp: &Path,
+    target: &Path,
+) -> Result<(), AppError> {
+    if rows > 0 {
+        writer.write_all(b"\n")?;
+    }
+    writer.write_all(b"]")?;
+    writer.flush()?;
+    drop(writer);
+    std::fs::rename(tmp, target)?;
+    Ok(())
 }
 
 impl Drop for MasterTableWriter<'_> {
@@ -261,15 +388,7 @@ impl MasterSink for MasterTableWriter<'_> {
             Some(store) => store.restore_master_row(key, row)?,
             None => row,
         };
-        let pretty = sonic_rs::to_string_pretty(&row)
-            .map_err(|e| AppError::ParseError(format!("serialize {} row: {}", key, e)))?;
-        writer.write_all(if open.rows == 0 { b"\n  " } else { b",\n  " })?;
-        for (i, line) in pretty.split('\n').enumerate() {
-            if i > 0 {
-                writer.write_all(b"\n  ")?;
-            }
-            writer.write_all(line.as_bytes())?;
-        }
+        write_row(writer, open.rows == 0, key, &row)?;
         open.rows += 1;
         Ok(())
     }
@@ -281,19 +400,10 @@ impl MasterSink for MasterTableWriter<'_> {
                 key
             )));
         };
-        let Some(mut writer) = open.writer else {
+        let Some(writer) = open.writer else {
             return Ok(());
         };
-        let result = (|| -> Result<(), AppError> {
-            if open.rows > 0 {
-                writer.write_all(b"\n")?;
-            }
-            writer.write_all(b"]")?;
-            writer.flush()?;
-            drop(writer);
-            std::fs::rename(&open.tmp, &open.target)?;
-            Ok(())
-        })();
+        let result = finish_rows(writer, open.rows, &open.tmp, &open.target);
         if result.is_err() {
             let _ = std::fs::remove_file(&open.tmp);
         }
@@ -304,23 +414,19 @@ impl MasterSink for MasterTableWriter<'_> {
     }
 
     fn table(&mut self, key: String, value: JsonValue) -> Result<(), AppError> {
-        let tables = match self.schema {
-            Some(store) => store.restore_master_table(key, value)?,
-            None => vec![(key, value)],
+        let Some(store) = self.schema else {
+            return self.write_whole(&key, &value);
         };
-        // `restore_master_table` yields the raw table first and any derived
-        // table after it; only derived tables take precedence.
-        let mut iter = tables.into_iter();
-        if let Some((key, value)) = iter.next() {
-            if self.derived.contains(&key) {
-                self.skipped += 1;
-            } else {
-                self.write_whole(&key, &value)?;
-            }
-        }
-        for (key, value) in iter {
+        let value = store.restore_master_whole(&key, value)?;
+        // Only derived tables take precedence over a table of the same name.
+        if self.derived.contains(&key) {
+            self.skipped += 1;
+        } else {
             self.write_whole(&key, &value)?;
-            self.derived.insert(key);
+        }
+        if let Some((derived_key, rows)) = compact_derived_rows(&key, &value) {
+            self.write_derived(&derived_key, rows)?;
+            self.derived.insert(derived_key);
         }
         Ok(())
     }
@@ -497,6 +603,87 @@ mod tests {
         ));
     }
 
+    // A whole table is converted piece by piece; the result must be the
+    // value the one-shot conversion gives, for every shape it special-cases.
+    #[test]
+    fn whole_tables_decode_to_the_same_json_as_the_one_shot_conversion() {
+        use rmpv::Value as V;
+        let s = |v: &str| V::String(v.into());
+        let table = V::Map(vec![
+            (s("ids"), V::Array((0..70_000).map(V::from).collect())),
+            (
+                s("mixed"),
+                V::Array(vec![
+                    V::Nil,
+                    V::Boolean(true),
+                    V::from(-3),
+                    V::from(u64::MAX),
+                    V::F32(1.5),
+                    V::F64(0.1),
+                    s("text"),
+                    V::Binary(vec![0, 1, 2]),
+                    V::Ext(4, vec![9, 9]),
+                    // Deeper than the piecewise levels.
+                    V::Array(vec![V::Map(vec![(V::from(7), V::Array(vec![s("x")]))])]),
+                ]),
+            ),
+            (
+                s("__ENUM__"),
+                V::Map(vec![
+                    (s("kind"), V::Array(vec![s("a"), s("b")])),
+                    (V::from(12), s("integer key")),
+                    // Dropped with its value, which would not convert.
+                    (V::Boolean(true), V::Array(vec![V::F64(f64::NAN)])),
+                    (s("kind"), V::Array(vec![s("last one wins")])),
+                ]),
+            ),
+            (s("scalar"), V::from(1)),
+            (s("empty"), V::Map(vec![])),
+            (V::Nil, V::F64(f64::INFINITY)),
+        ]);
+        let payload = V::Map(vec![
+            (s("compactThings"), table.clone()),
+            (s("n"), V::from(5)),
+        ]);
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &payload).unwrap();
+        let mut sink = Collect::default();
+        walk_master_payload(std::io::Cursor::new(&bytes), &mut sink).unwrap();
+        assert_eq!(sink.tables.len(), 2);
+        assert_eq!(sink.tables[0].1, msgpack_value_to_json(&table).unwrap());
+        assert_eq!(
+            sonic_rs::to_string(&sink.tables[0].1).unwrap(),
+            sonic_rs::to_string(&msgpack_value_to_json(&table).unwrap()).unwrap()
+        );
+        assert_eq!(sink.tables[1].1, json!(5));
+
+        // Cut anywhere inside the table, the walk fails and names it.
+        let table_len = {
+            let mut b = Vec::new();
+            rmpv::encode::write_value(&mut b, &table).unwrap();
+            b.len()
+        };
+        for cut in [1, 5, table_len / 2, table_len - 1] {
+            // The table is followed by the 2-byte key and 1-byte value of `n`.
+            let end = bytes.len() - 3 - table_len + cut;
+            let mut sink = Collect::default();
+            let err =
+                walk_master_payload(std::io::Cursor::new(&bytes[..end]), &mut sink).unwrap_err();
+            assert!(sink.tables.is_empty());
+            assert!(err.to_string().contains("compactThings"), "{err}");
+        }
+        // A value the conversion rejects is rejected piecewise too.
+        let nan = V::Map(vec![(
+            s("t"),
+            V::Map(vec![(s("c"), V::Array(vec![V::F64(f64::NAN)]))]),
+        )]);
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &nan).unwrap();
+        assert!(
+            walk_master_payload(std::io::Cursor::new(&bytes), &mut Collect::default()).is_err()
+        );
+    }
+
     #[test]
     fn row_streaming_output_is_byte_identical_to_whole_table_pretty_print() {
         let root = temp_dir();
@@ -522,6 +709,70 @@ mod tests {
             );
             assert_eq!(writer.written(), 1);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn streamed_derived_table_is_byte_identical_to_the_whole_expansion() {
+        let root = temp_dir();
+        let store =
+            NuverseSchemaStore::from_slice(br#"{"schemas": [], "master": {}, "api": []}"#).unwrap();
+        let samples = [
+            // Enum columns (index, null, out of range, non-index), a ragged
+            // column that bounds the row count, and a non-array entry.
+            json!({
+                "__ENUM__": {"unit": ["piapro", "idol"], "unused": ["x"]},
+                "id": [1, 2, 3, 4, 5],
+                "unit": [1, null, 7, "raw", 0],
+                "name": ["a", "ä 日本", null, {"nested": [1, {"b": []}]}, [], "dropped"],
+                "note": "not a column"
+            }),
+            json!({"id": [], "name": []}),
+            json!({}),
+        ];
+        for (i, sample) in samples.iter().enumerate() {
+            let payload = rmp_serde::to_vec(&json!({ format!("compactT{i}"): sample })).unwrap();
+            let mut writer = MasterTableWriter::new(&root, "CN", Some(&store));
+            walk_master_payload(std::io::Cursor::new(payload), &mut writer).unwrap();
+            assert_eq!(writer.written(), 2, "sample {i}");
+            let whole = store
+                .restore_master_table(format!("compactT{i}"), sample.clone())
+                .unwrap();
+            assert_eq!(whole[1].0, format!("t{i}"));
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!("t{i}.json"))).unwrap(),
+                sonic_rs::to_string_pretty(&whole[1].1).unwrap(),
+                "sample {i}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!("compactT{i}.json"))).unwrap(),
+                sonic_rs::to_string_pretty(&whole[0].1).unwrap(),
+                "sample {i}"
+            );
+        }
+        assert_eq!(
+            read_json(&root.join("t0.json")),
+            json!([
+                {"id": 1, "unit": "idol", "name": "a"},
+                {"id": 2, "unit": null, "name": "ä 日本"},
+                {"id": 3, "unit": null, "name": null},
+                {"id": 4, "unit": "raw", "name": {"nested": [1, {"b": []}]}},
+                {"id": 5, "unit": "piapro", "name": []}
+            ])
+        );
+        // A table whose own name is a filename but whose derived name (".")
+        // is not: the derived table is refused and leaves nothing behind.
+        let unsafe_key = rmp_serde::to_vec(&json!({"compact.": {"id": [1]}})).unwrap();
+        let mut writer = MasterTableWriter::new(&root, "CN", Some(&store));
+        let error = walk_master_payload(std::io::Cursor::new(unsafe_key), &mut writer).unwrap_err();
+        assert!(error.to_string().contains("\".\""), "{error}");
+        drop(writer);
+        assert!(root.join("compact..json").exists());
+        assert!(std::fs::read_dir(&root).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
         std::fs::remove_dir_all(root).unwrap();
     }
 

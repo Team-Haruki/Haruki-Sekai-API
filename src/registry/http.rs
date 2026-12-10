@@ -2152,10 +2152,23 @@ mod tests {
             server.master_sync.source_token = "owner-token".to_string();
         }
         // The owner doubles as the subscriber so the notice lands in `hits`.
-        config.registry.subscribers = vec![MasterSyncPeer {
-            url: owner_url.clone(),
-            token: "sub-token".to_string(),
-        }];
+        // A subscriber that never answers is listed before it: notices go
+        // out together, so it must not delay the owner's.
+        let stalled_app = Router::new().fallback(any(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            StatusCode::OK
+        }));
+        let (stalled_url, stalled_server) = serve(stalled_app).await;
+        config.registry.subscribers = vec![
+            MasterSyncPeer {
+                url: stalled_url,
+                token: String::new(),
+            },
+            MasterSyncPeer {
+                url: owner_url.clone(),
+                token: "sub-token".to_string(),
+            },
+        ];
         let version_locks = HashMap::new();
         let syncers = build_syncers(&config, &HashMap::new(), None, &version_locks);
         assert!(syncers.contains_key(&ServerRegion::Jp));
@@ -2186,6 +2199,18 @@ mod tests {
         assert_eq!(manifest.data_version, "9.0.0.1");
         assert_eq!(manifest.files[0].name, "cards.json");
         assert!(root.join("master/cards.json").exists());
+        // The notice follows the publish; well inside the stalled
+        // subscriber's 15 s client timeout.
+        let notified = |hits: &[String]| {
+            hits.iter()
+                .any(|h| h.contains("/internal/master-updated") && h.contains("9.0.0.1"))
+        };
+        for _ in 0..200 {
+            if notified(&owner.hits.lock()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let hits = owner.hits.lock().clone();
         assert!(hits
             .iter()
@@ -2228,6 +2253,7 @@ mod tests {
         assert_eq!(resp.status(), 200);
         server.abort();
         owner_server.abort();
+        stalled_server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 
