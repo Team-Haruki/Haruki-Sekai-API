@@ -281,10 +281,12 @@ See `docs/failover.md` for the three roles and their config. Rules:
   one), and the row table derived from one is written row by row from its columns
   (`compact_derived_rows`), never materialized next to it. One payload is decoded at a time
   across regions (`DECODE_GATE` in `master.rs`), so those peaks do not stack
-- A master payload download (CP split, Nuverse blob, relayed `/internal/game-stream`) is
-  bounded by its headers (`MASTER_HEADER_TIMEOUT_SECS`) and by lack of progress
-  (`MASTER_STALL_TIMEOUT_SECS`), with `MASTER_TOTAL_TIMEOUT_SECS` only as the hard cap. Do
-  not put a short total timeout on it: a split is tens of megabytes and a retry starts over
+- A master payload request to the game (CP split, Nuverse blob, the game-facing request of
+  `/internal/game-stream`) is bounded by its headers (`MASTER_HEADER_TIMEOUT_SECS`) and by
+  lack of progress (`MASTER_STALL_TIMEOUT_SECS`), with `MASTER_TOTAL_TIMEOUT_SECS` only as
+  the hard cap. Do not put a short total timeout on it: a split is tens of megabytes and a
+  retry starts over. The node receiving a relayed stream reads it through the bulk internal
+  client, which has no total timeout and bounds silence on that hop with its own read timeout
 - Ingestion streams row batches bounded by row count *and* size (`ROWS_PER_BATCH`,
   `BATCH_BYTES` in `ingest_engine.rs`: a few master files have ~1k rows of 25-50 KB each);
   `master_database.ingest_concurrency` / `ingest.parse_concurrency` bound its memory.

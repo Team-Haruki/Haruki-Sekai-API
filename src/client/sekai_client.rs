@@ -2013,7 +2013,7 @@ impl SekaiClient {
                     },
                 )
                 .await?;
-            match self.classify_raw_response(resp).await? {
+            match self.classify_raw_response(resp, timeouts.headers).await? {
                 RawResponse::Success(resp) => {
                     self.egress.note_api_success(epoch);
                     return Ok(resp);
@@ -2041,7 +2041,13 @@ impl SekaiClient {
         )))
     }
 
-    async fn classify_raw_response(&self, resp: Response) -> Result<RawResponse, AppError> {
+    /// `body_wait` bounds reading the body of a rejected response, which is
+    /// only kept for the error message; a success is returned unread.
+    async fn classify_raw_response(
+        &self,
+        resp: Response,
+        body_wait: Duration,
+    ) -> Result<RawResponse, AppError> {
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
@@ -2074,7 +2080,13 @@ impl SekaiClient {
         if status == 503 {
             return Err(AppError::UnderMaintenance);
         }
-        let body = resp.bytes().await.unwrap_or_default();
+        // The request's total timeout is a hard cap sized for a master
+        // split; an error page that stalls must not hold the caller that long.
+        let body = tokio::time::timeout(body_wait, resp.bytes())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         Err(AppError::Unknown {
             status,
             body: String::from_utf8_lossy(&body).to_string(),
@@ -4444,6 +4456,23 @@ mod tests {
                     )
                 }),
             );
+        // A rejection whose body never finishes.
+        let app = app.route(
+            "/api/stalled-error",
+            axum::routing::get(|| async {
+                let chunks = futures::stream::iter(0..2).then(|i| async move {
+                    if i == 1 {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"bad gateway"))
+                });
+                (
+                    StatusCode::BAD_GATEWAY,
+                    [("content-type", "text/plain")],
+                    Body::from_stream(chunks),
+                )
+            }),
+        );
         let (url, server) = spawn_app(app).await;
         let (client, root) = make_client(ServerRegion::En, &url).await;
         client.sessions.write().push(session(ServerRegion::En, "1"));
@@ -4477,6 +4506,18 @@ mod tests {
         assert!(matches!(&error, AppError::NetworkError(m) if m.contains("response headers")));
         // Two attempts of 1 s around the retry pause, not the 20 s total.
         assert!(started.elapsed() < Duration::from_secs(15));
+
+        // The rejection is reported after the header bound, not the total.
+        let started = std::time::Instant::now();
+        let error = client
+            .get_game_api_raw("/stalled-error", timeouts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AppError::Unknown { status: 502, .. }),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(15));
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4502,7 +4543,9 @@ mod tests {
             .await;
             let (client, root) = make_client(ServerRegion::En, &url).await;
             let response = client.http_client.get(&url).send().await.unwrap();
-            let result = client.classify_raw_response(response).await;
+            let result = client
+                .classify_raw_response(response, Duration::from_secs(5))
+                .await;
             match expected {
                 "recover-session" => assert!(matches!(
                     result,
