@@ -19,7 +19,7 @@ RUN cargo build --release --locked \
     --bin haruki-sekai-api --bin master_registry --bin master_ingest --bin run_ingest \
     --bin egress_relay
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk --no-cache add \
     ca-certificates=20261020-r0 \
     tzdata=2026f-r0 \
