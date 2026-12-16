@@ -18,9 +18,9 @@ use sha2::Digest as _;
 use super::run::TargetOutcome;
 use super::target::{typed_table_ddl, TableShape};
 use super::{Ingester, Target};
-use crate::api::internal::{manifest_content_hash, MasterManifest, MasterManifestFile};
 use crate::config::{IngestConfig, IngestTargetConfig, ServerRegion, TableSelection};
 use crate::ingest_engine::{IngestionEngine, MasterSchema};
+use sekai_core::manifest::{manifest_content_hash, MasterManifest, MasterManifestFile};
 
 const FIXTURE: &str = "src/testdata/ingest_fixture";
 const JP: ServerRegion = ServerRegion::Jp;

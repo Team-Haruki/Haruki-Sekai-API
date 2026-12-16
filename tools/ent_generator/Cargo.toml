@@ -6,3 +6,7 @@ edition = "2021"
 [dependencies]
 regex = "1"
 serde_json = "1"
+
+# Its own workspace (and lock file): not a member of the repository root
+# workspace.
+[workspace]

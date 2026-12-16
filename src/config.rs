@@ -1,50 +1,12 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServerRegion {
-    Jp,
-    En,
-    Tw,
-    Kr,
-    Cn,
-}
-
-impl ServerRegion {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ServerRegion::Jp => "jp",
-            ServerRegion::En => "en",
-            ServerRegion::Tw => "tw",
-            ServerRegion::Kr => "kr",
-            ServerRegion::Cn => "cn",
-        }
-    }
-
-    pub fn is_cp_server(&self) -> bool {
-        matches!(self, ServerRegion::Jp | ServerRegion::En)
-    }
-}
-
-impl std::str::FromStr for ServerRegion {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "jp" => Ok(ServerRegion::Jp),
-            "en" => Ok(ServerRegion::En),
-            "tw" => Ok(ServerRegion::Tw),
-            "kr" => Ok(ServerRegion::Kr),
-            "cn" => Ok(ServerRegion::Cn),
-            _ => Err(format!("Unknown server region: {}", s)),
-        }
-    }
-}
+/// Re-exported from `sekai-core`, where every role shares it.
+pub use sekai_core::ServerRegion;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RedisConfig {
@@ -118,8 +80,14 @@ fn default_max_connections() -> u32 {
     10
 }
 
+/// Files ingested concurrently by default. Each in-flight file holds at most
+/// a few row batches in memory, so this bounds the ingest footprint on a
+/// shared node; raise it via `master_database.ingest_concurrency` where RAM
+/// allows. Also `ingest_engine::DEFAULT_INGEST_CONCURRENCY`.
+pub const DEFAULT_INGEST_CONCURRENCY: usize = 2;
+
 fn default_ingest_concurrency() -> usize {
-    crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY
+    DEFAULT_INGEST_CONCURRENCY
 }
 
 impl Default for DatabaseConfig {
@@ -794,13 +762,7 @@ fn default_stage_bytes() -> u64 {
     50 * 1024 * 1024
 }
 fn default_ingest_regions() -> Vec<ServerRegion> {
-    vec![
-        ServerRegion::Jp,
-        ServerRegion::En,
-        ServerRegion::Tw,
-        ServerRegion::Kr,
-        ServerRegion::Cn,
-    ]
+    ServerRegion::ALL.to_vec()
 }
 fn default_ingest_schema() -> String {
     "schema_info.json".to_string()
@@ -954,28 +916,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn server_regions_parse_and_report_protocol_family() {
-        let cases = [
-            ("JP", ServerRegion::Jp, true),
-            ("en", ServerRegion::En, true),
-            ("Tw", ServerRegion::Tw, false),
-            ("kr", ServerRegion::Kr, false),
-            ("CN", ServerRegion::Cn, false),
-        ];
-
-        for (input, expected, is_cp) in cases {
-            let parsed: ServerRegion = input.parse().unwrap();
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.as_str(), input.to_ascii_lowercase());
-            assert_eq!(parsed.is_cp_server(), is_cp);
-        }
-        assert_eq!(
-            "unknown".parse::<ServerRegion>().unwrap_err(),
-            "Unknown server region: unknown"
-        );
-    }
 
     /// The shipped template must keep parsing into `Config` with the values
     /// it documents: operators copy it, so a renamed key or changed type in

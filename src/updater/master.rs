@@ -148,19 +148,8 @@ struct AssetUpdaterPayload {
     app_version: String,
 }
 
-/// The appVersion/appHash a login actually used, as reported by the account
-/// node. Empty fields mean "unknown, keep what is on disk".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AppIdentity {
-    pub app_version: String,
-    pub app_hash: String,
-}
-
-impl AppIdentity {
-    pub fn is_known(&self) -> bool {
-        !self.app_version.trim().is_empty() || !self.app_hash.trim().is_empty()
-    }
-}
+/// Defined in `sekai-core` (shared with the registry).
+pub use sekai_core::version::AppIdentity;
 
 /// Overwrite the appVersion/appHash fields of the version file at `path`
 /// with `app` (non-empty fields only; appVersion through
@@ -1669,16 +1658,8 @@ fn merge_version_state(
     }
 }
 
-/// True if `s` can be safely embedded in a filename within the intended
-/// directory: non-empty, no path separators, and not a dot-relative component.
-pub(crate) fn is_safe_path_component(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && !s.contains('/')
-        && !s.contains('\\')
-        && !s.contains('\0')
-}
+/// Defined in `sekai-core` (shared with the registry).
+pub(crate) use sekai_core::fs::is_safe_path_component;
 
 #[cfg(test)]
 #[path = "master_fixture_tests.rs"]

@@ -1547,6 +1547,7 @@ dependencies = [
  "rmp-serde",
  "rmpv",
  "sea-orm",
+ "sekai-core",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4158,6 +4159,24 @@ checksum = "cc1f0cbffaac4852523ce30d8bd3c5cdc873501d96ff467ca09b6767bb8cd5c0"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "sekai-core"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sonic-rs",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "yaml_serde",
 ]
 
 [[package]]

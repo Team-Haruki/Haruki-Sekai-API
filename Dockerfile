@@ -6,6 +6,7 @@ WORKDIR /app
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY crates ./crates
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
@@ -15,6 +16,7 @@ RUN cargo chef cook --release --locked --recipe-path recipe.json \
     --bin egress_relay
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY crates ./crates
 RUN cargo build --release --locked \
     --bin haruki-sekai-api --bin master_registry --bin master_ingest --bin run_ingest \
     --bin egress_relay

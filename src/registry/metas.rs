@@ -22,9 +22,9 @@ use tracing::{info, warn};
 
 use super::encoding::Coding;
 use super::state::{is_hex_digest, RegistryState};
-use crate::client::helper::write_file_atomic;
 use crate::config::{Config, ServerRegion};
 use crate::error::AppError;
+use sekai_core::fs::write_file_atomic;
 
 /// Community-maintained upstream, updated alongside game releases. Note the
 /// `-tc` suffix for TW.

@@ -587,156 +587,31 @@ pub async fn get_master_version(
     }
 }
 
-/// One master file as listed by the manifest.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct MasterManifestFile {
-    pub name: String,
-    pub size: u64,
-    pub sha256: String,
-}
+// The manifest, its content hash and the bundle format moved to
+// `sekai-core` (the registry and the ingest use them without this module);
+// re-exported here, the fallible helpers with their errors as `AppError`.
+pub use sekai_core::manifest::{
+    manifest_content_hash, MasterManifest, MasterManifestFile, MasterUpdatedNotice,
+};
 
-/// What a region's master directory currently holds: the version identity
-/// (as the version file records it) plus every `*.json` with its size and
-/// SHA-256. Consumers and the master data manager use it to decide whether
-/// to pull and which files changed, without downloading the bundle.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MasterManifest {
-    pub server: String,
-    pub app_version: String,
-    pub app_hash: String,
-    pub data_version: String,
-    pub asset_version: String,
-    pub asset_hash: String,
-    pub cdn_version: i32,
-    pub generated_at: String,
-    /// SHA-256 over the `name:sha256` lines of `files`: identifies the file
-    /// set independently of when it was published. Immutable manifest and
-    /// blob URLs key on it.
-    #[serde(default)]
-    pub content_hash: String,
-    /// HEAD of the git repository the master directory lives in, when it is
-    /// one (the five region mirrors are). The version reference consumers
-    /// pin; `None` outside a repository.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_commit: Option<String>,
-    pub files: Vec<MasterManifestFile>,
-}
-
-/// Digest of a manifest's file set (names and digests only), independent of
-/// the manifest's timestamp and version fields.
-pub fn manifest_content_hash(files: &[MasterManifestFile]) -> String {
-    use sha2::Digest as _;
-    let mut hasher = sha2::Sha256::new();
-    for file in files {
-        hasher.update(file.name.as_bytes());
-        hasher.update(b":");
-        hasher.update(file.sha256.as_bytes());
-        hasher.update(b"\n");
-    }
-    hex::encode(hasher.finalize())
-}
-
-/// `git rev-parse HEAD` for the repository containing `master_dir`, if any.
-fn git_head_of(master_dir: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(master_dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (head.len() == 40 && head.chars().all(|c| c.is_ascii_hexdigit())).then_some(head)
-}
-
-/// Digest cache keyed by path and validated by (mtime, size), so a manifest
-/// request only hashes files that changed since the last one. Process-wide:
-/// master directories are few and their entries change only on updates.
-type DigestCache =
-    std::collections::HashMap<std::path::PathBuf, (std::time::SystemTime, u64, String)>;
-static DIGEST_CACHE: std::sync::LazyLock<parking_lot::Mutex<DigestCache>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// SHA-256 of a master file, served from the (mtime, size)-validated cache.
+/// SHA-256 of a master file, served from the (mtime, size)-validated cache
+/// ([`sekai_core::manifest::file_sha256`]).
 pub fn file_sha256(path: &std::path::Path, meta: &std::fs::Metadata) -> Result<String, AppError> {
-    use sha2::Digest as _;
-    let key = (meta.modified()?, meta.len());
-    if let Some((mtime, len, digest)) = DIGEST_CACHE.lock().get(path) {
-        if (*mtime, *len) == key {
-            return Ok(digest.clone());
-        }
-    }
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = sha2::Sha256::new();
-    // digest 0.11 dropped the `io::Write` impl, so feed the hasher by hand.
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = std::io::Read::read(&mut file, &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hex::encode(hasher.finalize());
-    DIGEST_CACHE
-        .lock()
-        .insert(path.to_path_buf(), (key.0, key.1, digest.clone()));
-    Ok(digest)
+    Ok(sekai_core::manifest::file_sha256(path, meta)?)
 }
 
-/// Build the manifest for `master_dir` (blocking: hashes changed files).
+/// Build the manifest for `master_dir` (blocking: hashes changed files;
+/// [`sekai_core::manifest::build_master_manifest`]).
 pub fn build_master_manifest(
     region: ServerRegion,
     master_dir: &str,
     version_path: &str,
 ) -> Result<MasterManifest, AppError> {
-    let version: crate::client::helper::VersionInfo = if version_path.is_empty() {
-        Default::default()
-    } else {
-        let data = std::fs::read(version_path)
-            .map_err(|e| AppError::IoError(format!("version file: {e}")))?;
-        sonic_rs::from_slice(&data)
-            .map_err(|e| AppError::ParseError(format!("version file: {e}")))?
-    };
-    let mut entries: Vec<(String, std::path::PathBuf, std::fs::Metadata)> = Vec::new();
-    for entry in std::fs::read_dir(master_dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // Follow symlinks so the manifest describes the same files the bundle
-        // archives (`build_master_tar` uses `Path::is_file`, which follows).
-        let meta = std::fs::metadata(entry.path())?;
-        if !meta.is_file() || !name.ends_with(".json") || name.starts_with('.') {
-            continue;
-        }
-        entries.push((name, entry.path(), meta));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let files = entries
-        .iter()
-        .map(|(name, path, meta)| {
-            Ok(MasterManifestFile {
-                name: name.clone(),
-                size: meta.len(),
-                sha256: file_sha256(path, meta)?,
-            })
-        })
-        .collect::<Result<Vec<_>, AppError>>()?;
-    Ok(MasterManifest {
-        server: region.as_str().to_string(),
-        app_version: version.app_version,
-        app_hash: version.app_hash,
-        data_version: version.data_version,
-        asset_version: version.asset_version,
-        asset_hash: version.asset_hash,
-        cdn_version: version.cdn_version,
-        generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        content_hash: manifest_content_hash(&files),
-        git_commit: git_head_of(master_dir),
-        files,
-    })
+    Ok(sekai_core::manifest::build_master_manifest(
+        region,
+        master_dir,
+        version_path,
+    )?)
 }
 
 /// GET /internal/master/{server}/manifest — version identity plus the
@@ -829,8 +704,10 @@ pub async fn get_master_bundle(
             // filesystem now and its blocks are freed when streaming ends,
             // even if the response is aborted midway.
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            let stream =
-                tokio_util::io::ReaderStream::with_capacity(file, crate::utils::FILE_STREAM_CHUNK);
+            let stream = tokio_util::io::ReaderStream::with_capacity(
+                file,
+                sekai_core::fs::FILE_STREAM_CHUNK,
+            );
             (
                 StatusCode::OK,
                 [("content-type", "application/x-tar")],
@@ -845,52 +722,18 @@ pub async fn get_master_bundle(
     }
 }
 
-/// Tar up every `*.json` in `master_dir` (flat, no directories) plus the
-/// version file under `BUNDLE_VERSION_ENTRY`, writing to `out_path`.
+/// Tar up every `*.json` in `master_dir` plus the version file
+/// ([`sekai_core::manifest::build_master_tar`]).
 pub fn build_master_tar(
     master_dir: &str,
     version_path: &str,
     out_path: &std::path::Path,
 ) -> Result<(), AppError> {
-    let file = std::fs::File::create(out_path)?;
-    let mut builder = tar::Builder::new(std::io::BufWriter::new(file));
-    let mut count = 0usize;
-    for entry in std::fs::read_dir(master_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_file() || !name.ends_with(".json") || name.starts_with('.') {
-            continue;
-        }
-        builder
-            .append_path_with_name(&path, &name)
-            .map_err(AppError::from)?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(AppError::NotFound("master directory is empty".to_string()));
-    }
-    if !version_path.is_empty() && std::path::Path::new(version_path).is_file() {
-        builder
-            .append_path_with_name(version_path, crate::updater::sync::BUNDLE_VERSION_ENTRY)
-            .map_err(AppError::from)?;
-    }
-    let writer = builder.into_inner().map_err(AppError::from)?;
-    use std::io::Write;
-    writer
-        .into_inner()
-        .map_err(|e| AppError::IoError(e.to_string()))?
-        .flush()
-        .map_err(AppError::from)?;
-    Ok(())
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MasterUpdatedNotice {
-    pub server: String,
-    #[serde(default)]
-    pub data_version: String,
+    Ok(sekai_core::manifest::build_master_tar(
+        master_dir,
+        version_path,
+        out_path,
+    )?)
 }
 
 /// POST /internal/master-updated — webhook from a region's owner node after it

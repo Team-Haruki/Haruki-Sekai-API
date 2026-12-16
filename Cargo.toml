@@ -1,32 +1,33 @@
-[package]
-name = "haruki-sekai-api"
-version = "6.35.0"
+[workspace]
+# The app package (this directory: `haruki-sekai-api` lib and binaries) plus
+# leaf crates under crates/. `default-members` makes a plain `cargo build`,
+# `cargo test` or `cargo clippy` at the root cover every member.
+members = [".", "crates/sekai-core"]
+default-members = [".", "crates/sekai-core"]
+# A separate Cargo project (its own lock file), not a workspace member.
+exclude = ["tools/ent_generator"]
+resolver = "2"
+
+[workspace.package]
 edition = "2021"
 authors = ["Haruki Dev Team"]
-description = "Haruki Sekai API - Rust Edition"
 rust-version = "1.94"
 
-[dependencies]
+[workspace.dependencies]
+sekai-core = { path = "crates/sekai-core" }
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
 futures = "0.3"
 tar = "0.4"
-zstd = "0.14"
 axum = { version = "0.8", features = ["macros"] }
-# Own HTTP/1 accept loop (`server.rs`): axum::serve exposes neither TCP
-# keepalive on accepted sockets nor hyper's header-read timeout.
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "service", "http1"] }
 socket2 = "0.6"
-tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "compression-zstd"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip", "brotli", "zstd", "query", "http2"] }
 sonic-rs = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 indexmap = { version = "2", features = ["serde"] }
 rmp-serde = "1"
 rmpv = "1"
-rmp = "0.8"
 cipher = "0.5"
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
@@ -34,18 +35,67 @@ hex = "0.4"
 sha2 = "0.11"
 base64 = "0.23"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
-sea-orm = { version = "2.0.0-rc.40", features = ["sqlx-sqlite", "sqlx-mysql", "sqlx-postgres", "runtime-tokio-rustls", "macros"] }
-redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
-tokio-cron-scheduler = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 anyhow = "1"
 parking_lot = "0.12"
-regex = "1"
 chrono = "0.4"
+tower = { version = "0.5", features = ["util"] }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+
+[package]
+name = "haruki-sekai-api"
+# Stays a literal: the release gate checks the tag against it.
+version = "6.35.0"
+edition.workspace = true
+authors.workspace = true
+description = "Haruki Sekai API - Rust Edition"
+rust-version.workspace = true
+
+[dependencies]
+sekai-core.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
+futures.workspace = true
+tar.workspace = true
+zstd = "0.14"
+axum.workspace = true
+# Own HTTP/1 accept loop (`server.rs`): axum::serve exposes neither TCP
+# keepalive on accepted sockets nor hyper's header-read timeout.
+hyper.workspace = true
+hyper-util.workspace = true
+socket2.workspace = true
+tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "compression-zstd"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip", "brotli", "zstd", "query", "http2"] }
+sonic-rs.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+indexmap.workspace = true
+rmp-serde.workspace = true
+rmpv.workspace = true
+rmp = "0.8"
+cipher.workspace = true
+aes.workspace = true
+cbc.workspace = true
+hex.workspace = true
+sha2.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+sea-orm = { version = "2.0.0-rc.40", features = ["sqlx-sqlite", "sqlx-mysql", "sqlx-postgres", "runtime-tokio-rustls", "macros"] }
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+tokio-cron-scheduler = "0.15"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+regex = "1"
+chrono.workspace = true
 num_enum = "0.7"
 notify = "9.0.0-rc.4"
 figment = { version = "0.10", features = ["yaml", "env"] }
@@ -59,13 +109,13 @@ mimalloc = "0.1"
 # registry's precompressed music_metas copies.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # bench_stages drives the router in-process.
-tower = { version = "0.5", features = ["util"] }
+tower.workspace = true
 bytes = "1"
 # Prometheus `/metrics` (`telemetry.rs`): the facade plus the exporter's
 # recorder only; rendering happens in our own axum handler, so no listener,
 # push gateway or TLS stack.
-metrics = "0.25"
-metrics-exporter-prometheus = { version = "0.19", default-features = false }
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 
 [dev-dependencies]
 # Parses the scheduler's cron expressions the way tokio-cron-scheduler does.

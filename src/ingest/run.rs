@@ -14,10 +14,10 @@ use tracing::{debug, info, warn};
 
 use super::registry_client::{Gone, RegistryClient};
 use super::target::{write_file, RegionLock, StateRow, TablePlan, Target, VersionRow};
-use crate::api::internal::{MasterManifest, MasterManifestFile};
-use crate::client::helper::compare_version;
 use crate::config::ServerRegion;
 use crate::ingest_engine::{is_legacy_skipped_table, stream_rows, CHANNEL_DEPTH, ROWS_PER_BATCH};
+use sekai_core::manifest::{MasterManifest, MasterManifestFile};
+use sekai_core::version::compare_version;
 
 /// Every receiver of a file went away (each target that needed it already
 /// failed): not a problem with the blob, the other targets carry on.
