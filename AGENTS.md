@@ -46,6 +46,8 @@ src/
                              game byte stream, master version/bundle, update webhook,
                              app-identity push, egress status/switch, account
                              push); gated by backend.internal_token
+    wire_tests.rs          – Golden tests of the /internal wire contract against
+                             src/testdata/wire/ (DTOs, envelopes, handler responses)
   client/
     sekai_client.rs        – Core game client (login, encrypted API calls, retry)
     egress.rs              – EgressPool: per-region egress routes, differential
@@ -68,6 +70,8 @@ src/
                              remote-account), master sync poll; warns that the old
                              app-hash polling settings are ignored
     master.rs              – MasterUpdater: version check, download, git push, DB ingest
+    master_fixture_tests.rs – Byte-equality harness of the decoder on private real
+                             payloads (`HARUKI_MASTER_FIXTURES_DIR`, docs/master-fixtures.md)
     account_sync.rs        – Master-side account push to standby nodes
                              (`account_sync.peers`): startup, account reload, 10 min
     sync.rs                – MasterSyncer: pull master bundles from an owner node
@@ -116,6 +120,8 @@ tools/
 docs/
   nuverse-schema-guide.md  – Nuverse schema assets: layout, field naming, update workflow
   metrics.md               – Every Prometheus metric, its labels, access and suggested alerts
+  master-fixtures.md       – Private real-payload fixtures for the master byte-equality harness:
+                             layout, case.json, how to capture a case
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
   migrations/              – Hand-written, idempotent DDL for ingest targets that run with
@@ -125,6 +131,8 @@ Data/registry/             – Default `registry.state_dir` (runtime, git-ignore
                              JSON state (per-region manifests); music_metas blobs
 Data/structures/           – Committed Nuverse schema assets (nuverse_schema_bundle.json,
                              *.avsc; versioned copies under 6.0.0/ and 6.4.0/)
+src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
+                             kind table (kind, message, HTTP status, failover class)
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
 tests/http_server.rs       – Integration test of the shared server loop (idle close,
                              long streamed responses, graceful shutdown)
@@ -463,6 +471,17 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `updater::master_stream::tests::peak_memory_probe` (~500 MB msgpack) and
   `ingest_engine::test_direct_ingestion` (hard-coded local DSN), so CI filters to
   `--ignored --test-threads=1 ingest::tests postgres`
+- A PostgreSQL test outside `src/ingest/tests.rs` must have `postgres` in its name, or CI's
+  filter never runs it
+- `src/testdata/wire/` is the node-to-node protocol: a failing `api::wire_tests` or
+  `upstream::tests::app_error_kinds_match_the_wire_table` means a wire change. Make it additive
+  (new optional fields) and update the fixture on purpose; never edit a fixture to make an
+  unintended change pass
+- Router-level behaviour (auth, `/internal` gating) is tested through
+  `create_router(state).oneshot(...)`; `test_support` has a fake Redis, a fake peer node and a
+  bare `AppState`
+- Master decoder changes: run the byte-equality harness on the private fixtures
+  (`docs/master-fixtures.md`) before shipping
 - Return type: `anyhow::Result<()>` for tests with fallible operations
 
 ## Building

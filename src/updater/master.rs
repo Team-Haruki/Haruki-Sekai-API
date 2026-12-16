@@ -1533,6 +1533,10 @@ pub(crate) fn is_safe_path_component(s: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "master_fixture_tests.rs"]
+mod fixture_tests;
+
+#[cfg(test)]
 mod tests {
     use axum::body::Body;
     use axum::extract::State;
