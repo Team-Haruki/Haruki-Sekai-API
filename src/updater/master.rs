@@ -766,7 +766,7 @@ impl MasterUpdater {
     }
 
     async fn login_with_version_refresh(&self, session: &AccountSession) -> Option<LoginResponse> {
-        match self.client.login_locked(session).await {
+        match self.client.probe_login_locked(session).await {
             Ok(response) => Some(response),
             Err(AppError::UpgradeRequired) => {
                 warn!(
@@ -782,7 +782,7 @@ impl MasterUpdater {
                     return None;
                 }
                 self.client
-                    .login_locked(session)
+                    .probe_login_locked(session)
                     .await
                     .map_err(|e| {
                         error!(

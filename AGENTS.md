@@ -194,6 +194,12 @@ thumbnails keep the node's default client. Rules to keep when touching this code
 - Call failures (no HTTP response) and login failures are separate streaks. Any HTTP
   answer clears the call streak; a login that never reached the game (`NetworkError`)
   never closes the gate; on a single-route region call failures are not counted at all
+- Version-check logins (the producer's `login_with_version_refresh`, `/internal/login-probe`) go
+  through `probe_login_locked`, never `login_locked`: a failure is logged and counted
+  (`haruki_sekai_version_probe_logins_total`) but never enters the failure streak, probes no
+  standby and never closes the gate. A closed gate still fails them fast without taking the
+  half-open probe slot (`EgressPool::closed_gate_error`); a success is reported like any login
+  (a login-caused gate reopens, a futility gate does not)
 - Lock order is `login_lock` then `api_lock` wherever both are held (`egress_tick`, the
   metadata fetch inside a recovery). No parking_lot guard is held across an `.await`
 - A switch invalidates every other session (`needs_login`); they log in through the

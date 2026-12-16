@@ -1364,6 +1364,55 @@ impl SekaiClient {
         }
     }
 
+    /// A version-check login (the producer's every-minute check, or
+    /// `/internal/login-probe` on behalf of a remote producer), with the
+    /// caller holding the account's API lock.
+    ///
+    /// It logs in like [`Self::login_locked`] (same route, cookie and
+    /// provider recovery) but stays out of the serving route's verdicts: a
+    /// failure is not counted toward the egress failure streak, probes no
+    /// standby and never closes the login gate; nothing here counts toward
+    /// futility. A closed gate still fails it fast (without taking the
+    /// gate's half-open probe slot). A success is reported like any login:
+    /// it proves logins work on the route, and a login-caused gate reopens
+    /// (a futility gate does not). The outcome is logged and counted in
+    /// `haruki_sekai_version_probe_logins_total`.
+    pub(crate) async fn probe_login_locked(
+        &self,
+        session: &AccountSession,
+    ) -> Result<LoginResponse, AppError> {
+        if let Some(gated) = self.egress.closed_gate_error() {
+            telemetry::version_probe_login(self.region, "gated");
+            return Err(gated);
+        }
+        let (epoch, http) = self.egress.active();
+        let mut result = match self.login_via(session, &http, None).await {
+            Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
+                self.retry_provider_login(session, &http, error).await
+            }
+            result => result,
+        };
+        if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
+            result = self.login_via(session, &http, None).await;
+        }
+        match &result {
+            Ok(_) => {
+                session.mark_logged_in(epoch);
+                self.egress.note_login_success(epoch);
+                telemetry::version_probe_login(self.region, "ok");
+            }
+            Err(error) => {
+                warn!(
+                    "{} Version-check login failed (not counted against the egress route): {}",
+                    self.region.as_str().to_uppercase(),
+                    error
+                );
+                telemetry::version_probe_login(self.region, "failed");
+            }
+        }
+        result
+    }
+
     /// Log `session` in through each standby route of `evaluation`. The first
     /// one that accepts the login becomes the active route; otherwise the
     /// evaluation is handed back for the caller's verdict.
@@ -3772,6 +3821,120 @@ mod tests {
         );
         primary.task.abort();
         standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The producer's every-minute version check logs in with a serving
+    // account. Its failures must not count against the serving egress route:
+    // before, two failed checks across two accounts probed the standbys and
+    // closed the login gate for the region's real traffic.
+    #[tokio::test]
+    async fn version_check_logins_never_close_the_gate_or_probe_standbys() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let primary = spawn_route(200, 200).await;
+        let standby = spawn_route(200, 200).await;
+        let (client, root) =
+            make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+        write_accounts(&root, &["10", "11"]);
+        client.reload_accounts().await.unwrap();
+        assert_eq!((primary.logins(), standby.logins()), (2, 0));
+
+        primary.set_login_status(403);
+        for _ in 0..4 {
+            let session = client.get_session().unwrap();
+            let _api = session.lock_api().await;
+            assert!(client.probe_login_locked(&session).await.is_err());
+        }
+        let status = client.egress.status();
+        assert_eq!(status.active, "primary");
+        assert!(!status.gated, "version checks never close the gate");
+        assert_eq!(status.switches, 0);
+        assert_eq!(standby.logins(), 0, "and never probe a standby");
+        assert_eq!(primary.logins(), 6);
+        let en = ("region", "en");
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
+            4
+        );
+
+        // Serving logins still do: two failures across two accounts probe
+        // the standby, which accepts the account, so the region moves.
+        for _ in 0..2 {
+            let session = client.get_session().unwrap();
+            let _ = client.login(&session).await;
+        }
+        assert_eq!(client.egress.active_name(), "standby");
+        assert_eq!(standby.logins(), 1);
+        let session = client.get_session().unwrap();
+        let _api = session.lock_api().await;
+        client.probe_login_locked(&session).await.unwrap();
+        assert_eq!(
+            standby.logins(),
+            2,
+            "a version check follows the active route"
+        );
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "ok")]),
+            1
+        );
+        primary.task.abort();
+        standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A closed gate still stops a version check (no login leaves the node),
+    // and the check does not take the half-open probe slot that serving
+    // traffic gets when the backoff runs out. A success reopens a gate a
+    // login failure closed.
+    #[tokio::test]
+    async fn version_check_logins_respect_a_closed_gate_without_taking_its_probe() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let game = spawn_route(403, 200).await;
+        let (client, root) = make_client(ServerRegion::En, &game.url).await;
+        write_accounts(&root, &["10", "11"]);
+        client.reload_accounts().await.unwrap();
+        assert!(
+            client.egress.is_gated(),
+            "uniform rejection closes the gate"
+        );
+        let logins = game.logins();
+
+        let session = client.get_session().unwrap();
+        {
+            let _api = session.lock_api().await;
+            assert!(client.probe_login_locked(&session).await.is_err());
+        }
+        assert_eq!(game.logins(), logins, "no login behind a closed gate");
+        let en = ("region", "en");
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "gated")]),
+            1
+        );
+
+        // Backoff over: the check logs in (and fails) without re-arming the
+        // gate, so the next serving login is still the half-open probe.
+        client.egress.expire_timers_for_test();
+        {
+            let _api = session.lock_api().await;
+            assert!(client.probe_login_locked(&session).await.is_err());
+        }
+        assert_eq!(game.logins(), logins + 1);
+        assert!(client.egress.closed_gate_error().is_none());
+        assert!(client.egress.check_gate().is_ok(), "the probe slot is free");
+        assert!(client.egress.closed_gate_error().is_some());
+
+        // A successful check reopens a login-caused gate.
+        game.set_login_status(200);
+        client.egress.expire_timers_for_test();
+        {
+            let _api = session.lock_api().await;
+            client.probe_login_locked(&session).await.unwrap();
+        }
+        assert!(!client.egress.is_gated());
+        client.get_game_api(PROFILE, None).await.unwrap();
+        game.task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 
