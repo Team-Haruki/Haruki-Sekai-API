@@ -20,38 +20,25 @@ redis:
 backend:
   host: "0.0.0.0"
   port: 9999
-  ssl: false
-  ssl_cert: ""
-  ssl_key: ""
-  log_level: "INFO"
-  main_log_file: "./main.log" # output to console if empty
-  access_log: "${time} ${ip} ${status} ${method} ${path}\n"
-  access_log_path: "./access.log" # output to console if empty
+  log_level: "INFO" # default filter for this crate's logs (console); RUST_LOG wins when set
   sekai_user_jwt_signing_key: ""
   # Shared secret other Haruki nodes must present (Authorization: Bearer ...)
   # to call this node's /internal/* endpoints. Empty disables them entirely.
   # It also gates GET /metrics (Prometheus, docs/metrics.md) on this server and,
   # when set, on master_registry and master_ingest started with this file.
   internal_token: ""
-  enable_trust_proxy: true
-  trusted_proxies:
-    - "127.0.0.0/8"
-    - "::1/128"
-    - "192.168.0.0/16"
-    - "172.16.0.0/12"
-    - "100.64.0.0/10"
-    - "10.0.0.0/8"
-  proxy_header: "X-Forwarded-For"
+  # Keys of the old Go server (ssl, ssl_cert, ssl_key, main_log_file, access_log,
+  # access_log_path, enable_trust_proxy, trusted_proxies, proxy_header, and `driver`
+  # under database/master_database) are ignored; existing files that still carry
+  # them keep working. TLS and access logs belong to the reverse proxy in front.
 
 database:
-  enabled: true # set it to false if not using database
-  driver: "postgres" # sqlite | mysql | postgres
-  dsn: "postgres://user:pass@host:port/database?sslmode=disable"
+  enabled: true # set it to false if not using database (the API then runs in open mode)
+  dsn: "postgres://user:pass@host:port/database?sslmode=disable" # postgres://, sqlite:// or mysql://
   max_connections: 25
 
 master_database:
   enabled: false # set to true to enable master data ingestion into PostgreSQL
-  driver: "postgres"
   dsn: "postgres://haruki:sekai@localhost:5432/master_data"
   max_connections: 10
   ingest_concurrency: 2 # master JSON files ingested at once; each holds only a few row batches in memory
@@ -244,7 +231,7 @@ servers:
     master_dir: ""
     version_path: ""
     nuverse_master_data_url: ""
-    nuverse_schema_bundle_path: "Data/structures/6.0.0/nuverse_schema_bundle.json"
+    nuverse_schema_bundle_path: "Data/structures/6.4.0/nuverse_schema_bundle.json"
     enable_master_updater: true # check for master data updates periodically
     master_updater_cron: "7 * * * * *" # cron expression, this mean "execute it at every minute at second 7"
 

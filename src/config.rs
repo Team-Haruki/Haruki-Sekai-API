@@ -1031,16 +1031,69 @@ mod tests {
         assert!(jp.require_cookies);
         assert!(jp.prune_stale);
         assert_eq!((jp.prune_min_ratio, jp.prune_max_files), (0.75, 10));
-        assert_eq!(
-            config.servers[&ServerRegion::Kr].nuverse_schema_bundle_path,
-            "Data/structures/6.0.0/nuverse_schema_bundle.json"
-        );
-        for region in [ServerRegion::Tw, ServerRegion::Cn] {
+        // Every Nuverse region on the bundle its 6.4 data needs (a 6.0.0
+        // bundle silently mislabels int-keyed tables such as gachas).
+        for region in [ServerRegion::Tw, ServerRegion::Kr, ServerRegion::Cn] {
             assert_eq!(
                 config.servers[&region].nuverse_schema_bundle_path,
                 "Data/structures/6.4.0/nuverse_schema_bundle.json"
             );
         }
+    }
+
+    /// Keys of the Go server are gone from the template, and a file that
+    /// still carries them parses to the same `Config` as one without.
+    #[test]
+    fn go_era_keys_are_not_in_the_template_and_stay_ignored() {
+        let template = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/haruki-sekai-configs.example.yaml"
+        ));
+        const GO_ERA: [&str; 10] = [
+            "ssl",
+            "ssl_cert",
+            "ssl_key",
+            "main_log_file",
+            "access_log",
+            "access_log_path",
+            "enable_trust_proxy",
+            "trusted_proxies",
+            "proxy_header",
+            "driver",
+        ];
+        for line in template.lines() {
+            let key = line.trim_start().split(':').next().unwrap_or_default();
+            assert!(
+                line.trim_start().starts_with('#') || !GO_ERA.contains(&key),
+                "{line}"
+            );
+        }
+        let legacy: Config = serde_yaml::from_str(
+            r#"
+backend:
+  port: 9998
+  ssl: false
+  ssl_cert: ""
+  ssl_key: ""
+  main_log_file: "./main.log"
+  access_log: "${time} ${ip}\n"
+  access_log_path: "./access.log"
+  enable_trust_proxy: true
+  trusted_proxies: ["127.0.0.0/8"]
+  proxy_header: "X-Forwarded-For"
+database:
+  enabled: true
+  driver: "postgres"
+  dsn: "postgres://u:p@h/d"
+master_database:
+  driver: "postgres"
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.backend.port, 9998);
+        assert!(legacy.database.enabled);
+        assert_eq!(legacy.database.dsn, "postgres://u:p@h/d");
+        assert!(!legacy.master_database.enabled);
     }
 
     #[test]
