@@ -98,9 +98,9 @@ splits), `login_metadata`, `other`.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `haruki_sekai_master_runs_total` | counter | `region`, `result` | Update checks: `ok` (new master data written), `no_change`, `failed`. A check skipped because one is still running is not counted |
+| `haruki_sekai_master_runs_total` | counter | `region`, `result` | Update checks: `ok` (new master data written), `no_change`, `failed`, `backoff` (a new version whose production failed before and is held back: the check logged in but downloaded nothing; waits 1 min doubling to 30 min per version). A check skipped because one is still running is not counted |
 | `haruki_sekai_master_last_run_timestamp_seconds` | gauge | `region` | Unix time the last check finished |
-| `haruki_sekai_master_last_result` | gauge | `region`, `result` | 1 for the last check's result, 0 for the other two |
+| `haruki_sekai_master_last_result` | gauge | `region`, `result` | 1 for the last check's result, 0 for the others |
 | `haruki_sekai_master_run_duration_seconds` | histogram | `region` | Check duration |
 | `haruki_sekai_master_data_version_info` | gauge | `region`, `data_version` | 1 for the data version last written to the version file; the version it replaced (in this process) drops to 0. Query with `== 1` |
 | `haruki_sekai_master_download_bytes_total` | counter | `region` | Encrypted master payload bytes downloaded (CP splits, Nuverse blob) |
@@ -146,6 +146,6 @@ rising means the schema bundle is behind the game: regenerate it
 - `rate(haruki_sekai_login_attempts_total[5m])` well above its baseline (a relogin loop is
   what got an egress IP refused on 2026-11-12)
 - `haruki_sekai_router_breaker_state == 1`
-- `haruki_sekai_master_last_result{result="failed"} == 1` for several checks, or
+- `haruki_sekai_master_last_result{result=~"failed|backoff"} == 1` for several checks, or
   `time() - haruki_sekai_master_last_run_timestamp_seconds` far above the cron interval
 - `increase(haruki_sekai_nuverse_unmapped_array_positions_total[1h]) > 0`

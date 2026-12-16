@@ -310,6 +310,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   The payload carries `app_version`, the appVersion the check logged in with (the account
   node's for a remote login), so an updater 7.3.0+ adopts a new Nuverse app version for the
   job it starts (after its own CDN probe); older updaters ignore the field
+- A version whose production fails (download, decode, save) is held back per region and version
+  (`VersionBackoff` in `master.rs`: 1 min doubling to 30 min; the key is the login's
+  data/asset version, asset hash and cdnVersion). The version check (login) still runs every
+  tick; only the download/decode/save and the asset updater calls wait. Another version, or
+  a check with nothing to produce, starts afresh. Held-back checks count as `backoff` runs
 - Downloaded payloads are decoded table by table with rows streamed (`master_stream.rs`),
   so the producer's peak memory is bounded by one row rather than the whole payload.
   Keep new master consumers on that path — never `unpack_ordered` a whole master.

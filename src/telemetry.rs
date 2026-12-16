@@ -472,16 +472,20 @@ pub enum MasterRunResult {
     Ok,
     NoChange,
     Failed,
+    /// A new version was found but its production is held back after
+    /// earlier failures (per-version backoff); nothing was downloaded.
+    Backoff,
 }
 
 impl MasterRunResult {
-    const ALL: [Self; 3] = [Self::Ok, Self::NoChange, Self::Failed];
+    const ALL: [Self; 4] = [Self::Ok, Self::NoChange, Self::Failed, Self::Backoff];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::NoChange => "no_change",
             Self::Failed => "failed",
+            Self::Backoff => "backoff",
         }
     }
 }

@@ -35,6 +35,98 @@ pub(crate) const MASTER_HEADER_TIMEOUT_SECS: u64 = 120;
 pub(crate) const MASTER_STALL_TIMEOUT_SECS: u64 = 60;
 pub(crate) const MASTER_TOTAL_TIMEOUT_SECS: u64 = 30 * 60;
 
+/// Wait after the first failed production of a version; it doubles with
+/// every further failure of the same version up to
+/// [`VERSION_FAILURE_BACKOFF_MAX`]. The version check itself still runs on
+/// every tick: only the download/decode/save of that version (and the asset
+/// updater calls it triggers) is held back.
+const VERSION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(60);
+const VERSION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// Cron ticks drift by a little; a retry due within this much of a tick
+/// runs on that tick rather than the next one.
+const VERSION_FAILURE_BACKOFF_SLACK: Duration = Duration::from_secs(5);
+
+/// The version a login reported, as far as production goes: a failure is
+/// remembered against this, and any change starts afresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VersionKey {
+    data_version: String,
+    asset_version: String,
+    asset_hash: String,
+    cdn_version: i32,
+}
+
+impl VersionKey {
+    fn of(login: &LoginResponse) -> Self {
+        Self {
+            data_version: login.data_version.clone(),
+            asset_version: login.asset_version.clone(),
+            asset_hash: login.asset_hash.clone(),
+            cdn_version: login.cdn_version,
+        }
+    }
+}
+
+/// Per-version failure backoff of one region's producer. Without it a
+/// version whose production keeps failing (a payload that does not decode, a
+/// CDN blob that is not there yet) is downloaded and decoded every minute
+/// (about 358 MB for CN), holding the process-wide decode permit and calling
+/// the asset updaters again each time.
+#[derive(Debug, Default)]
+struct VersionBackoff {
+    state: Option<VersionFailures>,
+}
+
+#[derive(Debug)]
+struct VersionFailures {
+    key: VersionKey,
+    failures: u32,
+    retry_at: std::time::Instant,
+}
+
+impl VersionBackoff {
+    /// `Some((failures, wait))` while production of `key` is held back.
+    /// Another version forgets the failures of the previous one.
+    fn holds(&mut self, key: &VersionKey, now: std::time::Instant) -> Option<(u32, Duration)> {
+        let state = self.state.as_ref()?;
+        if &state.key != key {
+            self.state = None;
+            return None;
+        }
+        let due = state.retry_at.checked_sub(VERSION_FAILURE_BACKOFF_SLACK)?;
+        (now < due).then(|| (state.failures, state.retry_at - now))
+    }
+
+    /// Production of `key`, started at `started`, failed. Returns the wait
+    /// before the next attempt.
+    fn failed(&mut self, key: &VersionKey, started: std::time::Instant) -> Duration {
+        let failures = match &self.state {
+            Some(state) if &state.key == key => state.failures.saturating_add(1),
+            _ => 1,
+        };
+        let wait = VERSION_FAILURE_BACKOFF_MIN
+            .saturating_mul(1u32 << (failures - 1).min(16))
+            .min(VERSION_FAILURE_BACKOFF_MAX);
+        self.state = Some(VersionFailures {
+            key: key.clone(),
+            failures,
+            retry_at: started + wait,
+        });
+        wait
+    }
+
+    fn succeeded(&mut self) {
+        self.state = None;
+    }
+
+    #[cfg(test)]
+    fn expire(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.retry_at = std::time::Instant::now();
+        }
+    }
+}
+
 /// The asset updater answers 409 both for "a job is already running" (worth
 /// retrying) and for "region `xx` is disabled" on a node that does not own the
 /// region (never going to succeed). Only the latter is matched here.
@@ -426,6 +518,8 @@ pub struct MasterUpdater {
     /// even if the master version is unchanged, so a transient DB failure does not
     /// leave the DB out of sync until the next upstream version bump.
     ingest_failed: std::sync::atomic::AtomicBool,
+    /// Holds back a version whose production keeps failing.
+    backoff: parking_lot::Mutex<VersionBackoff>,
 }
 
 impl MasterUpdater {
@@ -462,6 +556,7 @@ impl MasterUpdater {
             db,
             ingest_concurrency,
             ingest_failed: std::sync::atomic::AtomicBool::new(false),
+            backoff: parking_lot::Mutex::new(VersionBackoff::default()),
         }
     }
 
@@ -499,11 +594,64 @@ impl MasterUpdater {
                 return MasterRunResult::Failed;
             }
         };
+        let started = std::time::Instant::now();
         let Some((session, login_response, remote_app)) = self.load_login_context().await else {
             return MasterRunResult::Failed;
         };
         let (need_master_update, need_asset_update, need_version_save) =
             self.required_updates(&login_response, &current_version);
+        let key = VersionKey::of(&login_response);
+        let retry_ingest = self
+            .ingest_failed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !(need_master_update || need_asset_update || need_version_save || retry_ingest) {
+            // Nothing to produce: whatever failed before is moot now.
+            self.backoff.lock().succeeded();
+        } else if let Some((failures, wait)) = self.backoff.lock().holds(&key, started) {
+            info!(
+                "{} Production of dataVersion {} failed {} time(s); next attempt in {} s",
+                self.region.as_str().to_uppercase(),
+                login_response.data_version,
+                failures,
+                wait.as_secs()
+            );
+            return MasterRunResult::Backoff;
+        }
+        let result = self
+            .produce(
+                session,
+                &login_response,
+                remote_app,
+                current_version,
+                (need_master_update, need_asset_update, need_version_save),
+            )
+            .await;
+        match result {
+            MasterRunResult::Failed => {
+                let wait = self.backoff.lock().failed(&key, started);
+                warn!(
+                    "{} Holding back dataVersion {} for {} s after the failure",
+                    self.region.as_str().to_uppercase(),
+                    login_response.data_version,
+                    wait.as_secs()
+                );
+            }
+            _ => self.backoff.lock().succeeded(),
+        }
+        result
+    }
+
+    /// Everything after the version check: asset updaters, download,
+    /// decode, save and publish.
+    async fn produce(
+        &self,
+        session: Option<Arc<AccountSession>>,
+        login_response: &LoginResponse,
+        remote_app: Option<AppIdentity>,
+        current_version: VersionInfo,
+        (need_master_update, need_asset_update, need_version_save): (bool, bool, bool),
+    ) -> crate::telemetry::MasterRunResult {
+        use crate::telemetry::MasterRunResult;
         if need_asset_update {
             let app_version = self.login_app_version(remote_app.as_ref());
             self.call_all_asset_updaters(
@@ -524,9 +672,9 @@ impl MasterUpdater {
             );
         }
         if need_master_update || retry_ingest {
-            self.log_master_update(&login_response, need_master_update);
+            self.log_master_update(login_response, need_master_update);
             if let Err(e) = self
-                .update_master_data(session.as_deref(), &login_response)
+                .update_master_data(session.as_deref(), login_response)
                 .await
             {
                 error!(
@@ -541,7 +689,7 @@ impl MasterUpdater {
             if let Err(e) = self
                 .save_publish_and_notify(
                     current_version,
-                    &login_response,
+                    login_response,
                     remote_app.as_ref(),
                     need_master_update,
                 )
@@ -2753,6 +2901,130 @@ mod tests {
             server.abort();
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn version_backoff_doubles_to_a_cap_and_resets_on_success_or_a_new_version() {
+        let key = |data: &str| VersionKey {
+            data_version: data.to_string(),
+            asset_version: "6.0.0.2".to_string(),
+            asset_hash: String::new(),
+            cdn_version: 160,
+        };
+        let t0 = std::time::Instant::now();
+        let secs = |s: u64| Duration::from_secs(s);
+        let mut backoff = VersionBackoff::default();
+        assert!(backoff.holds(&key("1"), t0).is_none());
+        let waits: Vec<u64> = (0..8)
+            .map(|_| backoff.failed(&key("1"), t0).as_secs() / 60)
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
+
+        let mut backoff = VersionBackoff::default();
+        assert_eq!(backoff.failed(&key("1"), t0), secs(60));
+        assert_eq!(backoff.holds(&key("1"), t0 + secs(10)), Some((1, secs(50))));
+        // The next minute's tick runs it, even when it fires a little early.
+        assert!(backoff.holds(&key("1"), t0 + secs(57)).is_none());
+        assert_eq!(backoff.failed(&key("1"), t0), secs(120));
+        // Another version is produced at once and starts its own count.
+        assert!(backoff.holds(&key("2"), t0 + secs(1)).is_none());
+        assert_eq!(backoff.failed(&key("1"), t0), secs(60));
+        backoff.succeeded();
+        assert!(backoff.holds(&key("1"), t0 + secs(1)).is_none());
+        assert_eq!(backoff.failed(&key("1"), t0), secs(60));
+    }
+
+    /// A version whose payload does not decode is downloaded once per
+    /// backoff step, not on every minute's check; the check itself (the
+    /// login probe) still runs every time.
+    #[tokio::test]
+    async fn a_failing_version_is_held_back_between_attempts() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let probe = LoginProbeResponse {
+            ok: true,
+            kind: None,
+            message: None,
+            data_version: "6.0.0.49".to_string(),
+            asset_version: "6.0.0.2".to_string(),
+            asset_hash: "new-asset".to_string(),
+            cdn_version: 160,
+            suite_master_split_path: Vec::new(),
+            app_version: String::new(),
+            app_hash: String::new(),
+        };
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let probes = probes.clone();
+            let downloads = downloads.clone();
+            let probe = serde_json::to_vec(&probe).unwrap();
+            move |uri: axum::http::Uri| {
+                let probes = probes.clone();
+                let downloads = downloads.clone();
+                let probe = probe.clone();
+                async move {
+                    let counter = if uri.path().ends_with("/internal/login-probe") {
+                        &probes
+                    } else {
+                        &downloads
+                    };
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (content_type, body) = if uri.path().ends_with("/internal/login-probe") {
+                        ("application/json", probe)
+                    } else {
+                        ("application/octet-stream", b"not a master payload".to_vec())
+                    };
+                    Response::builder()
+                        .header("content-type", content_type)
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = temp_dir();
+        let mut updater = make_updater(ServerRegion::Cn, &url, &root, Vec::new()).await;
+        updater.remote_source = Some(RemoteMasterSource::new(
+            ServerRegion::Cn,
+            &MasterRemoteSourceConfig {
+                url,
+                token: "token".to_string(),
+            },
+            crate::upstream::build_internal_http_client().unwrap(),
+        ));
+        let count =
+            |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
+        let cn = ("region", "cn");
+        let last =
+            |result: &str| capture.gauge(names::MASTER_LAST_RESULT, &[cn, ("result", result)]);
+
+        updater.check_update().await;
+        assert_eq!((count(&probes), count(&downloads)), (1, 1));
+        assert_eq!(last("failed"), Some(1.0));
+        for _ in 0..3 {
+            updater.check_update().await;
+        }
+        assert_eq!((count(&probes), count(&downloads)), (4, 1));
+        assert_eq!(last("backoff"), Some(1.0));
+        assert_eq!(
+            capture.counter(names::MASTER_RUNS, &[cn, ("result", "backoff")]),
+            3
+        );
+        // Due again: one more attempt, then held back for twice as long.
+        updater.backoff.lock().expire();
+        updater.check_update().await;
+        assert_eq!((count(&probes), count(&downloads)), (5, 2));
+        assert_eq!(updater.backoff.lock().state.as_ref().unwrap().failures, 2);
+        updater.check_update().await;
+        assert_eq!(count(&downloads), 2);
+        let persisted: VersionInfo =
+            sonic_rs::from_slice(&std::fs::read(root.join("version.json")).unwrap()).unwrap();
+        assert_eq!(persisted.data_version, "6.0.0.48", "nothing was saved");
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
