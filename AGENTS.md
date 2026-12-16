@@ -14,7 +14,7 @@ src/
   lib.rs                   – Public modules, AppState struct, RequestCoalescer (single-flight)
   config.rs                – YAML config structs with serde defaults
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
-  image_cache.rs           – Single-flight + 60 s in-memory cache of the public image routes
+  image_cache.rs           – Single-flight (+ 60 s memory for content-hashed paths) for the public image routes
   utils.rs                 – retry_async(), CachedResource<T>
   ingest_engine.rs         – Bulk JSON→DB ingestion using schema_info.json (the in-sync path);
                              `MasterSchema` (table map, file→table resolution) shared with ingest/
@@ -605,9 +605,11 @@ the current `v3.24` index.
 5. The public image routes (housing and profile-card thumbnails, custom music score) take no
    caller auth on purpose (consumers fetch them without a token; paths are content hashes) but
    CP ones use a bot session, so they go through `RegionRouter::get_public_image`: concurrent
-   requests for one image share a fetch and a success is kept in memory for 60 s (8 MiB per
-   region router, 2 MiB per image). Never add per-user data to that cache; the mysekai route stays
-   authenticated and uncached
+   requests for one image share a fetch (a cancelled caller hands the fetch to those still
+   waiting), and a success is kept in memory for 60 s (8 MiB per region router, 2 MiB per image)
+   only when the whole path is content hashes (`ImageKind::content_addressed`: the music score).
+   Thumbnails are keyed by an object id that may survive an edit, so they are never kept. Never
+   add per-user data to that cache; the mysekai route stays authenticated and uncached
 
 ### Adding a New Error Variant
 1. Add variant to `AppError` enum in `src/error.rs`

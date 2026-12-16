@@ -93,8 +93,9 @@ splits), `login_metadata`, `other`.
 | `haruki_sekai_api_cache_coalesced_total` | counter | `region`, `cache` | Requests that joined another request's in-flight upstream call |
 
 `cache`: `profile`, `system`, `information`, `ranking_top100`, `ranking_border`,
-`housing_list`, and `public_image` (the unauthenticated image routes' in-memory cache:
-`hit` or `miss`, never Redis). A request whose `{server}` segment is not a known region is
+`housing_list`, and `public_image` (the unauthenticated image routes' single-flight and
+in-memory cache: `hit` or `miss`, never Redis; only the custom music score is kept in memory,
+so thumbnails never `hit`). A request whose `{server}` segment is not a known region is
 not counted.
 
 ### Master producer (`haruki-sekai-api`)

@@ -346,7 +346,8 @@ mod tests {
 
     // The public CP image routes fetch through a bot account's game session
     // with no caller auth. A burst for one image is one game fetch, a repeat
-    // within the window none; responses are byte-identical. The
+    // of a content-hashed one within the window none; responses are
+    // byte-identical. The
     // authenticated mysekai route is left as it was.
     #[tokio::test]
     async fn public_image_routes_share_one_fetch_per_image() {
@@ -415,6 +416,28 @@ mod tests {
             .await;
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+        // Thumbnails are keyed by an object id that may survive an edit: a
+        // burst shares a fetch, but nothing is served from memory later.
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let card = || {
+            get_custom_profile_card_thumbnail(
+                State(state.clone()),
+                Path(("jp".to_string(), "f".repeat(64), uuid.to_string())),
+            )
+        };
+        let housing = || {
+            get_mysekai_housing_thumbnail(
+                State(state.clone()),
+                Path(("jp".to_string(), "f".repeat(64), uuid.to_string())),
+            )
+        };
+        let burst = futures::future::join_all((0..4).map(|_| card())).await;
+        assert!(burst.iter().all(|r| r.status() == StatusCode::OK));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(card().await.status(), StatusCode::OK);
+        assert_eq!(housing().await.status(), StatusCode::OK);
+        assert_eq!(housing().await.status(), StatusCode::OK);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 8);
         server.abort();
     }
 

@@ -155,6 +155,14 @@ pub enum ImageKind {
 }
 
 impl ImageKind {
+    /// Whether the image's whole path is content hashes, so a copy fetched
+    /// once cannot go stale: only the custom music score (two hashes). The
+    /// thumbnails are keyed by a user hash and an object id (housing,
+    /// profile card) that may survive an edit of the object.
+    pub fn content_addressed(&self) -> bool {
+        matches!(self, ImageKind::CpMusicScore)
+    }
+
     /// Content type of a successful fetch. Never `application/json`, which is
     /// what lets the internal endpoint disambiguate bytes from an error
     /// envelope on the same 200 status.
@@ -601,8 +609,9 @@ impl RegionRouter {
 
     /// [`Self::get_image`] for the public (unauthenticated) image routes:
     /// concurrent requests for the same image share one fetch, and a fetched
-    /// image is served from memory for a minute
-    /// ([`crate::image_cache`]). Only successes are kept.
+    /// content-addressed image (the custom music score) is served from
+    /// memory for a minute ([`crate::image_cache`]); thumbnails are only
+    /// coalesced. Only successes are kept.
     pub async fn get_public_image(
         &self,
         kind: ImageKind,
@@ -613,7 +622,7 @@ impl RegionRouter {
         let key = format!("{kind:?}/{param1}/{param2}");
         let (result, outcome) = self
             .image_cache
-            .get_or_fetch(&key, || async {
+            .get_or_fetch(&key, kind.content_addressed(), || async {
                 self.get_image(kind, param1, param2)
                     .await
                     .map(bytes::Bytes::from)
