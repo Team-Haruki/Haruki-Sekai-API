@@ -977,6 +977,72 @@ mod tests {
         );
     }
 
+    /// The shipped template must keep parsing into `Config` with the values
+    /// it documents: operators copy it, so a renamed key or changed type in
+    /// the structs breaks them first.
+    #[test]
+    fn example_config_parses_into_config() {
+        let config: Config = serde_yaml::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/haruki-sekai-configs.example.yaml"
+        )))
+        .unwrap();
+        assert!(config.proxy.is_empty());
+        assert!(!config.git.enabled);
+        assert!(config.redis.enabled);
+        assert_eq!(
+            (config.redis.host.as_str(), config.redis.port),
+            ("127.0.0.1", 6379)
+        );
+        assert_eq!(
+            (config.backend.host.as_str(), config.backend.port),
+            ("0.0.0.0", 9999)
+        );
+        assert!(config.backend.internal_token.is_empty());
+        assert!(config.backend.sekai_user_jwt_signing_key.is_empty());
+        assert!(config.database.enabled);
+        assert!(!config.master_database.enabled);
+        assert_eq!(config.master_database.ingest_concurrency, 2);
+        assert_eq!(config.registry.port, 9998);
+        assert_eq!(config.registry.blob_store, BlobStoreKind::Fs);
+        assert_eq!(config.registry.blob_gc_grace_secs, 86400);
+        assert!(config.registry.music_metas.enabled);
+        let ingest = config.ingest.as_ref().expect("ingest section");
+        assert_eq!(ingest.registry_url, "http://127.0.0.1:9998");
+        assert_eq!(ingest.targets.len(), 1);
+        assert_eq!(ingest.targets[0].name, "main");
+        assert_eq!(ingest.targets[0].regions.len(), 5);
+        crate::ingest::validate(ingest).unwrap();
+        assert!(config.egress_relay.is_none());
+        assert_eq!(config.asset_updater_servers.len(), 1);
+        assert!(config.deprecated_app_hash_settings().is_empty());
+
+        let mut regions: Vec<&str> = config.servers.keys().map(|r| r.as_str()).collect();
+        regions.sort_unstable();
+        assert_eq!(regions, ["cn", "en", "jp", "kr", "tw"]);
+        for (region, server) in &config.servers {
+            assert!(!server.enabled, "{}", region.as_str());
+            assert!(server.enable_master_updater, "{}", region.as_str());
+            assert_eq!(server.master_updater_cron, "7 * * * * *");
+            assert!(server.upstreams.is_empty());
+            assert!(!server.pin_app_version_patch_to_zero);
+        }
+        let jp = &config.servers[&ServerRegion::Jp];
+        assert!(jp.require_cookies);
+        assert!(jp.prune_stale);
+        assert_eq!((jp.prune_min_ratio, jp.prune_max_files), (0.75, 10));
+        assert_eq!(
+            config.servers[&ServerRegion::Kr].nuverse_schema_bundle_path,
+            "Data/structures/6.0.0/nuverse_schema_bundle.json"
+        );
+        for region in [ServerRegion::Tw, ServerRegion::Cn] {
+            assert_eq!(
+                config.servers[&region].nuverse_schema_bundle_path,
+                "Data/structures/6.4.0/nuverse_schema_bundle.json"
+            );
+        }
+    }
+
     #[test]
     fn partial_yaml_sections_receive_documented_defaults() {
         let config: Config = serde_yaml::from_str(
