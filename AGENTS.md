@@ -368,12 +368,17 @@ See `docs/failover.md` for the three roles and their config. Rules:
   the registry, delete `<state_dir>/manifests/*/current.json` (startup `publish_missing`
   skips regions that already have a current at the directory's versions, which would serve the
   pre-DB manifest), clear `state_dsn`, restart
-- A publish that fails after its sync is retried: the region is marked pending and every refresh
-  (poll, webhook, `refresh` endpoint) publishes it again after a sync that completed (a failed
-  sync may leave the directory half unpacked, so it never triggers a publish, and the retry
-  skips while another sync holds the region: `MasterSyncer::try_pause`);
-  `Registry::publish_due` additionally compares the version file's data/asset/cdn fields with
-  `current`, which catches the same state after a restart (`publish_missing` runs it at startup).
+- A publish that fails after its sync is retried: the region is marked pending
+  (`Registry::publish_tracked`, also used by the manual `POST .../publish`, so a manual success
+  clears it) and a refresh (poll, webhook, `refresh` endpoint) publishes it again once its backoff
+  has run out (1 min doubling to 30 min, so a publish that always fails does not hash the
+  directory every poll). The retry runs over a settled directory only: after a sync that
+  completed or failed before unpacking (the owner unreachable), never after one that failed
+  mid-unpack (`MasterSyncer::directory_settled`), and never while another sync holds the region
+  (`MasterSyncer::try_pause`). A sync skipped while the retry holds the lock (a webhook) is run
+  right after it (`take_skipped_sync`). `Registry::publish_due` additionally compares the version
+  file's data/asset/cdn fields with `current`, which catches the same state after a restart
+  (`publish_missing` runs it at startup; an empty directory there is not marked pending).
   The failed-refresh log says who retries: the poll, or only the next webhook without `poll_cron`
 - Master file content is served from the master directories (`registry.blob_store: fs`,
   default) or from `registry_blobs` in the state database (`pg`, requires `state_dsn`):

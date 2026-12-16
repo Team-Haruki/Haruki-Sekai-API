@@ -73,6 +73,12 @@ pub struct MasterSyncer {
     version_lock: Arc<tokio::sync::Mutex<()>>,
     /// Collapses concurrent triggers (webhook + poll) into one running sync.
     sync_lock: tokio::sync::Mutex<()>,
+    /// Set when a sync was skipped because the lock was held, so whoever
+    /// held it ([`Self::try_pause`]) can run the skipped sync afterwards.
+    skipped_sync: AtomicBool,
+    /// Set from the start of a bundle unpack until its version file is
+    /// written: the directory may be half unpacked meanwhile.
+    unpack_incomplete: AtomicBool,
     /// Set when the last DB ingest failed so the next trigger retries even
     /// with an unchanged version (same contract as MasterUpdater).
     ingest_failed: AtomicBool,
@@ -132,12 +138,28 @@ impl MasterSyncer {
         self.sync_lock.try_lock().ok()
     }
 
+    /// Whether a sync was skipped (see [`Self::sync_once`]) since the last
+    /// call, clearing the mark. A pause holder calls it after releasing the
+    /// lock, so a webhook that arrived meanwhile is not lost.
+    pub fn take_skipped_sync(&self) -> bool {
+        self.skipped_sync.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether the directory holds a complete unpack: no bundle unpack has
+    /// started since the last one whose version file was written. False
+    /// after a sync failed between unpacking and recording its version, until
+    /// a sync completes.
+    pub fn directory_settled(&self) -> bool {
+        !self.unpack_incomplete.load(Ordering::Acquire)
+    }
+
     /// Pull-and-apply one sync cycle. Returns Ok(true) when new master data
     /// was applied, Ok(false) when already up to date or a sync is running.
     pub async fn sync_once(&self) -> Result<bool, AppError> {
         let _guard = match self.sync_lock.try_lock() {
             Ok(g) => g,
             Err(_) => {
+                self.skipped_sync.store(true, Ordering::Release);
                 info!(
                     "{} Master sync already in progress, skipping",
                     self.region.as_str().to_uppercase()
@@ -188,6 +210,7 @@ impl MasterSyncer {
         // The bundle embeds the owner's version file as snapshotted at tar
         // time; prefer it over the separately fetched version so the recorded
         // version always matches the files actually written.
+        self.unpack_incomplete.store(true, Ordering::Release);
         let (bundle_version, mut produced) = self.pull_and_unpack().await?;
         let version = bundle_version.unwrap_or(remote);
         let (_, exports) = self.ensure_compact_exports(Some(produced.clone())).await?;
@@ -219,6 +242,7 @@ impl MasterSyncer {
             }
             merged
         };
+        self.unpack_incomplete.store(false, Ordering::Release);
         self.git_push(&merged.data_version).await;
         info!(
             "{} Master sync complete (dataVersion {})",
@@ -686,6 +710,8 @@ pub fn build_syncers(
                 client: clients.get(region).cloned(),
                 version_lock,
                 sync_lock: tokio::sync::Mutex::new(()),
+                skipped_sync: AtomicBool::new(false),
+                unpack_incomplete: AtomicBool::new(false),
                 ingest_failed: AtomicBool::new(false),
                 git_state: parking_lot::Mutex::new(None),
                 prune: PrunePolicy::from_config(server_config),
@@ -1523,6 +1549,8 @@ mod tests {
             client: None,
             version_lock: Arc::new(tokio::sync::Mutex::new(())),
             sync_lock: tokio::sync::Mutex::new(()),
+            skipped_sync: AtomicBool::new(false),
+            unpack_incomplete: AtomicBool::new(false),
             ingest_failed: AtomicBool::new(false),
             git_state: parking_lot::Mutex::new(None),
             prune: PrunePolicy::default(),

@@ -86,10 +86,37 @@ pub struct Registry {
     /// so the warning is logged once per owner version, not on every poll.
     stale_override_warned: parking_lot::Mutex<HashMap<ServerRegion, String>>,
     /// Regions whose last publish failed. The synced directory is ahead of
-    /// `current` until a publish succeeds; every refresh retries it (the
-    /// version comparison in [`Self::publish_due`] also catches this after a
-    /// restart).
-    publish_pending: parking_lot::Mutex<std::collections::HashSet<ServerRegion>>,
+    /// `current` until a publish succeeds; a refresh retries it once the
+    /// retry's backoff has run out (the version comparison in
+    /// [`Self::publish_due`] also catches this after a restart).
+    publish_pending: parking_lot::Mutex<HashMap<ServerRegion, PublishRetry>>,
+}
+
+/// First wait before a failed publish is retried by a refresh; doubles per
+/// failure up to [`PUBLISH_RETRY_MAX`], like the producer's per-version
+/// backoff, so a publish that fails the same way every time does not hash
+/// the whole master directory on every poll.
+const PUBLISH_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(60);
+const PUBLISH_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// A failed publish awaiting its retry.
+#[derive(Debug, Clone, Copy)]
+struct PublishRetry {
+    failures: u32,
+    next_at: std::time::Instant,
+}
+
+impl PublishRetry {
+    fn after(previous: Option<Self>, now: std::time::Instant) -> Self {
+        let failures = previous.map_or(1, |p| p.failures.saturating_add(1));
+        let wait = PUBLISH_RETRY_MIN
+            .saturating_mul(1u32 << (failures - 1).min(5))
+            .min(PUBLISH_RETRY_MAX);
+        Self {
+            failures,
+            next_at: now + wait,
+        }
+    }
 }
 
 impl Registry {
@@ -145,7 +172,7 @@ impl Registry {
             .map(|region| (region, tokio::sync::Mutex::new(())))
             .collect(),
             stale_override_warned: parking_lot::Mutex::new(HashMap::new()),
-            publish_pending: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            publish_pending: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -583,10 +610,12 @@ impl Registry {
     /// Pull the region from its owner if newer, then publish. Returns whether
     /// `current` changed (new master data, or only the app identity).
     ///
-    /// A publish that failed after its sync is retried here: the next sync
-    /// finds the directory current and has nothing to pull, so without the
-    /// reconcile step `current` would stay behind until the owner's next
-    /// data version.
+    /// A publish that failed after its sync is retried here (with a backoff,
+    /// [`PublishRetry`]): the next sync finds the directory current and has
+    /// nothing to pull, so without the reconcile step `current` would stay
+    /// behind until the owner's next data version. The retry also runs when
+    /// the sync failed before unpacking anything (the owner unreachable), as
+    /// the directory is still the complete one the failed publish left.
     pub async fn refresh(&self, region: ServerRegion) -> Result<bool, AppError> {
         let Some(syncer) = self.syncers.get(&region) else {
             return Err(AppError::NotFound(format!(
@@ -594,11 +623,26 @@ impl Registry {
                 region.as_str()
             )));
         };
-        // A failed sync may have left the directory half unpacked, so the
-        // retry below only runs after a sync that completed.
-        if syncer.sync_once().await? {
-            self.publish_tracked(region).await?;
-            return Ok(true);
+        match syncer.sync_once().await {
+            Ok(true) => {
+                self.publish_tracked(region).await?;
+                return Ok(true);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                // A sync that failed after it started unpacking may have left
+                // the directory half unpacked: no retry over that.
+                if syncer.directory_settled() {
+                    if let Err(publish) = self.reconcile_publish(region).await {
+                        warn!(
+                            "{} Publish retry failed as well: {}",
+                            region.as_str().to_uppercase(),
+                            publish
+                        );
+                    }
+                }
+                return Err(e);
+            }
         }
         if self.reconcile_publish(region).await? {
             return Ok(true);
@@ -608,8 +652,10 @@ impl Registry {
         self.republish_app_identity(region).await
     }
 
-    /// [`Self::publish`], remembering a failure so the next refresh retries.
-    async fn publish_tracked(
+    /// [`Self::publish`], remembering a failure so a later refresh retries
+    /// it (after [`PublishRetry`]'s backoff) and forgetting it on success.
+    /// The manual `POST /v1/master/{region}/publish` goes through here too.
+    pub async fn publish_tracked(
         &self,
         region: ServerRegion,
     ) -> Result<(MasterManifest, bool), AppError> {
@@ -618,23 +664,61 @@ impl Registry {
         if result.is_ok() {
             pending.remove(&region);
         } else {
-            pending.insert(region);
+            let previous = pending.get(&region).copied();
+            pending.insert(
+                region,
+                PublishRetry::after(previous, std::time::Instant::now()),
+            );
         }
         result
     }
 
     /// Publish the region when [`Self::publish_due`] says the directory is
     /// ahead of `current`. Returns whether `current` changed.
+    ///
+    /// Holds the region's sync lock while it checks and publishes, so no
+    /// sync unpacks into the directory meanwhile; a sync triggered then (a
+    /// webhook) is skipped by the lock and run right after, so a new owner
+    /// version is not left for the next trigger.
     async fn reconcile_publish(&self, region: ServerRegion) -> Result<bool, AppError> {
-        // Not while a sync (webhook and poll overlap) is unpacking into the
-        // directory; that sync publishes when it is done.
-        let _paused = match self.syncers.get(&region) {
-            Some(syncer) => match syncer.try_pause() {
-                Some(guard) => Some(guard),
-                None => return Ok(false),
-            },
-            None => None,
+        let Some(syncer) = self.syncers.get(&region) else {
+            return self.reconcile_publish_paused(region).await;
         };
+        let result = {
+            // Not while a sync (webhook and poll overlap) is unpacking into
+            // the directory; that sync publishes when it is done.
+            let Some(_paused) = syncer.try_pause() else {
+                return Ok(false);
+            };
+            // Skips before this point were by a sync that has finished.
+            syncer.take_skipped_sync();
+            self.reconcile_publish_paused(region).await
+        };
+        if !syncer.take_skipped_sync() {
+            return result;
+        }
+        info!(
+            "{} A sync was triggered during the publish retry; running it now",
+            region.as_str().to_uppercase()
+        );
+        match syncer.sync_once().await {
+            Ok(true) => {
+                self.publish_tracked(region).await?;
+                Ok(true)
+            }
+            Ok(false) => result,
+            Err(e) => {
+                warn!(
+                    "{} Sync after the publish retry failed: {}",
+                    region.as_str().to_uppercase(),
+                    e
+                );
+                result
+            }
+        }
+    }
+
+    async fn reconcile_publish_paused(&self, region: ServerRegion) -> Result<bool, AppError> {
         let Some(reason) = self.publish_due(region).await else {
             return Ok(false);
         };
@@ -648,13 +732,20 @@ impl Registry {
     }
 
     /// Why the region's directory needs a publish that has not happened: the
-    /// last publish failed (this process), or the version file records other
-    /// data/asset versions than `current` (a failed publish before a
-    /// restart). The app identity is left out: `republish_app_identity`
-    /// follows it. `None` when nothing is due or the state cannot be read.
+    /// last publish failed (this process) and its retry backoff has run out,
+    /// or the version file records other data/asset versions than `current`
+    /// (a failed publish before a restart). The app identity is left out:
+    /// `republish_app_identity` follows it. `None` when nothing is due, a
+    /// failed publish is still backing off, or the state cannot be read.
     pub async fn publish_due(&self, region: ServerRegion) -> Option<String> {
-        if self.publish_pending.lock().contains(&region) {
-            return Some("The last publish failed".to_string());
+        if let Some(retry) = self.publish_pending.lock().get(&region).copied() {
+            if std::time::Instant::now() < retry.next_at {
+                return None;
+            }
+            return Some(format!(
+                "The last publish failed ({} time(s))",
+                retry.failures
+            ));
         }
         let (_, version_path) = self.region_paths(region).ok()?;
         if version_path.is_empty() {
@@ -677,6 +768,16 @@ impl Registry {
                 on_disk.data_version, current.data_version
             )
         })
+    }
+
+    /// Let the next refresh retry a failed publish without waiting out its
+    /// backoff (tests).
+    #[cfg(test)]
+    pub(crate) fn expire_publish_retry_for_test(&self) {
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        for retry in self.publish_pending.lock().values_mut() {
+            retry.next_at = past;
+        }
     }
 
     /// Startup pass: publish every managed region whose directory already
@@ -708,11 +809,15 @@ impl Registry {
             }
             match self.publish_tracked(region).await {
                 Ok(_) => {}
-                Err(AppError::IoError(e)) => info!(
-                    "{} Not published at startup (no master data yet): {}",
-                    region.as_str().to_uppercase(),
-                    e
-                ),
+                Err(AppError::IoError(e)) => {
+                    // Nothing to retry: the first sync publishes.
+                    self.publish_pending.lock().remove(&region);
+                    info!(
+                        "{} Not published at startup (no master data yet): {}",
+                        region.as_str().to_uppercase(),
+                        e
+                    );
+                }
                 Err(e) => error!(
                     "{} Startup publish failed: {}",
                     region.as_str().to_uppercase(),
