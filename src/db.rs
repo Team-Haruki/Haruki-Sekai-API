@@ -6,6 +6,22 @@ use tracing::info;
 use crate::config::{DatabaseConfig, RedisConfig};
 use crate::error::AppError;
 
+/// Prepared statements kept per pooled PostgreSQL connection, on every pool
+/// this crate opens. sqlx caches 100 by default, and SeaORM statements are
+/// prepared as *named* statements that stay in the backend until evicted from
+/// that cache; a multi-row INSERT with thousands of parameters carries a
+/// plan source of hundreds of kilobytes, so a large cache grows each backend
+/// without bound (a TW first ingest took one backend to 520 MB and got it
+/// OOM-killed). Capacity 0 is worse, not better: sqlx then never closes them.
+/// With one entry each new statement closes the previous one.
+pub const STATEMENT_CACHE_CAPACITY: usize = 1;
+
+/// Apply [`STATEMENT_CACHE_CAPACITY`] to `opts` (PostgreSQL only; other
+/// backends are left as they are).
+pub fn bounded_statement_cache(opts: &mut ConnectOptions) -> &mut ConnectOptions {
+    opts.map_sqlx_postgres_opts(|o| o.statement_cache_capacity(STATEMENT_CACHE_CAPACITY))
+}
+
 pub async fn init_db(config: &DatabaseConfig) -> Result<DatabaseConnection, AppError> {
     if config.dsn.is_empty() {
         return Err(AppError::DatabaseError("Database DSN is empty".to_string()));
@@ -16,6 +32,7 @@ pub async fn init_db(config: &DatabaseConfig) -> Result<DatabaseConnection, AppE
         .connect_timeout(std::time::Duration::from_secs(30))
         .acquire_timeout(std::time::Duration::from_secs(30))
         .sqlx_logging(false);
+    bounded_statement_cache(&mut opts);
 
     let db = Database::connect(opts)
         .await
@@ -58,6 +75,7 @@ pub async fn init_master_db(config: &DatabaseConfig) -> Result<DatabaseConnectio
         .connect_timeout(std::time::Duration::from_secs(30))
         .acquire_timeout(std::time::Duration::from_secs(30))
         .sqlx_logging(false);
+    bounded_statement_cache(&mut opts);
 
     let db = Database::connect(opts).await.map_err(|e| {
         AppError::DatabaseError(format!("Failed to connect to master database: {}", e))
@@ -98,6 +116,7 @@ pub async fn init_registry_state_db(
         .connect_timeout(std::time::Duration::from_secs(30))
         .acquire_timeout(std::time::Duration::from_secs(30))
         .sqlx_logging(false);
+    bounded_statement_cache(&mut opts);
     let db = Database::connect(opts).await.map_err(|e| {
         AppError::DatabaseError(format!(
             "Failed to connect to registry state database: {}",
@@ -189,4 +208,61 @@ pub async fn init_redis(config: &RedisConfig) -> Result<redis::aio::ConnectionMa
 
     info!("Redis connection established");
     Ok(manager)
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
+
+    use super::*;
+
+    /// Named prepared statements left in the pool's single backend after a
+    /// handful of distinct statements went through SeaORM.
+    async fn prepared_after_distinct_statements(db: &DatabaseConnection) -> i64 {
+        for n in 0..8 {
+            db.query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!("SELECT $1::int + {n} AS v"),
+                [1.into()],
+            ))
+            .await
+            .unwrap();
+        }
+        let pool = db.get_postgres_connection_pool();
+        let mut conn = pool.acquire().await.unwrap();
+        // Unnamed: the probe itself leaves nothing behind.
+        sea_orm::sqlx::query_scalar(
+            "SELECT count(*) FROM pg_prepared_statements WHERE NOT from_sql",
+        )
+        .persistent(false)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap()
+    }
+
+    /// Every pool `db` opens keeps at most one prepared statement per
+    /// connection, like the ingest targets: the users, master and registry
+    /// state pools all took sqlx's default of 100.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL (HARUKI_TEST_REGISTRY_DSN)
+    async fn every_pool_keeps_one_prepared_statement_postgres() {
+        let dsn = std::env::var("HARUKI_TEST_REGISTRY_DSN")
+            .unwrap_or_else(|_| "postgres://haruki:sekai@localhost:5432/registry_test".to_string());
+        let config = DatabaseConfig {
+            enabled: true,
+            dsn: dsn.clone(),
+            max_connections: 1,
+            ingest_concurrency: 1,
+        };
+        let users = init_db(&config).await.unwrap();
+        let master = init_master_db(&config).await.unwrap();
+        let state = init_registry_state_db(&dsn, 1).await.unwrap();
+        for (name, db) in [("users", users), ("master", master), ("state", state)] {
+            let prepared = prepared_after_distinct_statements(&db).await;
+            assert!(
+                prepared <= STATEMENT_CACHE_CAPACITY as i64,
+                "{name}: {prepared} prepared statements left in the backend"
+            );
+        }
+    }
 }

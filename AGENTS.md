@@ -62,7 +62,8 @@ src/
   crypto/
     sekai_cryptor.rs       – AES-128-CBC encryption with MessagePack serialization
   db.rs                    – init_db, init_master_db, init_registry_state_db,
-                             init_registry_blob_table, init_redis
+                             init_registry_blob_table, init_redis; the shared PostgreSQL
+                             statement-cache bound
   db/entity/               – SeaORM entities: sekai_user, sekai_user_server,
                              registry_state, registry_publish_history, registry_blob
   updater/
@@ -428,6 +429,10 @@ See `docs/failover.md` for the three roles and their config. Rules:
   cost of the allocation-heavy msgpack -> JSON decode); keep it when adding a `bin`.
   The image sets `MIMALLOC_ARENA_EAGER_COMMIT=0` (idle RSS +2 MB instead of +12 MB)
 - Axum for HTTP, SeaORM for database, tracing for logging
+- Every PostgreSQL pool goes through `db::bounded_statement_cache` (one prepared statement per
+  connection, `db::STATEMENT_CACHE_CAPACITY`; never 0, which leaks named statements). sqlx's
+  default of 100 grew an ingest backend to 520 MB. `db::tests` checks each pool `db` opens
+  (PostgreSQL-gated)
 - Serve through `server::serve`, never `axum::serve`: it enables TCP keepalive on accepted
   sockets and an HTTP/1 header-read timeout (also the idle timeout between requests), so
   half-open connections cannot pile up until the process runs out of file descriptors.
