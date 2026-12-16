@@ -2,8 +2,8 @@
 # The app package (this directory: `haruki-sekai-api` lib and binaries) plus
 # leaf crates under crates/. `default-members` makes a plain `cargo build`,
 # `cargo test` or `cargo clippy` at the root cover every member.
-members = [".", "crates/sekai-core"]
-default-members = [".", "crates/sekai-core"]
+members = [".", "crates/sekai-core", "crates/sekai-crypto"]
+default-members = [".", "crates/sekai-core", "crates/sekai-crypto"]
 # A separate Cargo project (its own lock file), not a workspace member.
 exclude = ["tools/ent_generator"]
 resolver = "2"
@@ -15,6 +15,7 @@ rust-version = "1.94"
 
 [workspace.dependencies]
 sekai-core = { path = "crates/sekai-core" }
+sekai-crypto = { path = "crates/sekai-crypto" }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 tar = "0.4"
@@ -57,6 +58,7 @@ rust-version.workspace = true
 
 [dependencies]
 sekai-core.workspace = true
+sekai-crypto.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 futures.workspace = true

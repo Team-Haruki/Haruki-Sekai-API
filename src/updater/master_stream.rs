@@ -176,7 +176,7 @@ fn read_whole_table<R: Read>(
         }
     }
     let value = rmpv::decode::read_value(rd).map_err(|e| err(&e))?;
-    msgpack_value_to_json(&value)
+    Ok(msgpack_value_to_json(&value)?)
 }
 
 /// Sink that turns walked tables into `<master_dir>/<table>.json` files.

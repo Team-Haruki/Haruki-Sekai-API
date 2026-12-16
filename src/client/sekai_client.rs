@@ -213,7 +213,7 @@ impl SekaiClient {
             let msgpack = self.cryptor.decrypt_msgpack(body)?;
             store.restore_master_msgpack(&msgpack)
         } else {
-            self.cryptor.unpack_ordered(body)
+            Ok(self.cryptor.unpack_ordered(body)?)
         }
     }
 
@@ -1255,7 +1255,7 @@ impl SekaiClient {
         &self,
         resp: Response,
     ) -> Result<T, AppError> {
-        self.handle_octet_response(resp, |body| self.cryptor.unpack::<T>(body))
+        self.handle_octet_response(resp, |body| Ok(self.cryptor.unpack::<T>(body)?))
             .await
             .map(|(value, _status)| value)
     }
@@ -1264,7 +1264,7 @@ impl SekaiClient {
         &self,
         resp: Response,
     ) -> Result<(IndexMap<String, serde_json::Value>, u16), AppError> {
-        self.handle_octet_response(resp, |body| self.cryptor.unpack_ordered(body))
+        self.handle_octet_response(resp, |body| Ok(self.cryptor.unpack_ordered(body)?))
             .await
     }
 
@@ -1274,7 +1274,7 @@ impl SekaiClient {
         &self,
         resp: Response,
     ) -> Result<(JsonValue, u16), AppError> {
-        self.handle_octet_response(resp, |body| self.cryptor.unpack_value(body))
+        self.handle_octet_response(resp, |body| Ok(self.cryptor.unpack_value(body)?))
             .await
     }
 

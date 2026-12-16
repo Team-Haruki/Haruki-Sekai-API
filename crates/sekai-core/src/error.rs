@@ -1,17 +1,17 @@
 //! Errors of the core helpers, and the error kind strings of the
 //! node-to-node wire format.
 
-/// Failure of a core helper. Each variant carries the message the
-/// application error of the same class carries (the app maps `Io` to its IO
-/// error, `Parse` to its parse error, `NotFound` to its not-found error), so
-/// moving a helper here changed no error text.
+/// Failure of a core helper. Each variant carries the message, and its text
+/// is the text, of the application error of the same class (the app maps
+/// `Io` to its IO error, `Parse` to its parse error, `NotFound` to its
+/// not-found error), so moving a helper here changed no error text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CoreError {
-    #[error("{0}")]
+    #[error("IO error: {0}")]
     Io(String),
-    #[error("{0}")]
+    #[error("Parse error: {0}")]
     Parse(String),
-    #[error("{0}")]
+    #[error("Not found: {0}")]
     NotFound(String),
 }
 
@@ -128,6 +128,9 @@ mod tests {
     fn io_errors_keep_their_message() {
         let io = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
         assert_eq!(CoreError::from(io), CoreError::Io("gone".to_string()));
-        assert_eq!(CoreError::Parse("bad".into()).to_string(), "bad");
+        assert_eq!(
+            CoreError::Parse("bad".into()).to_string(),
+            "Parse error: bad"
+        );
     }
 }

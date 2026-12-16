@@ -240,6 +240,19 @@ impl From<sekai_core::CoreError> for AppError {
     }
 }
 
+/// Each codec error class maps onto the application error it was before the
+/// codec moved to `sekai-crypto`, with the same message.
+impl From<sekai_crypto::Error> for AppError {
+    fn from(e: sekai_crypto::Error) -> Self {
+        match e {
+            sekai_crypto::Error::Crypto(message) => AppError::CryptoError(message),
+            sekai_crypto::Error::Decode(message) => AppError::UpstreamData(message),
+            sekai_crypto::Error::Encode(message) => AppError::ParseError(message),
+            sekai_crypto::Error::Io(message) => AppError::IoError(message),
+        }
+    }
+}
+
 impl From<std::io::Error> for AppError {
     fn from(e: std::io::Error) -> Self {
         AppError::IoError(e.to_string())
@@ -315,9 +328,12 @@ mod tests {
     #[test]
     fn core_errors_map_to_the_same_app_errors() {
         use sekai_core::CoreError;
-        let io = AppError::from(CoreError::Io("version file: gone".to_string()));
+        let core = CoreError::Io("version file: gone".to_string());
+        let text = core.to_string();
+        let io = AppError::from(core);
         assert!(matches!(&io, AppError::IoError(m) if m == "version file: gone"));
         assert_eq!(io.to_string(), "IO error: version file: gone");
+        assert_eq!(io.to_string(), text);
         assert!(matches!(
             AppError::from(CoreError::Parse("p".to_string())),
             AppError::ParseError(m) if m == "p"
@@ -326,6 +342,22 @@ mod tests {
             AppError::from(CoreError::NotFound("master directory is empty".to_string())),
             AppError::NotFound(m) if m == "master directory is empty"
         ));
+    }
+
+    #[test]
+    fn codec_errors_map_to_the_same_app_errors() {
+        use sekai_crypto::Error;
+        for (error, kind) in [
+            (Error::Crypto("c".to_string()), "crypto"),
+            (Error::Decode("d".to_string()), "upstream_data"),
+            (Error::Encode("e".to_string()), "parse"),
+            (Error::Io("i".to_string()), "io"),
+        ] {
+            let text = error.to_string();
+            let app = AppError::from(error);
+            assert_eq!(app.kind(), kind);
+            assert_eq!(app.to_string(), text);
+        }
     }
 
     #[test]
