@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use haruki_sekai_api::config::Config;
 use haruki_sekai_api::ingest::{self, Ingester};
@@ -73,12 +73,6 @@ async fn main() -> anyhow::Result<()> {
         &ingester.config.webhook_token,
     );
     let app = ingest::http::router_with_metrics(ingester, metrics_token);
-    server::serve(listener, app, async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            error!("Failed to listen for shutdown signal: {}", e);
-        }
-        info!("Shutdown signal received");
-    })
-    .await;
+    server::serve(listener, app, server::shutdown_signal()).await;
     Ok(())
 }

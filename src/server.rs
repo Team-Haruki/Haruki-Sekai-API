@@ -51,6 +51,54 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// is usually `EMFILE`/`ENFILE` (out of file descriptors). The same as axum.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
+/// The shutdown future every listening binary passes to [`serve`]: resolves
+/// on Ctrl-C (SIGINT) or SIGTERM, whichever comes first. `docker stop` sends
+/// SIGTERM and kills the process 10 s later, so a binary that only listened
+/// for Ctrl-C was always SIGKILLed mid-request instead of draining.
+///
+/// The SIGTERM handler is installed when this is called rather than when the
+/// future is first polled, so a stop during the rest of startup is not lost.
+/// A handler that cannot be installed is logged and that signal is ignored;
+/// it never triggers a shutdown by itself.
+pub fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => Some(signal),
+            Err(e) => {
+                error!("Failed to install the SIGTERM handler: {}", e);
+                None
+            }
+        };
+    async move {
+        let ctrl_c = async {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                error!("Failed to install the Ctrl-C handler: {}", e);
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            match terminate.as_mut() {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        let which = tokio::select! {
+            _ = ctrl_c => "Ctrl-C",
+            _ = terminate => "SIGTERM",
+        };
+        info!(
+            "Shutdown signal received ({}), starting graceful shutdown...",
+            which
+        );
+    }
+}
+
 /// Connection limits used by [`serve_with`]; [`serve`] uses the defaults.
 #[derive(Debug, Clone)]
 pub struct ServerOptions {

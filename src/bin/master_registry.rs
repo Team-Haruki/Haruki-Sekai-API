@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tracing::{error, info};
+use tracing::info;
 
 use haruki_sekai_api::config::Config;
 use haruki_sekai_api::db;
@@ -88,12 +88,6 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("Registry listening on {}", addr);
     let app = http::router(registry);
-    server::serve(listener, app, async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            error!("Failed to listen for shutdown signal: {}", e);
-        }
-        info!("Shutdown signal received");
-    })
-    .await;
+    server::serve(listener, app, server::shutdown_signal()).await;
     Ok(())
 }

@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::signal;
 use tracing::{error, info, warn};
 
 use haruki_sekai_api::api::create_router;
@@ -74,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
     .expect("Invalid address");
     info!("Starting HTTP server at {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    server::serve(listener, app, shutdown_signal()).await;
+    server::serve(listener, app, server::shutdown_signal()).await;
     info!("Server shutdown complete");
     Ok(())
 }
@@ -259,26 +258,4 @@ fn build_routers(
         }
     }
     Ok(routers)
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("Failed to install signal handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
-    info!("Shutdown signal received, starting graceful shutdown...");
 }

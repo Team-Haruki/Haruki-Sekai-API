@@ -26,7 +26,8 @@ src/
     registry_client.rs     – current / blob fetch with retries and streamed SHA-256 check
     http.rs                – /health, publish webhook, allow-shrink
   server.rs                – Shared HTTP/1 accept loop of every listening binary: TCP
-                             keepalive, header-read (idle) timeout, graceful shutdown
+                             keepalive, header-read (idle) timeout, graceful shutdown;
+                             `shutdown_signal` (Ctrl-C or SIGTERM) for every binary
   telemetry.rs             – Prometheus metrics: recorder install, token-gated GET /metrics
                              router, every metric name and its emit helper (docs/metrics.md)
   test_support.rs          – Test-only helpers shared across modules (fake Redis, fake peer
@@ -137,6 +138,7 @@ src/testdata/wire/         – Exact wire bytes of every /internal DTO and notic
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
 tests/http_server.rs       – Integration test of the shared server loop (idle close,
                              long streamed responses, graceful shutdown)
+tests/shutdown_signal.rs   – SIGTERM ends `server::serve` gracefully (own process)
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
                              dump (see docs/mysekai-followups.md); tested by CI (Python tools)
 schema_info.json           – Authoritative DB schema used by ingest engine
@@ -452,7 +454,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - Serve through `server::serve`, never `axum::serve`: it enables TCP keepalive on accepted
   sockets and an HTTP/1 header-read timeout (also the idle timeout between requests), so
   half-open connections cannot pile up until the process runs out of file descriptors.
-  Never add a total-request timeout: the registry and the API stream long responses
+  Never add a total-request timeout: the registry and the API stream long responses.
+  Every listening binary (API, registry, ingest, relay) passes `server::shutdown_signal()`:
+  `docker stop` sends SIGTERM, and a binary that only waits for Ctrl-C is SIGKILLed 10 s later
 - sonic-rs for fast JSON, serde_json when key order matters
 
 ### Error Handling

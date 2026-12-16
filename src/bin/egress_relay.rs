@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tracing::{error, info};
+use tracing::info;
 
 use haruki_sekai_api::config::Config;
 use haruki_sekai_api::relay::{self, Relay};
@@ -35,12 +35,6 @@ async fn main() -> anyhow::Result<()> {
         addr,
         relay_config.allow_hosts.len()
     );
-    relay::serve(listener, relay, async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            error!("Failed to listen for shutdown signal: {}", e);
-        }
-        info!("Shutdown signal received");
-    })
-    .await;
+    relay::serve(listener, relay, haruki_sekai_api::server::shutdown_signal()).await;
     Ok(())
 }
