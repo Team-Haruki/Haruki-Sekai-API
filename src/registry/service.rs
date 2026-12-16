@@ -85,6 +85,11 @@ pub struct Registry {
     /// The synced appVersion an older override was last reported against,
     /// so the warning is logged once per owner version, not on every poll.
     stale_override_warned: parking_lot::Mutex<HashMap<ServerRegion, String>>,
+    /// Regions whose last publish failed. The synced directory is ahead of
+    /// `current` until a publish succeeds; every refresh retries it (the
+    /// version comparison in [`Self::publish_due`] also catches this after a
+    /// restart).
+    publish_pending: parking_lot::Mutex<std::collections::HashSet<ServerRegion>>,
 }
 
 impl Registry {
@@ -140,6 +145,7 @@ impl Registry {
             .map(|region| (region, tokio::sync::Mutex::new(())))
             .collect(),
             stale_override_warned: parking_lot::Mutex::new(HashMap::new()),
+            publish_pending: parking_lot::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -576,6 +582,11 @@ impl Registry {
 
     /// Pull the region from its owner if newer, then publish. Returns whether
     /// `current` changed (new master data, or only the app identity).
+    ///
+    /// A publish that failed after its sync is retried here: the next sync
+    /// finds the directory current and has nothing to pull, so without the
+    /// reconcile step `current` would stay behind until the owner's next
+    /// data version.
     pub async fn refresh(&self, region: ServerRegion) -> Result<bool, AppError> {
         let Some(syncer) = self.syncers.get(&region) else {
             return Err(AppError::NotFound(format!(
@@ -583,8 +594,26 @@ impl Registry {
                 region.as_str()
             )));
         };
-        if syncer.sync_once().await? {
-            self.publish(region).await?;
+        let synced = match syncer.sync_once().await {
+            Ok(synced) => synced,
+            Err(e) => {
+                // An unreachable owner must not also hold back what is
+                // already on disk.
+                if let Err(publish_error) = self.reconcile_publish(region).await {
+                    warn!(
+                        "{} Publish retry failed: {}",
+                        region.as_str().to_uppercase(),
+                        publish_error
+                    );
+                }
+                return Err(e);
+            }
+        };
+        if synced {
+            self.publish_tracked(region).await?;
+            return Ok(true);
+        }
+        if self.reconcile_publish(region).await? {
             return Ok(true);
         }
         // No new master data, but the app identity may have moved (the
@@ -592,13 +621,86 @@ impl Registry {
         self.republish_app_identity(region).await
     }
 
+    /// [`Self::publish`], remembering a failure so the next refresh retries.
+    async fn publish_tracked(
+        &self,
+        region: ServerRegion,
+    ) -> Result<(MasterManifest, bool), AppError> {
+        let result = self.publish(region).await;
+        let mut pending = self.publish_pending.lock();
+        if result.is_ok() {
+            pending.remove(&region);
+        } else {
+            pending.insert(region);
+        }
+        result
+    }
+
+    /// Publish the region when [`Self::publish_due`] says the directory is
+    /// ahead of `current`. Returns whether `current` changed.
+    async fn reconcile_publish(&self, region: ServerRegion) -> Result<bool, AppError> {
+        let Some(reason) = self.publish_due(region).await else {
+            return Ok(false);
+        };
+        warn!(
+            "{} {}; publishing again",
+            region.as_str().to_uppercase(),
+            reason
+        );
+        let (_, changed) = self.publish_tracked(region).await?;
+        Ok(changed)
+    }
+
+    /// Why the region's directory needs a publish that has not happened: the
+    /// last publish failed (this process), or the version file records other
+    /// data/asset versions than `current` (a failed publish before a
+    /// restart). The app identity is left out: `republish_app_identity`
+    /// follows it. `None` when nothing is due or the state cannot be read.
+    pub async fn publish_due(&self, region: ServerRegion) -> Option<String> {
+        if self.publish_pending.lock().contains(&region) {
+            return Some("The last publish failed".to_string());
+        }
+        let (_, version_path) = self.region_paths(region).ok()?;
+        if version_path.is_empty() {
+            return None;
+        }
+        let data = tokio::fs::read(&version_path).await.ok()?;
+        let on_disk: crate::client::helper::VersionInfo = sonic_rs::from_slice(&data).ok()?;
+        let current = match self.state.current(region).await {
+            Ok(Some(current)) => current,
+            // Nothing published yet: `publish_missing` covers that at startup.
+            Ok(None) | Err(_) => return None,
+        };
+        let same = on_disk.data_version == current.data_version
+            && on_disk.asset_version == current.asset_version
+            && on_disk.asset_hash == current.asset_hash
+            && on_disk.cdn_version == current.cdn_version;
+        (!same).then(|| {
+            format!(
+                "Master directory is at dataVersion {} but current is at {}",
+                on_disk.data_version, current.data_version
+            )
+        })
+    }
+
     /// Startup pass: publish every managed region whose directory already
     /// holds master files but has no recorded manifest yet, so `current` is
-    /// available before the first sync.
+    /// available before the first sync, and every region whose directory is
+    /// ahead of its `current` ([`Self::publish_due`]: a publish failed after
+    /// its sync before the restart).
     pub async fn publish_missing(&self) {
         for region in self.regions() {
             match self.state.current(region).await {
-                Ok(Some(_)) => continue,
+                Ok(Some(_)) => {
+                    if let Err(e) = self.reconcile_publish(region).await {
+                        error!(
+                            "{} Startup publish failed: {}",
+                            region.as_str().to_uppercase(),
+                            e
+                        );
+                    }
+                    continue;
+                }
                 Ok(None) => {}
                 Err(e) => {
                     warn!(
@@ -608,7 +710,7 @@ impl Registry {
                     );
                 }
             }
-            match self.publish(region).await {
+            match self.publish_tracked(region).await {
                 Ok(_) => {}
                 Err(AppError::IoError(e)) => info!(
                     "{} Not published at startup (no master data yet): {}",

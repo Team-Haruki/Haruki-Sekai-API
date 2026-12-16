@@ -1106,13 +1106,29 @@ fn spawn_refresh(registry: Shared, region: ServerRegion, trigger: &'static str) 
                 trigger
             ),
             Err(e) => error!(
-                "{} {} sync failed (poll will retry): {}",
+                "{} {} sync failed ({}): {}",
                 region.as_str().to_uppercase(),
                 trigger,
+                retry_hint(&registry, region),
                 e
             ),
         }
     });
+}
+
+/// Who retries a failed refresh: a refresh re-pulls and republishes a
+/// directory that is ahead of `current`, but only the poll runs on its own.
+fn retry_hint(registry: &Registry, region: ServerRegion) -> &'static str {
+    let polled = registry
+        .config
+        .servers
+        .get(&region)
+        .is_some_and(|server| !server.master_sync.poll_cron.trim().is_empty());
+    if polled {
+        "poll will retry"
+    } else {
+        "no poll_cron: the next webhook retries"
+    }
 }
 
 #[cfg(test)]
@@ -2390,6 +2406,159 @@ mod tests {
         assert_eq!(seen[0]["appHash"], "new-hash");
         server.abort();
         node_server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The fs store, failing every `store_manifest` while `fail` is set
+    /// (a publish failing after its sync: database down, blob write error).
+    struct FlakyStore {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::registry::blobs::BlobStore for FlakyStore {
+        fn kind(&self) -> crate::config::BlobStoreKind {
+            crate::config::BlobStoreKind::Fs
+        }
+
+        fn store_manifest<'a>(
+            &'a self,
+            master_dir: &'a std::path::Path,
+            manifest: &'a crate::api::internal::MasterManifest,
+            mode: crate::registry::blobs::StoreMode,
+        ) -> futures::future::BoxFuture<'a, Result<crate::registry::blobs::StoreStats, AppError>>
+        {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(AppError::DatabaseError("blob store down".to_string()))
+                });
+            }
+            crate::registry::blobs::FsBlobStore.store_manifest(master_dir, manifest, mode)
+        }
+
+        fn get<'a>(
+            &'a self,
+            sha256: &'a str,
+            local: Option<&'a std::path::Path>,
+        ) -> futures::future::BoxFuture<'a, Result<Option<crate::registry::blobs::Blob>, AppError>>
+        {
+            crate::registry::blobs::FsBlobStore.get(sha256, local)
+        }
+
+        fn missing<'a>(
+            &'a self,
+            digests: &'a [String],
+        ) -> futures::future::BoxFuture<'a, Result<std::collections::HashSet<String>, AppError>>
+        {
+            crate::registry::blobs::FsBlobStore.missing(digests)
+        }
+
+        fn load_all<'a>(
+            &'a self,
+            digests: &'a [String],
+        ) -> futures::future::BoxFuture<'a, Result<Option<crate::registry::blobs::BlobSet>, AppError>>
+        {
+            crate::registry::blobs::FsBlobStore.load_all(digests)
+        }
+
+        fn collect_garbage<'a>(
+            &'a self,
+            state: &'a crate::registry::state::RegistryState,
+        ) -> futures::future::BoxFuture<'a, Result<usize, AppError>> {
+            crate::registry::blobs::FsBlobStore.collect_garbage(state)
+        }
+    }
+
+    /// A publish that fails after its sync is retried by the next refresh
+    /// (the sync itself then has nothing to pull) and, after a restart, by
+    /// the startup pass. Before, `current` stayed behind until the owner's
+    /// next data version while the log promised a retry.
+    #[tokio::test]
+    async fn a_failed_publish_after_sync_is_retried_by_the_next_poll_and_at_startup() {
+        let root = temp_dir();
+        let owner_version = Arc::new(parking_lot::Mutex::new(String::new()));
+        let owner_bundle_bytes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let set_owner = |data_version: &str| {
+            *owner_version.lock() = format!(
+                r#"{{"appVersion":"5.6.0","appHash":"owner-hash","dataVersion":"{data_version}","assetVersion":"5.6.1.10","cdnVersion":0}}"#
+            );
+            *owner_bundle_bytes.lock() = owner_bundle(&root, data_version);
+        };
+        set_owner("9.0.0.1");
+        let owner_app = Router::new().fallback(any({
+            let owner_version = owner_version.clone();
+            let owner_bundle_bytes = owner_bundle_bytes.clone();
+            move |uri: axum::http::Uri| {
+                let owner_version = owner_version.clone();
+                let bundle = owner_bundle_bytes.lock().clone();
+                async move {
+                    if uri.path().ends_with("/version") {
+                        owner_version.lock().clone().into_response()
+                    } else {
+                        bundle.into_response()
+                    }
+                }
+            }
+        }));
+        let (owner_url, owner_server) = serve(owner_app).await;
+        let mut config = base_config(&root, "secret");
+        {
+            let server = config.servers.get_mut(&ServerRegion::Jp).unwrap();
+            server.master_sync.source_url = owner_url;
+            server.master_sync.poll_cron = "0 * * * * *".to_string();
+        }
+        let config = Arc::new(config);
+        let open = |fail: bool| {
+            let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+            let store = Arc::new(FlakyStore {
+                fail: std::sync::atomic::AtomicBool::new(fail),
+            });
+            let registry =
+                Arc::new(Registry::new(config.clone(), syncers).with_blob_store(store.clone()));
+            (registry, store)
+        };
+        let current_version = |registry: &Registry| {
+            let registry = registry.state.clone();
+            async move {
+                registry
+                    .current(ServerRegion::Jp)
+                    .await
+                    .unwrap()
+                    .map(|m| m.data_version)
+            }
+        };
+
+        // The sync lands on disk, the publish fails.
+        let (registry, store) = open(true);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        assert_eq!(current_version(&registry).await, None);
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_some());
+        assert_eq!(retry_hint(&registry, ServerRegion::Jp), "poll will retry");
+        // Still failing: the next poll tries again and reports it.
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        // The store is back: the next poll publishes without a new pull.
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.unwrap());
+        assert_eq!(current_version(&registry).await.as_deref(), Some("9.0.0.1"));
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_none());
+        assert!(!registry.refresh(ServerRegion::Jp).await.unwrap());
+
+        // A new version whose publish fails, then a restart: the startup pass
+        // sees the directory ahead of `current` and publishes it.
+        set_owner("9.0.0.2");
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        assert_eq!(current_version(&registry).await.as_deref(), Some("9.0.0.1"));
+        drop(registry);
+        let (restarted, _) = open(false);
+        let due = restarted.publish_due(ServerRegion::Jp).await.unwrap();
+        assert!(due.contains("9.0.0.2") && due.contains("9.0.0.1"), "{due}");
+        restarted.publish_missing().await;
+        assert_eq!(
+            current_version(&restarted).await.as_deref(),
+            Some("9.0.0.2")
+        );
+        assert!(restarted.publish_due(ServerRegion::Jp).await.is_none());
+        owner_server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 
