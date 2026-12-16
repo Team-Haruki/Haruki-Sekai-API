@@ -22,7 +22,7 @@ jobs:
     name: Rust
     uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@6c3ac56187866304ae7b17d288b33ef4e7284647
     secrets:
-    DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       extra-directories: tools/ent_generator
       coverage: true
@@ -79,7 +79,7 @@ jobs:
       pull-requests: read
     uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d288b33ef4e7284647
     secrets:
-    DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       defer-moving-tags: true # push :sha-* right away; :main moves after CI OK (docker-tags)
       cache-backend: registry
