@@ -20,12 +20,14 @@ concurrency:
 jobs:
   rust:
     name: Rust
-    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@6c3ac56187866304ae7b17d288b33ef4e7284647
+    secrets:
+    DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       extra-directories: tools/ent_generator
       coverage: true
       msrv: "1.94"
-      postgres-image: postgres:17-alpine
+      postgres-image: docker.io/library/postgres:17-alpine
       env: |
         HARUKI_TEST_REGISTRY_DSN=${CI_POSTGRES_URL}
         HARUKI_TEST_INGEST_DSN=${CI_POSTGRES_URL}
@@ -75,7 +77,9 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d288b33ef4e7284647
+    secrets:
+    DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       defer-moving-tags: true # push :sha-* right away; :main moves after CI OK (docker-tags)
       cache-backend: registry
