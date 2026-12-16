@@ -603,7 +603,7 @@ async fn internal_handlers_never_use_the_region_router() {
     let before = hits.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(before, 1);
     for (method, path, body) in ROUTES {
-        if path.contains("/master") {
+        if path.starts_with("/internal/master/") {
             continue; // config-only endpoints, no game access
         }
         let (status, _, text) = call(&state, method, path, Some(TOKEN), *body).await;
@@ -615,4 +615,137 @@ async fn internal_handlers_never_use_the_region_router() {
         before,
         "an internal call reached the peer"
     );
+}
+
+/// A JP game server stand-in: every `/auth` login answers `login` (packed
+/// with the test key), anything else an empty object.
+async fn fake_game(key: &str, iv: &str, login: serde_json::Value) -> String {
+    let cryptor = crate::crypto::SekaiCryptor::from_hex(key, iv).unwrap();
+    let login = cryptor.pack(&login).unwrap();
+    let other = cryptor.pack(&serde_json::json!({})).unwrap();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let body = if uri.path().contains("/auth") {
+            login.clone()
+        } else {
+            other.clone()
+        };
+        async move { ([("content-type", "application/octet-stream")], body) }
+    });
+    crate::test_support::serve(app).await
+}
+
+// The success bodies each `/internal` handler emits, byte for byte. The
+// shapes differ on purpose and callers depend on them: accounts and egress
+// use the data envelope with `status`, app-identity (the sekai-apphash
+// timer) has no `status`, master-updated carries only a message, and the
+// login probe is the bare probe object, not an envelope.
+#[tokio::test]
+async fn internal_success_bodies_are_exact() {
+    const KEY: &str = "00112233445566778899aabbccddeeff";
+    const IV: &str = "ffeeddccbbaa99887766554433221100";
+    let root = std::env::temp_dir().join(format!("haruki_wire_{}", uuid::Uuid::new_v4()));
+    let accounts = root.join("accounts");
+    let master = root.join("master");
+    std::fs::create_dir_all(&accounts).unwrap();
+    std::fs::create_dir_all(&master).unwrap();
+    let version_path = root.join("version.json");
+    std::fs::write(
+        &version_path,
+        r#"{"appVersion":"6.4.1","appHash":"app-hash","dataVersion":"d","assetVersion":"a"}"#,
+    )
+    .unwrap();
+    let game = fake_game(
+        KEY,
+        IV,
+        serde_json::json!({
+            "sessionToken": "token",
+            "dataVersion": "6.4.0.10",
+            "assetVersion": "6.4.0.20",
+            "assetHash": "asset-hash",
+            "cdnVersion": 12,
+            "suiteMasterSplitPath": ["/suite/master/a", "/suite/master/b"]
+        }),
+    )
+    .await;
+
+    let mut state = app_state("backend: {}");
+    state.config.backend.internal_token = TOKEN.to_string();
+    let mut jp: crate::config::ServerConfig =
+        serde_yaml::from_str("account_sync: {receive: true}").unwrap();
+    jp.aes_key_hex = KEY.to_string();
+    jp.aes_iv_hex = IV.to_string();
+    jp.api_url = game;
+    jp.account_dir = accounts.to_string_lossy().into_owned();
+    jp.version_path = version_path.to_string_lossy().into_owned();
+    jp.master_dir = master.to_string_lossy().into_owned();
+    // A region this node pulls from an owner (unreachable here: the sync the
+    // webhook starts fails in the background, the answer does not wait).
+    let mut kr = jp.clone();
+    kr.account_sync.receive = false;
+    kr.master_sync.source_url = "http://127.0.0.1:9".to_string();
+    state.config.servers.insert(ServerRegion::Jp, jp.clone());
+    state.config.servers.insert(ServerRegion::Kr, kr);
+    let client = crate::client::SekaiClient::new(
+        ServerRegion::Jp,
+        jp,
+        None,
+        None,
+        crate::client::SekaiClient::build_http_client(None).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    client.init().await.unwrap();
+    state.clients.insert(ServerRegion::Jp, Arc::new(client));
+    state.syncers = crate::updater::sync::build_syncers(
+        &state.config,
+        &std::collections::HashMap::new(),
+        None,
+        &std::collections::HashMap::new(),
+    );
+    let state = Arc::new(state);
+
+    let cases: &[(&str, &str, Option<&str>, &str)] = &[
+        // Before any login: no last success, no switch, no gate.
+        ("GET", "/internal/egress", None, "internal_egress_get.json"),
+        (
+            "PUT",
+            "/internal/egress",
+            Some(r#"{"server":"jp","hold":true}"#),
+            "internal_egress_put.json",
+        ),
+        (
+            "POST",
+            "/internal/accounts",
+            Some(
+                r#"{"server":"jp","accounts":[{"userId":"1","deviceId":"device","credential":"credential"}]}"#,
+            ),
+            "internal_accounts_ok.json",
+        ),
+        (
+            "POST",
+            "/internal/login-probe",
+            Some(r#"{"server":"jp"}"#),
+            "login_probe_response_ok.json",
+        ),
+        (
+            "POST",
+            "/internal/app-identity",
+            Some(r#"{"server":"jp","appVersion":"6.5.0","appHash":"new-hash"}"#),
+            "internal_app_identity_ok.json",
+        ),
+        (
+            "POST",
+            "/internal/master-updated",
+            Some(r#"{"server":"kr","dataVersion":"6.0.0.48"}"#),
+            "internal_master_updated_ok.json",
+        ),
+    ];
+    for (method, path, body, name) in cases {
+        let (status, content_type, text) = call(&state, method, path, Some(TOKEN), *body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}");
+        assert_eq!(content_type.as_deref(), Some("application/json"), "{path}");
+        assert_eq!(text, fixture(name), "{method} {path}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
