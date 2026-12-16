@@ -1029,4 +1029,103 @@ mod tests {
             .is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// A publish checks its blobs with `FOR KEY SHARE` inside its
+    /// transaction, and GC deletes rows with a plain `DELETE`. Pinned here:
+    /// a check that races an uncommitted GC delete waits for it and then
+    /// reports the blob missing (the publish is refused), where an unlocked
+    /// read would still see the old row; and a delete that races a publish
+    /// holding the lock waits for the publish to commit.
+    ///
+    /// Set `HARUKI_TEST_REGISTRY_DSN` to a scratch PostgreSQL database (its
+    /// `registry_blobs` table is dropped first) and run single-threaded.
+    #[tokio::test]
+    #[ignore] // Requires a running PostgreSQL
+    async fn publish_check_and_gc_delete_serialize_on_postgres() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+        let dsn = std::env::var("HARUKI_TEST_REGISTRY_DSN")
+            .unwrap_or_else(|_| "postgres://haruki:sekai@localhost:5432/registry_test".to_string());
+        let db = sea_orm::Database::connect(&dsn).await.unwrap();
+        db.execute_unprepared("DROP TABLE IF EXISTS registry_blobs")
+            .await
+            .unwrap();
+        crate::db::init_registry_blob_table(&db).await.unwrap();
+        let digest = sha(b"[]");
+        let insert = || {
+            let db = db.clone();
+            let digest = digest.clone();
+            async move {
+                db.execute_unprepared(&format!(
+                    "INSERT INTO registry_blobs \
+                     (sha256, size, encoding, stored_size, content, created_at, last_seen_at) \
+                     VALUES ('{digest}', 2, 'zstd', 0, ''::bytea, now() - interval '2 days', \
+                             now() - interval '2 days')"
+                ))
+                .await
+                .unwrap();
+            }
+        };
+        let gc_delete = format!(
+            "DELETE FROM registry_blobs WHERE sha256 = '{digest}' \
+             AND last_seen_at < now() - interval '1 day'"
+        );
+        let wanted = vec![digest.clone()];
+        let pause = std::time::Duration::from_millis(300);
+
+        // 1. GC deleted first (uncommitted): the locked check waits, then
+        //    sees the row gone; an unlocked read meanwhile sees the old row.
+        insert().await;
+        let gc = db.begin().await.unwrap();
+        assert_eq!(
+            gc.execute_unprepared(&gc_delete)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(missing_digests(&db, &wanted, false)
+            .await
+            .unwrap()
+            .is_empty());
+        let check = {
+            let (db, wanted) = (db.clone(), wanted.clone());
+            tokio::spawn(async move {
+                let publish = db.begin().await.unwrap();
+                let missing = missing_digests(&publish, &wanted, true).await.unwrap();
+                publish.commit().await.unwrap();
+                missing
+            })
+        };
+        tokio::time::sleep(pause).await;
+        assert!(
+            !check.is_finished(),
+            "the locked check waits for the delete"
+        );
+        gc.commit().await.unwrap();
+        assert_eq!(check.await.unwrap(), wanted.iter().cloned().collect());
+
+        // 2. Publish checked first (lock held): the delete waits for it.
+        insert().await;
+        let publish = db.begin().await.unwrap();
+        assert!(missing_digests(&publish, &wanted, true)
+            .await
+            .unwrap()
+            .is_empty());
+        let delete = {
+            let (db, gc_delete) = (db.clone(), gc_delete.clone());
+            tokio::spawn(async move {
+                db.execute_unprepared(&gc_delete)
+                    .await
+                    .unwrap()
+                    .rows_affected()
+            })
+        };
+        tokio::time::sleep(pause).await;
+        assert!(!delete.is_finished(), "the delete waits for the publish");
+        publish.commit().await.unwrap();
+        assert_eq!(delete.await.unwrap(), 1);
+        db.execute_unprepared("DROP TABLE IF EXISTS registry_blobs")
+            .await
+            .unwrap();
+    }
 }
