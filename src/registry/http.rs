@@ -1529,6 +1529,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 503);
         assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_eq!(resp.headers()["retry-after"], "5");
         let resp = client
             .get(format!("{down_base}/v1/master/jp/files/cards.json"))
             .send()
@@ -3069,7 +3070,13 @@ mod tests {
                         super::super::encoding::vary_accept_encoding(resp.headers()),
                         "{path} {coding}: a 304 carries Vary"
                     );
-                    assert!(header(&resp, "cache-control").is_some(), "{path}");
+                    // Only the revalidated pointers answer 304, and they
+                    // must stay revalidated: never an immutable 304.
+                    assert_eq!(
+                        header(&resp, "cache-control").as_deref(),
+                        Some("no-cache"),
+                        "{path} {coding} {inm}"
+                    );
                 }
             }
             // An identity 304 names the base tag.
