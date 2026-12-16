@@ -2535,8 +2535,16 @@ mod tests {
         assert_eq!(retry_hint(&registry, ServerRegion::Jp), "poll will retry");
         // Still failing: the next poll tries again and reports it.
         assert!(registry.refresh(ServerRegion::Jp).await.is_err());
-        // The store is back: the next poll publishes without a new pull.
+        // The store is back, but a sync is running (a half-unpacked
+        // directory): the retry waits for it.
         store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let syncer = registry.syncers[&ServerRegion::Jp].clone();
+            let _running = syncer.try_pause().unwrap();
+            assert!(!registry.refresh(ServerRegion::Jp).await.unwrap());
+            assert_eq!(current_version(&registry).await, None);
+        }
+        // Then the next poll publishes without a new pull.
         assert!(registry.refresh(ServerRegion::Jp).await.unwrap());
         assert_eq!(current_version(&registry).await.as_deref(), Some("9.0.0.1"));
         assert!(registry.publish_due(ServerRegion::Jp).await.is_none());

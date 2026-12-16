@@ -594,22 +594,9 @@ impl Registry {
                 region.as_str()
             )));
         };
-        let synced = match syncer.sync_once().await {
-            Ok(synced) => synced,
-            Err(e) => {
-                // An unreachable owner must not also hold back what is
-                // already on disk.
-                if let Err(publish_error) = self.reconcile_publish(region).await {
-                    warn!(
-                        "{} Publish retry failed: {}",
-                        region.as_str().to_uppercase(),
-                        publish_error
-                    );
-                }
-                return Err(e);
-            }
-        };
-        if synced {
+        // A failed sync may have left the directory half unpacked, so the
+        // retry below only runs after a sync that completed.
+        if syncer.sync_once().await? {
             self.publish_tracked(region).await?;
             return Ok(true);
         }
@@ -639,6 +626,15 @@ impl Registry {
     /// Publish the region when [`Self::publish_due`] says the directory is
     /// ahead of `current`. Returns whether `current` changed.
     async fn reconcile_publish(&self, region: ServerRegion) -> Result<bool, AppError> {
+        // Not while a sync (webhook and poll overlap) is unpacking into the
+        // directory; that sync publishes when it is done.
+        let _paused = match self.syncers.get(&region) {
+            Some(syncer) => match syncer.try_pause() {
+                Some(guard) => Some(guard),
+                None => return Ok(false),
+            },
+            None => None,
+        };
         let Some(reason) = self.publish_due(region).await else {
             return Ok(false);
         };

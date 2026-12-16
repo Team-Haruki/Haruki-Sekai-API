@@ -366,7 +366,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   skips regions that already have a current at the directory's versions, which would serve the
   pre-DB manifest), clear `state_dsn`, restart
 - A publish that fails after its sync is retried: the region is marked pending and every refresh
-  (poll, webhook, `refresh` endpoint) publishes it again, also when the owner is unreachable;
+  (poll, webhook, `refresh` endpoint) publishes it again after a sync that completed (a failed
+  sync may leave the directory half unpacked, so it never triggers a publish, and the retry
+  skips while another sync holds the region: `MasterSyncer::try_pause`);
   `Registry::publish_due` additionally compares the version file's data/asset/cdn fields with
   `current`, which catches the same state after a restart (`publish_missing` runs it at startup).
   The failed-refresh log says who retries: the poll, or only the next webhook without `poll_cron`

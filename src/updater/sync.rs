@@ -125,6 +125,13 @@ impl GitPushFailure {
 }
 
 impl MasterSyncer {
+    /// Keep syncs of this region from starting while the caller reads its
+    /// directory (the registry's publish retry). `None` while a sync is
+    /// running: the directory may be half unpacked then.
+    pub fn try_pause(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.sync_lock.try_lock().ok()
+    }
+
     /// Pull-and-apply one sync cycle. Returns Ok(true) when new master data
     /// was applied, Ok(false) when already up to date or a sync is running.
     pub async fn sync_once(&self) -> Result<bool, AppError> {
