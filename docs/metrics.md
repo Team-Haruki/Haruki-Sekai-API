@@ -2,8 +2,10 @@
 
 `haruki-sekai-api`, `master_registry` and `master_ingest` serve Prometheus metrics on
 `GET /metrics` of their HTTP listener (text format 0.0.4, `Cache-Control: no-store`). The
-code is `src/telemetry.rs`: every metric goes through the `metrics` facade, and each of those
-binaries installs one Prometheus recorder at startup. Other binaries (`run_ingest`,
+code is `src/telemetry.rs` (metric names and emit helpers) on top of
+`crates/sekai-http/src/telemetry.rs` (recorder install and the gated route): every metric goes
+through the `metrics` facade, and each of those binaries installs one Prometheus recorder at
+startup. Other binaries (`run_ingest`,
 `egress_relay`, the benches) install none, so their metric calls are no-ops.
 
 ## Access

@@ -27,8 +27,13 @@ jobs:
     with:
       version: ${{ needs.gate.outputs.version }}
       tag: ${{ needs.gate.outputs.tag }}
-      bins: haruki-sekai-api master_registry master_ingest run_ingest
-      extra-files: schema_info.json
+      # Every role binary the image ships (the Dockerfile builds the same set).
+      bins: haruki-sekai-api master_registry master_ingest run_ingest egress_relay
+      # Same layout as the image: schema_info.json and the Nuverse schema
+      # assets under Data/structures next to the binaries.
+      extra-files: |
+        schema_info.json
+        Data/structures=>Data/structures
       asset-name: "{name}-{label}" # current asset names
       layout: flat
 
