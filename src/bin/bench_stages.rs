@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore;
-use haruki_sekai_api::crypto::SekaiCryptor;
+use sekai_crypto::SekaiCryptor;
 
 struct Counting;
 
@@ -161,7 +161,7 @@ fn main() {
     rows.push(measure(
         "msgpack -> serde_json::Value (rmpv ref)",
         iters,
-        || haruki_sekai_api::crypto::decode_msgpack_value(&msgpack).unwrap(),
+        || sekai_crypto::decode_msgpack_value(&msgpack).unwrap(),
     ));
     rows.push(measure("unpack_value (decrypt + decode)", iters, || {
         cryptor.unpack_value(&body).unwrap()

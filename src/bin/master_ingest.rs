@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use haruki_sekai_api::config::Config;
 use haruki_sekai_api::ingest::{self, Ingester};
-use haruki_sekai_api::server;
+use sekai_http::server;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

@@ -14,17 +14,18 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::config::{AccountProviderConfig, ServerConfig, ServerRegion};
-use crate::crypto::SekaiCryptor;
 use crate::error::{AppError, SekaiHttpStatus};
 use crate::telemetry::{self, ReloginTrigger};
+use sekai_crypto::SekaiCryptor;
 
 use super::account::{AccountType, SekaiAccount, SekaiAccountCP, SekaiAccountNuverse};
 use super::account_provider::{AccountProvider, ProviderCredential, POLL_INTERVAL};
 use super::egress::{EgressPool, EgressRoute, Evaluation, FailureKind};
-use super::helper::{effective_app_version, CookieHelper, VersionHelper, VersionInfo};
+use super::helper::{CookieHelper, VersionHelper};
 use super::nuverse_schema::NuverseSchemaStore;
 use super::session::AccountSession;
 use super::token_utils;
+use sekai_core::version::{effective_app_version, VersionInfo};
 
 pub struct SekaiClient {
     pub region: ServerRegion,
@@ -4408,7 +4409,7 @@ mod tests {
         let packed = cryptor.decrypt_msgpack(&body).unwrap();
         assert!(is_map(&packed), "router POST body is a map");
         assert_eq!(
-            crate::crypto::decode_msgpack_value(&packed).unwrap(),
+            sekai_crypto::decode_msgpack_value(&packed).unwrap(),
             json!({"isBackNumber": false, "submittedAt": 7})
         );
         // Login bodies of both families.

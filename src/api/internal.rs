@@ -357,7 +357,7 @@ pub async fn post_app_identity(
             "version_path not configured".to_string(),
         )));
     }
-    let app = crate::updater::master::AppIdentity {
+    let app = sekai_core::version::AppIdentity {
         app_version: req.app_version,
         app_hash: req.app_hash,
     };
@@ -394,7 +394,7 @@ pub async fn post_app_identity(
             ))));
         }
     }
-    let current: crate::client::helper::VersionInfo = match tokio::fs::read(&config.version_path)
+    let current: sekai_core::version::VersionInfo = match tokio::fs::read(&config.version_path)
         .await
         .map_err(|e| AppError::IoError(format!("version file: {e}")))
         .and_then(|data| {
@@ -570,7 +570,7 @@ pub async fn get_master_version(
         )));
     }
     match tokio::fs::read(&config.version_path).await {
-        Ok(data) => match sonic_rs::from_slice::<crate::client::helper::VersionInfo>(&data) {
+        Ok(data) => match sonic_rs::from_slice::<sekai_core::version::VersionInfo>(&data) {
             Ok(info) => match serde_json::to_string(&info) {
                 Ok(json) => {
                     (StatusCode::OK, [("content-type", "application/json")], json).into_response()
@@ -899,7 +899,7 @@ mod tests {
     async fn initialized_state(
         root: &std::path::Path,
     ) -> (Arc<AppState>, tokio::task::JoinHandle<()>) {
-        let cryptor = crate::crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
         let app = Router::new().fallback(game_handler).with_state(GameReply {
             login: cryptor
                 .pack(&serde_json::json!({

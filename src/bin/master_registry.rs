@@ -14,8 +14,8 @@ use haruki_sekai_api::db;
 use haruki_sekai_api::registry::blobs::open_blob_store;
 use haruki_sekai_api::registry::state::RegistryState;
 use haruki_sekai_api::registry::{http, Registry};
-use haruki_sekai_api::server;
 use haruki_sekai_api::updater::sync::build_syncers;
+use sekai_http::server;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

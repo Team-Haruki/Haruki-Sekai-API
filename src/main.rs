@@ -10,9 +10,9 @@ use haruki_sekai_api::client::SekaiClient;
 use haruki_sekai_api::config::{Config, ServerRegion};
 use haruki_sekai_api::db;
 use haruki_sekai_api::error::AppError;
-use haruki_sekai_api::server;
 use haruki_sekai_api::updater;
 use haruki_sekai_api::upstream::RegionRouter;
+use sekai_http::server;
 
 use haruki_sekai_api::AppState;
 

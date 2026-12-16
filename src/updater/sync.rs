@@ -29,10 +29,10 @@ use super::master::{
     AppIdentity,
 };
 use super::prune::{prune_stale_master_files, PrunePolicy};
-use crate::client::helper::VersionInfo;
 use crate::client::SekaiClient;
 use crate::config::{Config, ServerRegion};
 use crate::error::AppError;
+use sekai_core::version::VersionInfo;
 
 /// Name of the tar entry carrying the owner's version file (defined with the
 /// bundle format in `sekai-core`).

@@ -121,7 +121,7 @@ impl NuverseSchemaStore {
         &self,
         msgpack: &[u8],
     ) -> Result<IndexMap<String, JsonValue>, AppError> {
-        let raw = crate::crypto::decode_msgpack_value(msgpack)?;
+        let raw = sekai_crypto::decode_msgpack_value(msgpack)?;
         let JsonValue::Object(raw_obj) = raw else {
             return Err(AppError::ParseError(
                 "Nuverse master payload must be an object".to_string(),
