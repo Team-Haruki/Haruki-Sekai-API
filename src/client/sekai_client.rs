@@ -1372,16 +1372,21 @@ impl SekaiClient {
     /// provider recovery) but stays out of the serving route's verdicts: a
     /// failure is not counted toward the egress failure streak, probes no
     /// standby and never closes the login gate; nothing here counts toward
-    /// futility. A closed gate still fails it fast (without taking the
-    /// gate's half-open probe slot). A success is reported like any login:
-    /// it proves logins work on the route, and a login-caused gate reopens
-    /// (a futility gate does not). The outcome is logged and counted in
-    /// `haruki_sekai_version_probe_logins_total`.
+    /// futility. The login gate applies as it does to any login: closed, it
+    /// fails the check fast; once its backoff has run out the check may be
+    /// the half-open probe, which re-arms the gate with a doubled backoff, so
+    /// a route that keeps rejecting sees at most one login per backoff (up to
+    /// 5 min) from version checks, however quiet serving traffic is. A
+    /// success is reported like any login: it proves logins work on the
+    /// route, and a login-caused gate reopens (a futility gate does not). A
+    /// Provider account the game rejects ambiguously (403/500) after its
+    /// credential re-read is deferred like on a serving login. The outcome
+    /// is logged and counted in `haruki_sekai_version_probe_logins_total`.
     pub(crate) async fn probe_login_locked(
         &self,
         session: &AccountSession,
     ) -> Result<LoginResponse, AppError> {
-        if let Some(gated) = self.egress.closed_gate_error() {
+        if let Err(gated) = self.egress.check_gate() {
             telemetry::version_probe_login(self.region, "gated");
             return Err(gated);
         }
@@ -1408,6 +1413,15 @@ impl SekaiClient {
                     error
                 );
                 telemetry::version_probe_login(self.region, "failed");
+                // The credential was re-read and is still rejected: keep the
+                // account out of rotation for a poll interval, as a serving
+                // login would, instead of letting the next caller resend it.
+                if session.provider().is_some()
+                    && matches!(error, AppError::InvalidHttpStatus(403 | 500))
+                    && epoch == self.egress.epoch()
+                {
+                    self.defer_provider_login(session, error);
+                }
             }
         }
         result
@@ -3017,6 +3031,67 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // A version check whose Provider credential is rejected (403/500) and
+    // whose re-read brings the same fingerprint defers the account like a
+    // serving login does: nobody sends that credential again for a poll
+    // interval, neither serving traffic nor the next check.
+    #[tokio::test]
+    async fn version_check_defers_a_rejected_provider_account() {
+        let provider = ProviderStub::default();
+        let game = GameLoginStub::default();
+        let (provider_url, provider_task) = spawn_app(
+            Router::new()
+                .route("/v1/account", axum::routing::get(provider_stub))
+                .with_state(provider.clone()),
+        )
+        .await;
+        let (game_url, game_task) = spawn_app(
+            Router::new()
+                .route("/api/user/auth", axum::routing::post(game_login_stub))
+                .with_state(game.clone()),
+        )
+        .await;
+        let (client, root) =
+            make_provider_client(ServerRegion::Tw, &game_url, &provider_url, &["one"]).await;
+        let view = provider_response(ServerRegion::Tw, "one", 1, 101, 10);
+        game.replies.lock().insert(
+            view["access_token"].as_str().unwrap().to_string(),
+            ("101", StatusCode::FORBIDDEN),
+        );
+        provider
+            .accounts
+            .lock()
+            .insert("one".into(), (StatusCode::OK, view));
+        client.init().await.unwrap();
+        let session = client.get_session().unwrap();
+        let reads = provider.reads.lock().len();
+        {
+            let _api = session.lock_api().await;
+            assert!(matches!(
+                client.probe_login_locked(&session).await,
+                Err(AppError::InvalidHttpStatus(403))
+            ));
+        }
+        assert_eq!(game.logins.lock().len(), 1);
+        assert_eq!(provider.reads.lock().len(), reads + 1, "credential re-read");
+        assert!(!client.egress.is_gated(), "a version check never gates");
+
+        assert!(client.get_session().is_none(), "the account sits out");
+        assert!(matches!(
+            client.login(&session).await,
+            Err(AppError::NoAccountError)
+        ));
+        {
+            let _api = session.lock_api().await;
+            assert!(client.probe_login_locked(&session).await.is_err());
+        }
+        assert_eq!(game.logins.lock().len(), 1, "no second login within 60 s");
+        assert_eq!(provider.reads.lock().len(), reads + 1);
+        provider_task.abort();
+        game_task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn provider_login_tries_standby_and_a_rejected_probe_preserves_that_session() {
         let region = ServerRegion::Kr;
@@ -3883,12 +3958,14 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // A closed gate still stops a version check (no login leaves the node),
-    // and the check does not take the half-open probe slot that serving
-    // traffic gets when the backoff runs out. A success reopens a gate a
-    // login failure closed.
+    // A closed gate still stops a version check (no login leaves the node).
+    // Once the backoff runs out the check is the half-open probe like any
+    // login: it re-arms the gate with a doubled backoff, so a route that
+    // keeps rejecting sees one version-check login per backoff, not one a
+    // minute, even with no serving traffic to take the probe. A success
+    // reopens a gate a login failure closed.
     #[tokio::test]
-    async fn version_check_logins_respect_a_closed_gate_without_taking_its_probe() {
+    async fn version_check_logins_are_rationed_by_a_closed_gate() {
         use crate::telemetry::{names, testing};
         let capture = testing::capture();
         let game = spawn_route(403, 200).await;
@@ -3900,38 +3977,56 @@ mod tests {
             "uniform rejection closes the gate"
         );
         let logins = game.logins();
-
-        let session = client.get_session().unwrap();
-        {
+        let probe = || async {
+            let session = client.get_session().unwrap();
             let _api = session.lock_api().await;
-            assert!(client.probe_login_locked(&session).await.is_err());
+            client.probe_login_locked(&session).await
+        };
+
+        for _ in 0..3 {
+            assert!(probe().await.is_err());
         }
         assert_eq!(game.logins(), logins, "no login behind a closed gate");
         let en = ("region", "en");
         assert_eq!(
             capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "gated")]),
-            1
+            3
         );
 
-        // Backoff over: the check logs in (and fails) without re-arming the
-        // gate, so the next serving login is still the half-open probe.
-        client.egress.expire_timers_for_test();
-        {
-            let _api = session.lock_api().await;
-            assert!(client.probe_login_locked(&session).await.is_err());
+        // Backoff over: one check logs in (and fails) and re-arms the gate
+        // with a doubled backoff; the checks after it are refused again.
+        let mut backoffs = Vec::new();
+        for round in 1..=2 {
+            client.egress.expire_timers_for_test();
+            for _ in 0..5 {
+                assert!(probe().await.is_err());
+            }
+            assert_eq!(
+                game.logins(),
+                logins + round,
+                "one login per expired backoff"
+            );
+            let status = client.egress.status();
+            assert!(status.gated, "a failed check leaves the gate re-armed");
+            backoffs.push(status.gate_secs_left.unwrap());
         }
-        assert_eq!(game.logins(), logins + 1);
-        assert!(client.egress.closed_gate_error().is_none());
-        assert!(client.egress.check_gate().is_ok(), "the probe slot is free");
-        assert!(client.egress.closed_gate_error().is_some());
+        assert!(
+            backoffs[0] > 30 && backoffs[1] > backoffs[0],
+            "the backoff doubles: {backoffs:?}"
+        );
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
+            2
+        );
+        assert!(
+            client.egress.check_gate().is_err(),
+            "serving logins stay behind the re-armed gate"
+        );
 
         // A successful check reopens a login-caused gate.
         game.set_login_status(200);
         client.egress.expire_timers_for_test();
-        {
-            let _api = session.lock_api().await;
-            client.probe_login_locked(&session).await.unwrap();
-        }
+        probe().await.unwrap();
         assert!(!client.egress.is_gated());
         client.get_game_api(PROFILE, None).await.unwrap();
         game.task.abort();

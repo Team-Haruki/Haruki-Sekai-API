@@ -314,20 +314,6 @@ impl EgressPool {
             .is_some_and(|gate| Instant::now() < gate.until)
     }
 
-    /// The gate's error while it is closed, without taking the half-open
-    /// probe slot [`Self::check_gate`] hands out once the backoff has run
-    /// out: for logins whose outcome is not reported back to the pool (the
-    /// producer's version check), so they neither consume nor stand in for
-    /// the probe serving traffic relies on.
-    pub fn closed_gate_error(&self) -> Option<AppError> {
-        let state = self.state.lock();
-        state
-            .gate
-            .as_ref()
-            .filter(|gate| Instant::now() < gate.until)
-            .map(|gate| gate.error.clone())
-    }
-
     /// Fail fast while the login gate is closed. When the backoff has run
     /// out, the caller that sees it becomes the probe: the gate is re-armed
     /// with a doubled backoff first, so concurrent callers stay blocked and a
