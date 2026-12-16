@@ -1030,102 +1030,196 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A publish checks its blobs with `FOR KEY SHARE` inside its
-    /// transaction, and GC deletes rows with a plain `DELETE`. Pinned here:
-    /// a check that races an uncommitted GC delete waits for it and then
-    /// reports the blob missing (the publish is refused), where an unlocked
-    /// read would still see the old row; and a delete that races a publish
-    /// holding the lock waits for the publish to commit.
+    /// The publish/GC race, driven through the real `RegistryState::publish`
+    /// (database state with `require_blobs`) and the real
+    /// `DbBlobStore::collect_garbage`. Pinned here:
+    ///
+    /// 1. GC won: a publish whose blob check races an uncommitted GC
+    ///    `DELETE` waits for it, then is refused and `current` is unchanged
+    ///    (an unlocked check would still see the old row and commit a
+    ///    manifest listing a deleted blob).
+    /// 2. Publish won: the check's row lock is held until the publish
+    ///    commits (a `DELETE` of the blob cannot take its lock meanwhile),
+    ///    a GC run alongside deletes nothing, and once the blob is past the
+    ///    grace period GC still keeps it because `current` references it.
     ///
     /// Set `HARUKI_TEST_REGISTRY_DSN` to a scratch PostgreSQL database (its
-    /// `registry_blobs` table is dropped first) and run single-threaded.
+    /// registry tables are dropped first) and run single-threaded.
     #[tokio::test]
     #[ignore] // Requires a running PostgreSQL
-    async fn publish_check_and_gc_delete_serialize_on_postgres() {
+    async fn publish_and_gc_race_on_postgres() {
         use sea_orm::{ConnectionTrait, TransactionTrait};
         let dsn = std::env::var("HARUKI_TEST_REGISTRY_DSN")
             .unwrap_or_else(|_| "postgres://haruki:sekai@localhost:5432/registry_test".to_string());
-        let db = sea_orm::Database::connect(&dsn).await.unwrap();
-        db.execute_unprepared("DROP TABLE IF EXISTS registry_blobs")
+        let raw = sea_orm::Database::connect(&dsn).await.unwrap();
+        raw.execute_unprepared(
+            "DROP TABLE IF EXISTS registry_state; \
+             DROP TABLE IF EXISTS registry_publish_history; \
+             DROP TABLE IF EXISTS registry_blobs;",
+        )
+        .await
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("haruki_gc_race_{}", uuid::Uuid::new_v4()));
+        let mut state = RegistryState::connect_with_pool(&dir, &dsn, 8)
             .await
             .unwrap();
+        state.require_blobs();
+        let db = state.database().unwrap().clone();
         crate::db::init_registry_blob_table(&db).await.unwrap();
-        let digest = sha(b"[]");
-        let insert = || {
-            let db = db.clone();
-            let digest = digest.clone();
+        let store = DbBlobStore::new(db, Duration::from_secs(86_400));
+        let region = crate::config::ServerRegion::Jp;
+
+        let file = |name: &str, data: &[u8]| MasterManifestFile {
+            name: name.to_string(),
+            sha256: sha(data),
+            size: data.len() as u64,
+        };
+        let manifest = |files: Vec<MasterManifestFile>| MasterManifest {
+            server: "jp".to_string(),
+            app_version: "6.0.0".to_string(),
+            app_hash: "hash".to_string(),
+            data_version: "6.0.0.10".to_string(),
+            asset_version: "6.0.0.20".to_string(),
+            asset_hash: "asset".to_string(),
+            cdn_version: 1,
+            generated_at: "2026-12-17T00:00:00Z".to_string(),
+            content_hash: crate::api::internal::manifest_content_hash(&files),
+            git_commit: None,
+            files,
+        };
+        // The upload step of a publish: store (or touch) the blob.
+        let upload = |name: &'static str, data: &'static [u8]| {
+            let store = &store;
             async move {
-                db.execute_unprepared(&format!(
-                    "INSERT INTO registry_blobs \
-                     (sha256, size, encoding, stored_size, content, created_at, last_seen_at) \
-                     VALUES ('{digest}', 2, 'zstd', 0, ''::bytea, now() - interval '2 days', \
-                             now() - interval '2 days')"
+                let file = file(name, data);
+                let encoded = encode_verified(data, &file.sha256, file.size)
+                    .unwrap()
+                    .unwrap();
+                store.insert(&file, encoded).await.unwrap();
+                file
+            }
+        };
+        let age = |digest: String| {
+            let raw = raw.clone();
+            async move {
+                raw.execute_unprepared(&format!(
+                    "UPDATE registry_blobs SET last_seen_at = now() - interval '2 days' \
+                     WHERE sha256 = '{digest}'"
                 ))
                 .await
                 .unwrap();
             }
         };
-        let gc_delete = format!(
-            "DELETE FROM registry_blobs WHERE sha256 = '{digest}' \
-             AND last_seen_at < now() - interval '1 day'"
-        );
-        let wanted = vec![digest.clone()];
-        let pause = std::time::Duration::from_millis(300);
+        let pause = Duration::from_millis(300);
 
-        // 1. GC deleted first (uncommitted): the locked check waits, then
-        //    sees the row gone; an unlocked read meanwhile sees the old row.
-        insert().await;
-        let gc = db.begin().await.unwrap();
-        assert_eq!(
-            gc.execute_unprepared(&gc_delete)
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        assert!(missing_digests(&db, &wanted, false)
+        // 1. GC won. The blob was stored, then went stale and unreferenced;
+        //    GC's DELETE (the statement collect_garbage issues) is in flight
+        //    when the publish checks it.
+        let x = upload("cards.json", b"[1]").await;
+        age(x.sha256.clone()).await;
+        let gc = raw.begin().await.unwrap();
+        let deleted = gc
+            .execute_unprepared(&format!(
+                "DELETE FROM registry_blobs WHERE sha256 IN ('{}') \
+                 AND last_seen_at < now() - interval '1 day'",
+                x.sha256
+            ))
             .await
             .unwrap()
-            .is_empty());
-        let check = {
-            let (db, wanted) = (db.clone(), wanted.clone());
-            tokio::spawn(async move {
-                let publish = db.begin().await.unwrap();
-                let missing = missing_digests(&publish, &wanted, true).await.unwrap();
-                publish.commit().await.unwrap();
-                missing
-            })
+            .rows_affected();
+        assert_eq!(deleted, 1);
+        let refused = manifest(vec![x.clone()]);
+        let publish = {
+            let (state, refused) = (state.clone(), refused.clone());
+            tokio::spawn(async move { state.publish(region, &refused).await })
         };
         tokio::time::sleep(pause).await;
         assert!(
-            !check.is_finished(),
-            "the locked check waits for the delete"
+            !publish.is_finished(),
+            "the publish's blob check waits for the in-flight GC delete"
         );
         gc.commit().await.unwrap();
-        assert_eq!(check.await.unwrap(), wanted.iter().cloned().collect());
+        match publish.await.unwrap() {
+            Err(AppError::Internal(message)) => {
+                assert!(message.contains("missing from registry_blobs"), "{message}")
+            }
+            other => panic!("publish must be refused, got {other:?}"),
+        }
+        assert!(state.current(region).await.unwrap().is_none());
+        assert!(state.history(region, 10).await.unwrap().is_empty());
 
-        // 2. Publish checked first (lock held): the delete waits for it.
-        insert().await;
-        let publish = db.begin().await.unwrap();
-        assert!(missing_digests(&publish, &wanted, true)
+        // 2. Publish won. A baseline publish creates the `current` row; a
+        //    second publish is then held after its blob check by a lock on
+        //    that row, so its transaction stays open.
+        let base = upload("musics.json", b"[2]").await;
+        assert!(state
+            .publish(region, &manifest(vec![base.clone()]))
             .await
-            .unwrap()
-            .is_empty());
-        let delete = {
-            let (db, gc_delete) = (db.clone(), gc_delete.clone());
-            tokio::spawn(async move {
-                db.execute_unprepared(&gc_delete)
-                    .await
-                    .unwrap()
-                    .rows_affected()
-            })
-        };
-        tokio::time::sleep(pause).await;
-        assert!(!delete.is_finished(), "the delete waits for the publish");
-        publish.commit().await.unwrap();
-        assert_eq!(delete.await.unwrap(), 1);
-        db.execute_unprepared("DROP TABLE IF EXISTS registry_blobs")
+            .unwrap());
+        let x = upload("cards.json", b"[1]").await;
+        let next = manifest(vec![base.clone(), x.clone()]);
+        let stall = raw.begin().await.unwrap();
+        stall
+            .execute_unprepared(
+                "SELECT 1 FROM registry_state WHERE region = 'jp' \
+                 AND kind = 'manifest' AND name = 'current' FOR UPDATE",
+            )
             .await
             .unwrap();
+        let publish = {
+            let (state, next) = (state.clone(), next.clone());
+            tokio::spawn(async move { state.publish(region, &next).await })
+        };
+        // Wait until the publish holds its lock on the blob row: the lock a
+        // DELETE needs is then unavailable.
+        let probe = format!(
+            "SELECT sha256 FROM registry_blobs WHERE sha256 = '{}' FOR UPDATE NOWAIT",
+            x.sha256
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if raw.execute_unprepared(&probe).await.is_err() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the publish must hold its blob lock inside its transaction"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A GC pass meanwhile: the freshly uploaded blob is within the grace.
+        assert_eq!(store.collect_garbage(&state).await.unwrap(), 0);
+        tokio::time::sleep(pause).await;
+        assert!(!publish.is_finished(), "held by the lock on `current`");
+        assert!(
+            raw.execute_unprepared(&probe).await.is_err(),
+            "the blob lock is held until the publish commits"
+        );
+        stall.rollback().await.unwrap();
+        assert!(publish.await.unwrap().unwrap());
+        assert_eq!(
+            state.current(region).await.unwrap().unwrap().content_hash,
+            next.content_hash
+        );
+        raw.execute_unprepared(&probe).await.unwrap();
+
+        // Past the grace period GC deletes only what nothing references.
+        let orphan = upload("orphan.json", b"[3]").await;
+        for digest in [&base.sha256, &x.sha256, &orphan.sha256] {
+            age(digest.clone()).await;
+        }
+        assert_eq!(store.collect_garbage(&state).await.unwrap(), 1);
+        assert!(store.get(&x.sha256, None).await.unwrap().is_some());
+        assert!(store.get(&base.sha256, None).await.unwrap().is_some());
+        assert!(store.get(&orphan.sha256, None).await.unwrap().is_none());
+
+        raw.execute_unprepared(
+            "DROP TABLE IF EXISTS registry_state; \
+             DROP TABLE IF EXISTS registry_publish_history; \
+             DROP TABLE IF EXISTS registry_blobs;",
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
