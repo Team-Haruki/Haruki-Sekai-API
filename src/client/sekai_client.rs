@@ -3985,6 +3985,192 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // The account set pushed to standbys must be byte-identical between runs
+    // whatever order the directory lists files in, because the standby skips
+    // a push whose bytes it already holds: files sorted by path, objects with
+    // their own key order.
+    #[tokio::test]
+    async fn exported_account_push_is_byte_stable() {
+        let (client, root) = make_client(ServerRegion::En, "http://127.0.0.1:1").await;
+        for (file, body) in [
+            (
+                "b.json",
+                r#"{"credential":"c","userId":"20","deviceId":"d"}"#,
+            ),
+            (
+                "a.json",
+                r#"[{"userId":"10","credential":"c","deviceId":"d"},{"deviceId":"d","userId":"11","credential":"c"}]"#,
+            ),
+            (
+                "c.json",
+                r#"{"userId":"30","deviceId":"d","credential":"c"}"#,
+            ),
+        ] {
+            std::fs::write(root.join("accounts").join(file), body).unwrap();
+        }
+        let push = |accounts| {
+            serde_json::to_string(&crate::upstream::AccountPushRequest {
+                server: "en".to_string(),
+                accounts,
+                clear: false,
+            })
+            .unwrap()
+        };
+        let (first, _) = client.export_accounts().unwrap();
+        let expected = concat!(
+            r#"{"server":"en","accounts":["#,
+            r#"{"userId":"10","credential":"c","deviceId":"d"},"#,
+            r#"{"deviceId":"d","userId":"11","credential":"c"},"#,
+            r#"{"credential":"c","userId":"20","deviceId":"d"},"#,
+            r#"{"userId":"30","deviceId":"d","credential":"c"}"#,
+            r#"],"clear":false}"#
+        );
+        assert_eq!(push(first), expected);
+        // Rewriting the files in another order changes nothing on the wire.
+        for file in ["c.json", "a.json", "b.json"] {
+            let path = root.join("accounts").join(file);
+            let body = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, body).unwrap();
+        }
+        assert_eq!(push(client.export_accounts().unwrap().0), expected);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A server that accepts connections, reads the request and closes the
+    /// socket without answering (a call that never got an HTTP response),
+    /// counting the requests by method.
+    async fn dropping_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = methods.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&head);
+                    if let Some(method) = line.split(' ').next().filter(|m| !m.is_empty()) {
+                        seen.lock().push(method.to_string());
+                    }
+                    drop(socket);
+                });
+            }
+        });
+        (format!("http://{address}"), methods)
+    }
+
+    // Only GET is retried at the network layer. A POST that timed out or
+    // lost its connection may already have run on the game server (an entry,
+    // a purchase), so it is sent exactly once.
+    #[tokio::test]
+    async fn only_get_is_retried_at_the_network_layer() {
+        let (url, methods) = dropping_server().await;
+        let (client, root) = make_client(ServerRegion::En, &url).await;
+        client.sessions.write().push(session(ServerRegion::En, "1"));
+        let error = client.get_game_api("/game", None).await.unwrap_err();
+        assert_eq!(error.kind(), "network");
+        assert_eq!(methods.lock().clone(), ["GET", "GET"]);
+        methods.lock().clear();
+        let error = client
+            .post_game_api_body("/game", &json!({"entry": true}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), "network");
+        assert_eq!(methods.lock().clone(), ["POST"], "a POST is never resent");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Game request bodies must be msgpack MAPs. rmp_serde encodes a Rust
+    // struct as an ARRAY, which the game rejects or misreads; bodies reach
+    // the cryptor as JSON values (the router converts with
+    // `serde_json::to_value`), and login bodies use `to_vec_named`.
+    #[tokio::test]
+    async fn request_bodies_are_msgpack_maps() {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            is_back_number: bool,
+            submitted_at: i64,
+        }
+        let entry = Entry {
+            is_back_number: false,
+            submitted_at: 7,
+        };
+        let is_map = |bytes: &[u8]| matches!(bytes[0], 0x80..=0x8f | 0xde | 0xdf);
+        let cryptor = SekaiCryptor::from_hex(KEY, IV).unwrap();
+        // The trap itself: a struct packed directly is an array.
+        let direct = cryptor
+            .decrypt_msgpack(&cryptor.pack(&entry).unwrap())
+            .unwrap();
+        assert!(matches!(direct[0], 0x90..=0x9f), "struct -> msgpack array");
+
+        // (path, encrypted body) of each request the game received.
+        type Received = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+        let bodies: Received = Arc::default();
+        let seen = bodies.clone();
+        let reply = encrypted(json!({"ok": true}));
+        let app = Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let seen = seen.clone();
+            let reply = reply.clone();
+            async move {
+                seen.lock().push((uri.path().to_string(), body.to_vec()));
+                AxumResponse::builder()
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(reply))
+                    .unwrap()
+            }
+        });
+        let (url, server) = spawn_app(app).await;
+        let (client, root) = make_client(ServerRegion::En, &url).await;
+        client.sessions.write().push(session(ServerRegion::En, "1"));
+        let client = Arc::new(client);
+        let router = crate::upstream::RegionRouter::new(
+            ServerRegion::En,
+            Some((client.clone(), 0)),
+            &[],
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        router
+            .post_game_api_body("/user/{userId}/entry", &entry, None)
+            .await
+            .unwrap();
+        let (path, body) = bodies.lock().last().cloned().unwrap();
+        assert_eq!(path, "/api/user/1/entry");
+        let packed = cryptor.decrypt_msgpack(&body).unwrap();
+        assert!(is_map(&packed), "router POST body is a map");
+        assert_eq!(
+            crate::crypto::decode_msgpack_value(&packed).unwrap(),
+            json!({"isBackNumber": false, "submittedAt": 7})
+        );
+        // Login bodies of both families.
+        let cp = AccountType::CP(SekaiAccountCP {
+            user_id: "1".to_string(),
+            device_id: "d".to_string(),
+            credential: "c".to_string(),
+        });
+        let nuverse = AccountType::Nuverse(SekaiAccountNuverse {
+            user_id: "2".to_string(),
+            device_id: "d".to_string(),
+            access_token: "t".to_string(),
+        });
+        for account in [cp, nuverse] {
+            assert!(is_map(&account.dump().unwrap()), "login body is a map");
+        }
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // A login still in flight when the region switches finishes on the route
     // just left. Its token must not be used from the new IP: the session logs
     // in again through the new route before its next call.

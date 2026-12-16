@@ -2308,6 +2308,49 @@ mod tests {
         }
     }
 
+    /// One master payload is decoded at a time per process: a decode waits
+    /// for the single `DECODE_GATE` permit, so the peaks of several regions'
+    /// decodes never stack.
+    #[tokio::test]
+    async fn master_decodes_wait_for_the_single_decode_permit() {
+        let root = temp_dir();
+        let updater =
+            Arc::new(make_updater(ServerRegion::Jp, "http://127.0.0.1:1", &root, vec![]).await);
+        let cipher = root.join("payload.bin");
+        std::fs::write(
+            &cipher,
+            crate::crypto::SekaiCryptor::from_hex(KEY, IV)
+                .unwrap()
+                .pack(&serde_json::json!({"cards": [{"id": 1}]}))
+                .unwrap(),
+        )
+        .unwrap();
+        let master_dir = root.join("master").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&master_dir).unwrap();
+        // Held here (waiting out any other test's decode first).
+        let permit = DECODE_GATE.acquire().await.unwrap();
+        assert!(
+            DECODE_GATE.try_acquire().is_err(),
+            "the gate has one permit"
+        );
+        let task = {
+            let (updater, cipher, master_dir) =
+                (updater.clone(), cipher.clone(), master_dir.clone());
+            tokio::spawn(async move { updater.decode_master_payload(&cipher, &master_dir).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "a decode started while another held the gate"
+        );
+        assert!(!root.join("master/cards.json").exists());
+        drop(permit);
+        let produced = task.await.unwrap().unwrap();
+        assert!(produced.contains("cards.json"));
+        assert!(root.join("master/cards.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn restores_master_with_separate_cipher_and_rejects_partial_override() {
         let root = temp_dir();

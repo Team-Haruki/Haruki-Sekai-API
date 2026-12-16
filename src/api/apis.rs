@@ -1302,4 +1302,101 @@ mod tests {
         }
         server.abort();
     }
+
+    // The response cache key has no account in it (paths keep the literal
+    // `{userId}` and the caller is not part of it), so only answers that do
+    // not depend on the calling or the bot account may be cached. The
+    // endpoints whose answers do (housing entry, back-number lists, custom
+    // score search) must reach the game on every call and never touch Redis.
+    #[tokio::test]
+    async fn only_account_independent_answers_are_cached() {
+        let (state, store, requests) = counting_state("backend: {}").await;
+        let caller = || {
+            Some(crate::api::middleware::AuthUser {
+                id: "caller-42".to_string(),
+                credential: "credential".to_string(),
+            })
+        };
+        for round in 1..=2 {
+            let before = requests.lock().len();
+            post_mysekai_housing_competition_entry(
+                State(state.clone()),
+                Path(("jp".to_string(), "1".to_string(), "2".to_string())),
+                Query(MySekaiHousingCompetitionEntryQuery {
+                    is_back_number: None,
+                    mysekai_owner_user_submitted_at: 10,
+                }),
+            )
+            .await
+            .unwrap();
+            get_mysekai_housing_competition_back_number_top_list(
+                State(state.clone()),
+                Path("jp".to_string()),
+            )
+            .await
+            .unwrap();
+            get_mysekai_housing_competition_back_number_list(
+                State(state.clone()),
+                Path(("jp".to_string(), "7".to_string())),
+            )
+            .await
+            .unwrap();
+            get_custom_music_score_published_search(
+                State(state.clone()),
+                Path(("jp".to_string(), "%user_id".to_string(), "s".to_string())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(requests.lock().len() - before, 4, "round {round}");
+        }
+        assert!(store.lock().is_empty(), "uncached endpoints wrote to Redis");
+
+        // Every cached endpoint, called with an authenticated caller.
+        get_user_profile(
+            State(state.clone()),
+            axum::Extension(caller()),
+            Path(("jp".to_string(), "123".to_string())),
+            Query(CacheQuery::default()),
+        )
+        .await
+        .unwrap();
+        let region = || Path("jp".to_string());
+        let event = || Path(("jp".to_string(), "9".to_string()));
+        let query = || Query(CacheQuery::default());
+        get_system(State(state.clone()), region(), query())
+            .await
+            .unwrap();
+        get_information(State(state.clone()), region(), query())
+            .await
+            .unwrap();
+        get_event_ranking_top100(State(state.clone()), event(), query())
+            .await
+            .unwrap();
+        get_event_ranking_border(State(state.clone()), event(), query())
+            .await
+            .unwrap();
+        get_mysekai_housing_competition_list(
+            State(state.clone()),
+            Path(("jp".to_string(), "3".to_string())),
+            Query(MySekaiHousingCompetitionListQuery {
+                is_lottery: Some("false".to_string()),
+                cache: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let mut keys: Vec<String> = store.lock().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "haruki_sekai_resp:jp:/event/9/ranking-border",
+                "haruki_sekai_resp:jp:/information",
+                "haruki_sekai_resp:jp:/system",
+                "haruki_sekai_resp:jp:/user/{userId}/123/profile",
+                "haruki_sekai_resp:jp:/user/{userId}/event/9/ranking?rankingViewType=top100",
+                "haruki_sekai_resp:jp:/user/{userId}/mysekai/housing-competition/3/list?isLottery=False",
+            ]
+        );
+    }
 }
