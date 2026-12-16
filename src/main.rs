@@ -93,21 +93,14 @@ async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
     .await;
     let routers = build_routers(&config, &clients)?;
     haruki_sekai_api::updater::account_sync::start(&config, &clients)?;
-    let db = if config.database.enabled {
-        Some(db::init_db(&config.database).await?)
-    } else {
-        None
-    };
-    let redis = if config.redis.enabled {
-        Some(db::init_redis(&config.redis).await?)
-    } else {
-        None
-    };
-    let master_db = if config.master_database.enabled {
-        Some(db::init_master_db(&config.master_database).await?)
-    } else {
-        None
-    };
+    // Fails only on the users database (fail-closed: never open mode) or an
+    // empty master DSN; Redis and the master database may come up later.
+    let db::Dependencies {
+        db,
+        redis,
+        master_db,
+        master_db_pending,
+    } = db::connect_dependencies(&config).await?;
     let jwt_secret = nonempty_string(&config.backend.sekai_user_jwt_signing_key);
     let version_locks: HashMap<_, _> = config
         .servers
@@ -128,6 +121,7 @@ async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
         version_locks,
         db,
         master_db,
+        master_db_pending,
         redis,
         jwt_secret,
         coalescer: Arc::new(haruki_sekai_api::RequestCoalescer::default()),

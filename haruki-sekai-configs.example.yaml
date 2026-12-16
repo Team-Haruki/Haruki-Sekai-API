@@ -12,7 +12,7 @@ git:
   signing_program: "" # optional: gpg.program for GPG or gpg.ssh.program for SSH
 
 redis:
-  enabled: true # set it to false if not using redis
+  enabled: true # set it to false if not using redis; down at startup only disables the caches until it answers
   host: "127.0.0.1"
   port: 6379
   password: "" # keep it empty if no password

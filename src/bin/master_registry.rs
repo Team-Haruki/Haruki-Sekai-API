@@ -33,11 +33,9 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
 
-    let master_db = if config.master_database.enabled {
-        Some(db::init_master_db(&config.master_database).await?)
-    } else {
-        None
-    };
+    // A master database that is down at startup is not fatal: the pool
+    // reconnects on use and a failed in-sync ingest is retried.
+    let (master_db, _) = db::connect_master_db(&config.master_database).await?;
     let version_locks: HashMap<_, _> = config
         .servers
         .keys()

@@ -68,7 +68,7 @@ pub async fn auth_middleware(
     tracing::debug!("Extracting server from path: {}", path);
     let server = extract_server_from_path(path);
     tracing::debug!("Extracted server: {}", server);
-    if authorization_is_cached(state.redis.as_ref(), &claims, &server).await {
+    if authorization_is_cached(state.redis.get(), &claims, &server).await {
         insert_auth_user(&mut req, &claims);
         return next.run(req).await;
     }
@@ -76,7 +76,7 @@ pub async fn auth_middleware(
         Ok(user) => user,
         Err((status, message)) => return error_response(status, &message),
     };
-    cache_authorization(state.redis.as_ref(), &user, &server).await;
+    cache_authorization(state.redis.get(), &user, &server).await;
     req.extensions_mut().insert(Some(user));
     next.run(req).await
 }
@@ -690,7 +690,7 @@ mod tests {
             let redis = fake_redis().await;
             let db = users_db(&["jp"]).await;
             let (mut state, _) = state(Some(db.clone()), Some(SECRET)).await;
-            state.redis = Some(redis.manager.clone());
+            state.redis = crate::db::RedisSlot::connected(redis.manager.clone());
             let state = Arc::new(state);
             let token = user_token();
             let (status, _) = call(&state, "GET", "/api/jp/system", Some(&token)).await;
@@ -755,7 +755,7 @@ mod tests {
             for db in [unreachable, broken] {
                 let redis = fake_redis().await;
                 let (mut state, hits) = state(Some(db), Some(SECRET)).await;
-                state.redis = Some(redis.manager.clone());
+                state.redis = crate::db::RedisSlot::connected(redis.manager.clone());
                 let state = Arc::new(state);
                 let (status, body) =
                     call(&state, "GET", "/api/jp/system", Some(&user_token())).await;
@@ -775,7 +775,8 @@ mod tests {
         }
 
         // At startup a configured users DB that cannot be reached is fatal:
-        // `init_db` errors and `main` exits instead of serving in open mode.
+        // `init_db` (through `db::connect_dependencies`) errors and `main`
+        // exits instead of serving in open mode.
         #[tokio::test]
         async fn users_db_init_fails_when_unreachable_or_unset() {
             let missing = std::env::temp_dir()

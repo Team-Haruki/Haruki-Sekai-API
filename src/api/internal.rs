@@ -1010,7 +1010,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: None,
+            master_db_pending: Default::default(),
+            redis: Default::default(),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         })
@@ -1383,7 +1384,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: None,
+            master_db_pending: Default::default(),
+            redis: Default::default(),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         });

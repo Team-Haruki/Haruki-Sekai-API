@@ -216,7 +216,9 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated.
   It also lists each region router's targets (`routers`: name, priority, kind, breaker,
   consecutiveFailures); that part is informational and never changes `status`. Kuma
-  matches the `degraded` keyword: only ever add fields to `/health`
+  matches the `degraded` keyword: only ever add fields to `/health`. While Redis or the master
+  database, down at startup, has not answered yet, `/health` lists it under `dependencies`
+  (`"connecting"`) and reports `degraded`; the key is absent otherwise
 
 ### Egress Relay and Standby Nodes
 See `docs/failover.md` for the three roles and their config. Rules:
@@ -614,7 +616,11 @@ The config file path comes from the `CONFIG_PATH` env var (default
 account directories, master data paths and cron schedules. Two separate databases are
 configured: `database` (users; `sekai_users` / `sekai_user_servers` are created with
 `create_table_from_entity().if_not_exists()`) and `master_database` (master data tables
-from `schema_info.json`). `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
+from `schema_info.json`). At startup (`db::connect_dependencies`) Redis and the master database
+may be down: Redis starts as an empty `RedisSlot` (caches skipped, as if disabled) filled by a
+background reconnect, the master pool connects lazily with a background ping
+(`PendingConnection`). The users database must stay fail-closed: with `database.enabled` an
+unreachable one stops the server, because `db: None` is open mode. `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
 `app_hash_updater_cron` are deprecated and ignored (a startup warning names them).
 
 1. Add field to relevant struct in `src/config.rs` with `#[serde(default = "...")]`

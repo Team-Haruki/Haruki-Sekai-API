@@ -152,7 +152,7 @@ struct CachePolicy {
 /// literal `{userId}` placeholder), so all callers share one entry. Only
 /// successful (200) responses are cached.
 async fn cache_get(state: &AppState, key: &str) -> Option<String> {
-    let mut conn = state.redis.as_ref()?.clone();
+    let mut conn = state.redis.get()?.clone();
     redis::AsyncCommands::get::<_, Option<String>>(&mut conn, key)
         .await
         .ok()
@@ -160,7 +160,7 @@ async fn cache_get(state: &AppState, key: &str) -> Option<String> {
 }
 
 async fn cache_set(state: &AppState, key: &str, json: &str, ttl_secs: f64, max_stale_secs: f64) {
-    if let Some(ref redis) = state.redis {
+    if let Some(redis) = state.redis.get() {
         let mut conn = redis.clone();
         let entry = encode_cache_entry(now_ms() + (ttl_secs * 1000.0) as u64, json);
         // Redis eviction only needs second granularity; freshness is decided by
@@ -732,7 +732,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: None,
+            master_db_pending: Default::default(),
+            redis: Default::default(),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         };
@@ -818,7 +819,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: Some(redis),
+            master_db_pending: Default::default(),
+            redis: crate::db::RedisSlot::connected(redis),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         };
