@@ -887,6 +887,54 @@ mod tests {
         assert_eq!(names, ["b", "a"]);
     }
 
+    /// Every `AppError` kind as it crosses the wire (`src/testdata/wire/
+    /// app_errors.json`): the kind string, the message a receiver rebuilds,
+    /// the HTTP status it maps to and whether the caller fails over on it.
+    /// A rolling update mixes node versions, so none of these may change.
+    #[test]
+    fn app_error_kinds_match_the_wire_table() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/testdata/wire/app_errors.json"
+        );
+        let table: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(table.len(), 21, "one row per AppError variant");
+        for row in &table {
+            let kind = row["kind"].as_str().unwrap();
+            let status = row["envelopeStatus"].as_u64().map(|s| s as u16);
+            let error = AppError::from_kind(kind, status, "d".to_string());
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string(),
+                row["message"].as_str().unwrap(),
+                "{kind}"
+            );
+            assert_eq!(
+                u64::from(error.status_code().as_u16()),
+                row["httpStatus"].as_u64().unwrap(),
+                "{kind}"
+            );
+            assert_eq!(
+                is_target_fault(&error),
+                row["targetFault"].as_bool().unwrap(),
+                "{kind}"
+            );
+            // What `error_envelope` puts on the wire survives the trip back.
+            let rebuilt = AppError::from_kind(error.kind(), status, "d".to_string());
+            assert_eq!(rebuilt.to_string(), error.to_string());
+        }
+        // A kind from a newer node degrades to Internal, which fails over.
+        let unknown = AppError::from_kind("future_kind", None, "m".to_string());
+        assert_eq!(unknown.kind(), "internal");
+        assert!(is_target_fault(&unknown));
+        assert_eq!(
+            AppError::from_kind("", None, "m".to_string()).kind(),
+            "internal",
+            "an envelope without a kind"
+        );
+    }
+
     #[test]
     fn image_kinds_publish_expected_content_types() {
         assert_eq!(

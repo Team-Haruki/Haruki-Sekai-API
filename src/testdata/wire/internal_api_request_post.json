@@ -1,0 +1,1 @@
+{"server":"cn","method":"POST","path":"/user/{userId}/mysekai/housing-competition/3/mysekai-owner/42/entry","params":{"isLottery":"True"},"body":{"isBackNumber":false,"mysekaiOwnerUserSubmittedAt":1700000000000}}

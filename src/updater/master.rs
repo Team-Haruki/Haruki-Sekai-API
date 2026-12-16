@@ -2219,6 +2219,95 @@ mod tests {
         let _ = std::fs::remove_file(&dest);
     }
 
+    /// How a game-stream relay answer is read: a JSON content type (any
+    /// parameters) is an error envelope; otherwise the bytes are the game's
+    /// body and `x-haruki-game-status` says what the game answered (absent or
+    /// unparsable = 200, from relays older than the header).
+    #[tokio::test]
+    async fn game_stream_reply_is_classified_by_content_type_and_game_status() {
+        use axum::http::HeaderValue;
+        let envelope = serde_json::to_vec(&InternalApiResponse {
+            ok: false,
+            status: None,
+            data: None,
+            kind: Some("upgrade_required".to_string()),
+            message: Some("Upgrade required".to_string()),
+        })
+        .unwrap();
+        // (content type, x-haruki-game-status, body, bytes written or error)
+        type Case = (
+            &'static str,
+            Option<&'static str>,
+            Vec<u8>,
+            Result<u64, &'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            ("application/octet-stream", Some("200"), vec![9, 9], Ok(2)),
+            ("application/octet-stream", None, vec![1, 2, 3], Ok(3)),
+            ("application/octet-stream", Some("garbage"), vec![7], Ok(1)),
+            (
+                "application/octet-stream",
+                Some("403"),
+                vec![1],
+                Err("unknown:403"),
+            ),
+            (
+                "application/octet-stream",
+                Some("426"),
+                vec![1],
+                Err("unknown:426"),
+            ),
+            (
+                "application/json",
+                None,
+                envelope.clone(),
+                Err("upgrade_required"),
+            ),
+            (
+                "application/json; charset=utf-8",
+                Some("200"),
+                envelope.clone(),
+                Err("upgrade_required"),
+            ),
+        ];
+        for (content_type, game_status, body, expected) in cases {
+            let app = Router::new().fallback(move || {
+                let body = body.clone();
+                async move {
+                    let mut response = Response::new(Body::from(body));
+                    let headers = response.headers_mut();
+                    headers.insert("content-type", HeaderValue::from_static(content_type));
+                    if let Some(status) = game_status {
+                        headers.insert("x-haruki-game-status", HeaderValue::from_static(status));
+                    }
+                    response
+                }
+            });
+            let url = crate::test_support::serve(app).await;
+            let source = RemoteMasterSource::new(
+                ServerRegion::Jp,
+                &MasterRemoteSourceConfig {
+                    url,
+                    token: String::new(),
+                },
+                crate::upstream::build_internal_http_client().unwrap(),
+            );
+            let dest = std::env::temp_dir().join(format!("haruki_split_{}", uuid::Uuid::new_v4()));
+            let outcome = source.fetch_split_to_file("/split", &dest).await;
+            let label = format!("{content_type} {game_status:?}");
+            match (outcome, expected) {
+                (Ok(bytes), Ok(expected)) => assert_eq!(bytes, expected, "{label}"),
+                (Err(AppError::Unknown { status, .. }), Err(expected)) => {
+                    assert_eq!(format!("unknown:{status}"), expected, "{label}");
+                    assert!(!dest.exists(), "{label}: a non-200 body is never written");
+                }
+                (Err(e), Err(expected)) => assert_eq!(e.kind(), expected, "{label}"),
+                (outcome, expected) => panic!("{label}: {outcome:?} vs {expected:?}"),
+            }
+            let _ = std::fs::remove_file(&dest);
+        }
+    }
+
     #[tokio::test]
     async fn restores_master_with_separate_cipher_and_rejects_partial_override() {
         let root = temp_dir();

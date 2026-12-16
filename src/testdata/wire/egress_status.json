@@ -1,0 +1,1 @@
+{"active":"relay-a","primary":false,"routes":["local","relay-a"],"hold":true,"gated":true,"gateSecsLeft":42,"lastSuccessAt":1700000000000,"lastError":"login refused","switches":3,"lastSwitchAt":1700000000001,"lastSwitchReason":"operator","failbackInSecs":1800}
