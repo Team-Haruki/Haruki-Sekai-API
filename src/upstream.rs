@@ -451,6 +451,8 @@ fn breaker_gauge(state: &str) -> f64 {
 pub struct RegionRouter {
     region: ServerRegion,
     targets: Vec<Target>,
+    /// Single-flight and short memory cache of the public image routes.
+    image_cache: crate::image_cache::ImageCache,
 }
 
 impl RegionRouter {
@@ -523,7 +525,11 @@ impl RegionRouter {
                 .collect::<Vec<_>>()
                 .join(" -> ")
         );
-        Some(Self { region, targets })
+        Some(Self {
+            region,
+            targets,
+            image_cache: crate::image_cache::ImageCache::default(),
+        })
     }
 
     pub async fn get_game_api(
@@ -591,6 +597,37 @@ impl RegionRouter {
             }
         }
         Err(last_err)
+    }
+
+    /// [`Self::get_image`] for the public (unauthenticated) image routes:
+    /// concurrent requests for the same image share one fetch, and a fetched
+    /// image is served from memory for a minute
+    /// ([`crate::image_cache`]). Only successes are kept.
+    pub async fn get_public_image(
+        &self,
+        kind: ImageKind,
+        param1: &str,
+        param2: &str,
+    ) -> Result<bytes::Bytes, AppError> {
+        use crate::image_cache::ImageCacheOutcome;
+        let key = format!("{kind:?}/{param1}/{param2}");
+        let (result, outcome) = self
+            .image_cache
+            .get_or_fetch(&key, || async {
+                self.get_image(kind, param1, param2)
+                    .await
+                    .map(bytes::Bytes::from)
+            })
+            .await;
+        match outcome {
+            ImageCacheOutcome::Hit => telemetry::api_cache(self.region, "public_image", "hit"),
+            ImageCacheOutcome::Miss => telemetry::api_cache(self.region, "public_image", "miss"),
+            ImageCacheOutcome::Coalesced => {
+                telemetry::api_cache(self.region, "public_image", "miss");
+                telemetry::api_cache_coalesced(self.region, "public_image");
+            }
+        }
+        result
     }
 
     /// Every target in priority order with its breaker state.

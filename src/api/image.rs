@@ -120,7 +120,7 @@ pub async fn get_mysekai_housing_thumbnail(
             .into_response();
     }
     match router
-        .get_image(
+        .get_public_image(
             if region.is_cp_server() {
                 ImageKind::CpHousingThumbnail
             } else {
@@ -175,7 +175,7 @@ pub async fn get_custom_profile_card_thumbnail(
             .into_response();
     }
     match router
-        .get_image(ImageKind::CpProfileCardThumbnail, &param1, &param2)
+        .get_public_image(ImageKind::CpProfileCardThumbnail, &param1, &param2)
         .await
     {
         Ok(bytes) => (StatusCode::OK, [("content-type", "image/png")], bytes).into_response(),
@@ -217,7 +217,7 @@ pub async fn get_custom_music_score(
             .into_response();
     }
     match router
-        .get_image(ImageKind::CpMusicScore, &param1, &param2)
+        .get_public_image(ImageKind::CpMusicScore, &param1, &param2)
         .await
     {
         Ok(bytes) => (
@@ -342,6 +342,80 @@ mod tests {
             assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
             server.abort();
         }
+    }
+
+    // The public CP image routes fetch through a bot account's game session
+    // with no caller auth. A burst for one image is one game fetch, a repeat
+    // within the window none; responses are byte-identical. The
+    // authenticated mysekai route is left as it was.
+    #[tokio::test]
+    async fn public_image_routes_share_one_fetch_per_image() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let hits = hits.clone();
+            move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    AxumResponse::builder()
+                        .header("content-type", "application/octet-stream")
+                        .body(Body::from(vec![9u8, 8, 7]))
+                        .unwrap()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let router = RegionRouter::new(
+            ServerRegion::Jp,
+            None,
+            &[UpstreamConfig {
+                url: format!("http://{address}"),
+                token: String::new(),
+                priority: 0,
+                name: "image".to_string(),
+            }],
+            build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        let mut state = crate::test_support::app_state("backend: {}");
+        state.routers = HashMap::from([(ServerRegion::Jp, Arc::new(router))]);
+        let state = Arc::new(state);
+        let score = |p1: &str| {
+            get_custom_music_score(
+                State(state.clone()),
+                Path(("jp".to_string(), p1.repeat(64), "b".repeat(64))),
+            )
+        };
+        let responses = futures::future::join_all((0..8).map(|_| score("a"))).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for response in responses.into_iter().chain([score("a").await]) {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/octet-stream"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), [9, 8, 7]);
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Another image is its own fetch.
+        assert_eq!(score("c").await.status(), StatusCode::OK);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The authenticated route keeps fetching every time.
+        for _ in 0..2 {
+            get_mysekai_image(
+                State(state.clone()),
+                Path(("jp".to_string(), "d".repeat(64), "e".repeat(64))),
+            )
+            .await;
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+        server.abort();
     }
 
     #[tokio::test]
