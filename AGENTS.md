@@ -29,6 +29,8 @@ src/
                              keepalive, header-read (idle) timeout, graceful shutdown
   telemetry.rs             – Prometheus metrics: recorder install, token-gated GET /metrics
                              router, every metric name and its emit helper (docs/metrics.md)
+  test_support.rs          – Test-only helpers shared across modules (fake Redis, fake peer
+                             node, bare AppState)
   relay.rs                 – Egress relay (`egress_relay` binary): token-gated CONNECT
                              tunnel to allowlisted game hosts, nothing else
   upstream.rs              – RegionRouter: multi-upstream routing with priority-ordered

@@ -752,61 +752,14 @@ mod tests {
         assert_eq!(decode_cache_entry(r#"{"a":1}"#), None);
     }
 
-    /// A Redis stand-in that answers GET and SETEX from a shared map (and OK
-    /// to the client's connection setup), so the cache is exercised for real.
+    /// The shared Redis stand-in (`test_support::fake_redis`): its manager
+    /// and the map it serves.
     async fn fake_redis() -> (
         redis::aio::ConnectionManager,
-        Arc<parking_lot::Mutex<HashMap<String, String>>>,
+        crate::test_support::RedisStore,
     ) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-        let store = Arc::new(parking_lot::Mutex::new(HashMap::<String, String>::new()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let shared = store.clone();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let store = shared.clone();
-                tokio::spawn(async move {
-                    let (read, mut write) = socket.into_split();
-                    let mut read = tokio::io::BufReader::new(read);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                        let count: usize = line.trim().trim_start_matches('*').parse().unwrap();
-                        let mut args = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            line.clear();
-                            read.read_line(&mut line).await.unwrap();
-                            let len: usize = line.trim().trim_start_matches('$').parse().unwrap();
-                            let mut arg = vec![0u8; len + 2];
-                            read.read_exact(&mut arg).await.unwrap();
-                            arg.truncate(len);
-                            args.push(String::from_utf8(arg).unwrap());
-                        }
-                        let reply = match args[0].to_ascii_uppercase().as_str() {
-                            "GET" => match store.lock().get(&args[1]) {
-                                Some(value) => format!("${}\r\n{}\r\n", value.len(), value),
-                                None => "$-1\r\n".to_string(),
-                            },
-                            "SETEX" => {
-                                store.lock().insert(args[1].clone(), args[3].clone());
-                                "+OK\r\n".to_string()
-                            }
-                            _ => "+OK\r\n".to_string(),
-                        };
-                        if write.write_all(reply.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        let client = redis::Client::open(format!("redis://{address}")).unwrap();
-        let manager = redis::aio::ConnectionManager::new(client).await.unwrap();
-        (manager, store)
+        let fake = crate::test_support::fake_redis().await;
+        (fake.manager, fake.store)
     }
 
     /// A router whose upstream numbers its answers and records each request.

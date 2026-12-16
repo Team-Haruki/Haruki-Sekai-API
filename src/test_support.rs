@@ -1,0 +1,164 @@
+//! Helpers shared by unit tests of several modules (compiled for tests only).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::{AppState, RequestCoalescer};
+
+/// Keys and values a [`FakeRedis`] holds.
+pub(crate) type RedisStore = Arc<parking_lot::Mutex<HashMap<String, String>>>;
+
+/// A Redis stand-in that answers GET and SETEX from a shared map (and OK to
+/// the client's connection setup), so code paths that use Redis run for real
+/// without a server. Every command is recorded; `failing` makes GET and SETEX
+/// answer an error reply, the way a broken Redis would.
+pub(crate) struct FakeRedis {
+    pub manager: redis::aio::ConnectionManager,
+    pub store: RedisStore,
+    pub commands: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
+    pub failing: Arc<AtomicBool>,
+}
+
+pub(crate) async fn fake_redis() -> FakeRedis {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let store: RedisStore = Arc::default();
+    let commands: Arc<parking_lot::Mutex<Vec<Vec<String>>>> = Arc::default();
+    let failing = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shared, log, fail) = (store.clone(), commands.clone(), failing.clone());
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let (store, log, fail) = (shared.clone(), log.clone(), fail.clone());
+            tokio::spawn(async move {
+                let (read, mut write) = socket.into_split();
+                let mut read = tokio::io::BufReader::new(read);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let count: usize = line.trim().trim_start_matches('*').parse().unwrap();
+                    let mut args = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        line.clear();
+                        read.read_line(&mut line).await.unwrap();
+                        let len: usize = line.trim().trim_start_matches('$').parse().unwrap();
+                        let mut arg = vec![0u8; len + 2];
+                        read.read_exact(&mut arg).await.unwrap();
+                        arg.truncate(len);
+                        args.push(String::from_utf8(arg).unwrap());
+                    }
+                    let command = args[0].to_ascii_uppercase();
+                    let data_command = matches!(command.as_str(), "GET" | "SETEX");
+                    if data_command {
+                        log.lock().push(args.clone());
+                    }
+                    let reply = if data_command && fail.load(Ordering::SeqCst) {
+                        "-ERR fake redis is down\r\n".to_string()
+                    } else {
+                        match command.as_str() {
+                            "GET" => match store.lock().get(&args[1]) {
+                                Some(value) => format!("${}\r\n{}\r\n", value.len(), value),
+                                None => "$-1\r\n".to_string(),
+                            },
+                            "SETEX" => {
+                                store.lock().insert(args[1].clone(), args[3].clone());
+                                "+OK\r\n".to_string()
+                            }
+                            _ => "+OK\r\n".to_string(),
+                        }
+                    };
+                    if write.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let client = redis::Client::open(format!("redis://{address}")).unwrap();
+    let manager = redis::aio::ConnectionManager::new(client).await.unwrap();
+    FakeRedis {
+        manager,
+        store,
+        commands,
+        failing,
+    }
+}
+
+/// An `AppState` with nothing but the parsed `config` YAML.
+pub(crate) fn app_state(config_yaml: &str) -> AppState {
+    AppState {
+        config: serde_yaml::from_str(config_yaml).unwrap(),
+        clients: HashMap::new(),
+        routers: HashMap::new(),
+        syncers: HashMap::new(),
+        version_locks: HashMap::new(),
+        db: None,
+        master_db: None,
+        redis: None,
+        jwt_secret: None,
+        coalescer: Arc::new(RequestCoalescer::default()),
+    }
+}
+
+/// Serve `app` on an ephemeral local port; returns its base URL.
+pub(crate) async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+/// A fake peer node whose `/internal/sekai-api` (and every other path)
+/// answers a successful envelope carrying `data`, counting the requests it
+/// received. Returns its base URL and the counter.
+pub(crate) async fn fake_peer(
+    data: serde_json::Value,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let data = data.clone();
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let envelope = crate::upstream::InternalApiResponse {
+                ok: true,
+                status: Some(200),
+                data: Some(data),
+                kind: None,
+                message: None,
+            };
+            (
+                [("content-type", "application/json")],
+                serde_json::to_string(&envelope).unwrap(),
+            )
+        }
+    });
+    (serve(app).await, hits)
+}
+
+/// A region router whose only target is the remote peer at `url`.
+pub(crate) fn remote_router(
+    region: crate::config::ServerRegion,
+    url: &str,
+) -> Arc<crate::upstream::RegionRouter> {
+    let upstream = crate::config::UpstreamConfig {
+        url: url.to_string(),
+        token: "peer-token".to_string(),
+        priority: 0,
+        name: "peer".to_string(),
+    };
+    Arc::new(
+        crate::upstream::RegionRouter::new(
+            region,
+            None,
+            &[upstream],
+            crate::upstream::build_internal_http_client().unwrap(),
+        )
+        .unwrap(),
+    )
+}

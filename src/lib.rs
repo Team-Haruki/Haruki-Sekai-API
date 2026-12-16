@@ -11,6 +11,8 @@ pub mod registry;
 pub mod relay;
 pub mod server;
 pub mod telemetry;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod updater;
 pub mod upstream;
 pub mod utils;
