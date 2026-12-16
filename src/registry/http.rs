@@ -2925,4 +2925,185 @@ mod tests {
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// `current`'s ETag formula, pinned against a value computed outside
+    /// this crate: `"<contentHash>-<dataVersion>-<first 16 hex of
+    /// sha256(dataVersion\ncdnVersion\nappVersion\nappHash\n)>"`. Consumers
+    /// revalidate on it, so the app identity must move it.
+    #[test]
+    fn current_etag_formula_is_fixed() {
+        let manifest: crate::api::internal::MasterManifest = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/testdata/wire/master_manifest.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::current_etag(&manifest),
+            "\"e55bcf4141cc51efbb6d5752f978c1b5f2b39e5b2aa4a864fd776b3a7fabca6e-6.0.0.48-ecb8555ca5b0e699\""
+        );
+        let mut newer_app = manifest.clone();
+        newer_app.app_version = "6.0.3".to_string();
+        assert_eq!(
+            super::current_etag(&newer_app),
+            "\"e55bcf4141cc51efbb6d5752f978c1b5f2b39e5b2aa4a864fd776b3a7fabca6e-6.0.0.48-b96b92d8895864f1\""
+        );
+        // The publish timestamp is not part of it.
+        let mut later = manifest.clone();
+        later.generated_at = "2030-01-01T00:00:00Z".to_string();
+        assert_eq!(super::current_etag(&later), super::current_etag(&manifest));
+        assert_eq!(etag("abc"), "\"abc\"");
+    }
+
+    /// Header contract of every pointer and digest URL as a CDN sees it:
+    /// Cache-Control per class, strong ETags with a `-gzip`/`-zstd` suffix
+    /// on coded bodies, 304s that carry the ETag, `no-cache` and
+    /// `Vary: Accept-Encoding`, `no-store` on digest misses.
+    #[tokio::test]
+    async fn cdn_header_contract() {
+        let root = temp_dir();
+        let mut config = base_config(&root, "");
+        config.registry.music_metas.enabled = false;
+        let rows: Vec<serde_json::Value> = (0..100)
+            .map(|i| serde_json::json!({"id": i, "name": format!("card {i}")}))
+            .collect();
+        std::fs::write(
+            root.join("master/cards.json"),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+        write_version(&root, "5.6.1.11");
+        let registry = Arc::new(Registry::new(Arc::new(config), HashMap::new()));
+        registry.publish_missing().await;
+        let manifest = registry
+            .state
+            .current(ServerRegion::Jp)
+            .await
+            .unwrap()
+            .unwrap();
+        let (base, server) = serve(router(registry.clone())).await;
+        let client = plain_client();
+        let get = |path: String, coding: Option<&'static str>, inm: Option<String>| {
+            let client = client.clone();
+            let url = format!("{base}/v1/master/jp/{path}");
+            async move {
+                let mut request = client.get(url);
+                if let Some(coding) = coding {
+                    request = request.header("accept-encoding", coding);
+                }
+                if let Some(inm) = inm {
+                    request = request.header("if-none-match", inm);
+                }
+                request.send().await.unwrap()
+            }
+        };
+        let header = |resp: &reqwest::Response, name: &str| {
+            resp.headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let bare = |tag: &str| tag.trim_matches('"').to_string();
+
+        let current_tag = super::current_etag(&manifest);
+        let sha = manifest.files[0].sha256.clone();
+        let content_hash = manifest.content_hash.clone();
+        // (path, base ETag, Cache-Control of a 200, answers 304). Digest
+        // URLs never change, so they do not evaluate If-None-Match at all.
+        let resources = [
+            ("current".to_string(), current_tag.clone(), "no-cache", true),
+            ("files/cards.json".to_string(), etag(&sha), "no-cache", true),
+            (format!("blob/{sha}"), etag(&sha), IMMUTABLE, false),
+            (
+                format!("manifests/{content_hash}"),
+                etag(&content_hash),
+                IMMUTABLE,
+                false,
+            ),
+        ];
+        for (path, tag, cache_control, conditional) in &resources {
+            let resp = get(path.clone(), None, None).await;
+            assert_eq!(resp.status(), 200, "{path}");
+            assert_eq!(
+                header(&resp, "etag").as_deref(),
+                Some(tag.as_str()),
+                "{path}"
+            );
+            assert_eq!(
+                header(&resp, "cache-control").as_deref(),
+                Some(*cache_control),
+                "{path}"
+            );
+            assert_eq!(
+                header(&resp, "content-type").as_deref(),
+                Some("application/json"),
+                "{path}"
+            );
+            for coding in ["gzip", "zstd"] {
+                let coded_tag = format!("\"{}-{coding}\"", bare(tag));
+                let resp = get(path.clone(), Some(coding), None).await;
+                assert_eq!(resp.status(), 200, "{path} {coding}");
+                assert_eq!(header(&resp, "content-encoding").as_deref(), Some(coding));
+                assert_eq!(
+                    header(&resp, "etag").as_deref(),
+                    Some(coded_tag.as_str()),
+                    "{path} {coding}"
+                );
+                assert!(super::super::encoding::vary_accept_encoding(resp.headers()));
+                // Any coding of the same content revalidates; the 304 names
+                // the coding a 200 would have used.
+                for inm in [tag.clone(), coded_tag.clone(), format!("W/{tag}")] {
+                    let resp = get(path.clone(), Some(coding), Some(inm.clone())).await;
+                    if !conditional {
+                        assert_eq!(resp.status(), 200, "{path} {coding} {inm}");
+                        continue;
+                    }
+                    assert_eq!(resp.status(), 304, "{path} {coding} {inm}");
+                    assert_eq!(
+                        header(&resp, "etag").as_deref(),
+                        Some(coded_tag.as_str()),
+                        "{path} {coding} {inm}"
+                    );
+                    assert!(
+                        super::super::encoding::vary_accept_encoding(resp.headers()),
+                        "{path} {coding}: a 304 carries Vary"
+                    );
+                    assert!(header(&resp, "cache-control").is_some(), "{path}");
+                }
+            }
+            // An identity 304 names the base tag.
+            let resp = get(path.clone(), None, Some(tag.clone())).await;
+            if *conditional {
+                assert_eq!(resp.status(), 304, "{path}");
+                assert_eq!(header(&resp, "etag").as_deref(), Some(tag.as_str()));
+                assert_eq!(header(&resp, "cache-control").as_deref(), Some("no-cache"));
+            } else {
+                assert_eq!(resp.status(), 200, "{path}");
+            }
+        }
+        // `current` names its data version.
+        let resp = get("current".to_string(), None, None).await;
+        assert_eq!(
+            header(&resp, "x-haruki-data-version").as_deref(),
+            Some("5.6.1.11")
+        );
+        // Digest misses must never be cached.
+        let missing = "0".repeat(64);
+        for path in [format!("blob/{missing}"), format!("manifests/{missing}")] {
+            let resp = get(path.clone(), None, None).await;
+            assert_eq!(resp.status(), 404, "{path}");
+            assert_eq!(header(&resp, "cache-control").as_deref(), Some("no-store"));
+        }
+        // The bundle is never compressed.
+        let resp = get("bundle".to_string(), Some("gzip"), None).await;
+        assert_eq!(resp.status(), 200);
+        assert!(header(&resp, "content-encoding").is_none());
+        assert_eq!(
+            header(&resp, "content-type").as_deref(),
+            Some("application/x-tar")
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
