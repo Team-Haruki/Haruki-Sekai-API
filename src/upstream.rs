@@ -887,6 +887,66 @@ mod tests {
         assert_eq!(names, ["b", "a"]);
     }
 
+    /// One value of every `AppError` variant. The match below has no
+    /// wildcard: a new variant does not compile until it is listed here, and
+    /// then the wire table test fails until the table has its row.
+    fn one_of_each_app_error() -> Vec<AppError> {
+        let all = vec![
+            AppError::SessionError,
+            AppError::CookieExpired,
+            AppError::UpgradeRequired,
+            AppError::UnderMaintenance,
+            AppError::SignatureError,
+            AppError::NoAccountError,
+            AppError::NoClientAvailable,
+            AppError::InvalidServerRegion("d".to_string()),
+            AppError::InvalidHttpStatus(418),
+            AppError::CryptoError("d".to_string()),
+            AppError::ParseError("d".to_string()),
+            AppError::UpstreamData("d".to_string()),
+            AppError::NetworkError("d".to_string()),
+            AppError::DatabaseError("d".to_string()),
+            AppError::RedisError("d".to_string()),
+            AppError::IoError("d".to_string()),
+            AppError::AuthError("d".to_string()),
+            AppError::NotFound("d".to_string()),
+            AppError::Forbidden("d".to_string()),
+            AppError::Internal("d".to_string()),
+            AppError::Unknown {
+                status: 418,
+                body: "d".to_string(),
+            },
+        ];
+        let mut listed = 0;
+        for error in &all {
+            match error {
+                AppError::SessionError
+                | AppError::CookieExpired
+                | AppError::UpgradeRequired
+                | AppError::UnderMaintenance
+                | AppError::SignatureError
+                | AppError::NoAccountError
+                | AppError::NoClientAvailable
+                | AppError::InvalidServerRegion(_)
+                | AppError::InvalidHttpStatus(_)
+                | AppError::CryptoError(_)
+                | AppError::ParseError(_)
+                | AppError::UpstreamData(_)
+                | AppError::NetworkError(_)
+                | AppError::DatabaseError(_)
+                | AppError::RedisError(_)
+                | AppError::IoError(_)
+                | AppError::AuthError(_)
+                | AppError::NotFound(_)
+                | AppError::Forbidden(_)
+                | AppError::Internal(_)
+                | AppError::Unknown { .. } => listed += 1,
+            }
+        }
+        assert_eq!(listed, all.len());
+        all
+    }
+
     /// Every `AppError` kind as it crosses the wire (`src/testdata/wire/
     /// app_errors.json`): the kind string, the message a receiver rebuilds,
     /// the HTTP status it maps to and whether the caller fails over on it.
@@ -899,7 +959,19 @@ mod tests {
         );
         let table: Vec<serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(table.len(), 21, "one row per AppError variant");
+        // One row per AppError variant, and no two variants share a kind.
+        let variants: Vec<&str> = one_of_each_app_error().iter().map(AppError::kind).collect();
+        let kinds: std::collections::BTreeSet<&str> = variants.iter().copied().collect();
+        assert_eq!(kinds.len(), variants.len(), "duplicate kind: {variants:?}");
+        let rows: std::collections::BTreeSet<&str> = table
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(rows.len(), table.len(), "duplicate row in the wire table");
+        assert_eq!(
+            rows, kinds,
+            "the wire table and the AppError variants differ"
+        );
         for row in &table {
             let kind = row["kind"].as_str().unwrap();
             let status = row["envelopeStatus"].as_u64().map(|s| s as u16);
