@@ -45,11 +45,14 @@ struct Case {
     /// Nuverse: the one master blob).
     payloads: Vec<String>,
     /// Files of `expected/` one dump does not produce (kept there by the
-    /// two-dump prune rule, say). Left out of every comparison.
+    /// two-dump prune rule, say). Left out of the file comparisons; part
+    /// of the `content_hash` check.
     #[serde(default)]
     ignore_expected: Vec<String>,
     /// The registry's `contentHash` for this version, when known; checked
-    /// against the decoded directory.
+    /// against the decoded files plus the `ignore_expected` files (taken from
+    /// `expected/`), which the producer's directory, and so its manifest,
+    /// still held.
     #[serde(default)]
     content_hash: String,
 }
@@ -65,13 +68,20 @@ fn master_files(dir: &Path) -> BTreeSet<String> {
 
 /// The `contentHash` of `names` in `dir` (the registry's formula).
 fn content_hash(dir: &Path, names: &BTreeSet<String>) -> String {
-    let files: Vec<MasterManifestFile> = names
+    let files: BTreeMap<&String, &Path> = names.iter().map(|name| (name, dir)).collect();
+    content_hash_of(&files)
+}
+
+/// The `contentHash` of files named by the keys, each read from its
+/// directory; the name order of the map is the manifest's order.
+fn content_hash_of(files: &BTreeMap<&String, &Path>) -> String {
+    let files: Vec<MasterManifestFile> = files
         .iter()
-        .map(|name| {
+        .map(|(name, dir)| {
             let path = dir.join(name);
             let meta = std::fs::metadata(&path).unwrap();
             MasterManifestFile {
-                name: name.clone(),
+                name: (*name).clone(),
                 size: meta.len(),
                 sha256: file_sha256(&path, &meta).unwrap(),
             }
@@ -204,9 +214,19 @@ async fn run_case(case_dir: &Path) -> Vec<String> {
     if written == expected && produced_hash != content_hash(&expected_dir, &expected) {
         problems.push("contentHash differs from the expected directory's".to_string());
     }
-    if !case.content_hash.is_empty() && produced_hash != case.content_hash {
+    // The registry hashed the producer's whole directory: the files this
+    // dump wrote plus the ones it kept from before (`ignore_expected`).
+    let mut published: BTreeMap<&String, &Path> = ignored
+        .iter()
+        .filter(|name| expected_dir.join(name).is_file())
+        .map(|name| (name, expected_dir.as_path()))
+        .collect();
+    published.extend(written.iter().map(|name| (name, out.as_path())));
+    let published_hash = content_hash_of(&published);
+    if !case.content_hash.is_empty() && published_hash != case.content_hash {
         problems.push(format!(
-            "contentHash {produced_hash} != case.json content_hash {}",
+            "contentHash {published_hash} (decoded files plus ignore_expected) != \
+             case.json content_hash {}",
             case.content_hash
         ));
     }
@@ -305,6 +325,33 @@ async fn harness_compares_bytes_and_content_hash() {
         .await
         .unwrap();
     assert_eq!(run_case(&case_dir).await, Vec::<String>::new());
+
+    // The registry's contentHash covers the kept file too: it matches over
+    // the decoded files plus `ignore_expected`, and a wrong one is reported.
+    let with_hash = |content_hash: &str| {
+        let mut case: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(case_dir.join("case.json")).unwrap()).unwrap();
+        case["content_hash"] = content_hash.into();
+        std::fs::write(case_dir.join("case.json"), case.to_string()).unwrap();
+    };
+    let published = content_hash(&expected, &master_files(&expected));
+    assert_ne!(
+        published,
+        content_hash(
+            &expected,
+            &["cards.json".to_string(), "musics.json".to_string()].into()
+        ),
+        "stale.json is part of the published hash"
+    );
+    with_hash(&published);
+    assert_eq!(run_case(&case_dir).await, Vec::<String>::new());
+    with_hash(&"0".repeat(64));
+    let problems = run_case(&case_dir).await;
+    assert!(
+        problems.len() == 1 && problems[0].contains("!= case.json content_hash"),
+        "{problems:?}"
+    );
+    with_hash("");
 
     let cards = expected.join("cards.json");
     let mut bytes = std::fs::read(&cards).unwrap();

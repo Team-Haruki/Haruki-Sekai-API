@@ -57,8 +57,8 @@ Directories without a `case.json` are ignored.
 | `master_aes_key_hex`, `master_aes_iv_hex` | no | the separate master cipher, when the region config has one |
 | `schema_bundle` | Nuverse | the bundle the producer used, relative to the repository root or absolute, e.g. `Data/structures/6.4.0/nuverse_schema_bundle.json` (KR: `6.0.0`) |
 | `payloads` | yes | payload files relative to the case directory, in decode order: CP the suite split paths in the order the login lists them, Nuverse the single master blob |
-| `ignore_expected` | no | names in `expected/` this dump does not produce (for example a table the producer's two-dump prune rule still keeps); left out of every comparison |
-| `content_hash` | no | the registry's `contentHash` for this data version; checked against the decoded directory |
+| `ignore_expected` | no | names in `expected/` this dump does not produce (for example a table the producer's two-dump prune rule still keeps); left out of the file comparisons, included in the `content_hash` check |
+| `content_hash` | no | the registry's `contentHash` for this data version. The registry hashed the producer's whole master directory, so it is checked against the decoded files plus the `ignore_expected` files (read from `expected/`) |
 
 ```json
 {
@@ -96,12 +96,19 @@ that blob.
 
 **CP payloads** (JP/EN). The splits need an authenticated game call, so fetch
 them through the account node's relay, which returns the untouched encrypted
-bytes:
+bytes.
+
+Run both calls against the region's **primary producer node**, the node that
+owns the region's account files and runs its master updater, and only for JP
+or EN. Never run them on a standby node that receives the accounts through
+`account_sync`: a standby must never log in by hand, and a login there
+signs in from a second IP with an account the primary is using. Even on the
+primary the probe is a real login that rotates the session of an account the
+producer uses (its next call logs in again), so do it **once per capture**:
 
 1. `POST /internal/login-probe` with `{"server":"jp"}` (bearer
-   `backend.internal_token`) returns `suiteMasterSplitPath`. This is a real
-   login on a production account; do it once, outside a SekaiColo or MySekai
-   window.
+   `backend.internal_token`) returns `suiteMasterSplitPath`. Do it outside a
+   SekaiColo or MySekai window.
 2. For each path, in order, `POST /internal/game-stream` with
    `{"server":"jp","path":"/<path>"}` and save the body (it must be served as
    `application/octet-stream` with `x-haruki-game-status: 200`; a JSON body is
