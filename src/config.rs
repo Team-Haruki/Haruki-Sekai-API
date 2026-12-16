@@ -1,9 +1,5 @@
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::env;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
 
 /// Re-exported from `sekai-core`, where every role shares it.
 pub use sekai_core::ServerRegion;
@@ -900,16 +896,10 @@ impl Config {
         found
     }
 
+    /// Load the file `CONFIG_PATH` names (default `haruki-sekai-configs.yaml`
+    /// in the working directory; `sekai_http::bootstrap::load_config`).
     pub fn load() -> anyhow::Result<Self> {
-        let config_path =
-            env::var("CONFIG_PATH").unwrap_or_else(|_| "haruki-sekai-configs.yaml".to_string());
-        let path = Path::new(&config_path);
-        let file = File::open(path)
-            .map_err(|e| anyhow::anyhow!("Failed to open config file '{}': {}", config_path, e))?;
-        let reader = BufReader::new(file);
-        let config: Config = serde_yaml::from_reader(reader)
-            .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-        Ok(config)
+        sekai_http::bootstrap::load_config()
     }
 }
 

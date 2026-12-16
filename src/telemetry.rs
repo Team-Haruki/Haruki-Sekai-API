@@ -11,15 +11,11 @@
 //! metric; keep it in sync with the names below.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::Router;
 use metrics::{counter, gauge, histogram};
-use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::PrometheusHandle;
 use parking_lot::Mutex;
 
 use crate::config::ServerRegion;
@@ -85,127 +81,24 @@ const LATENCY_BUCKETS: &[f64] = &[
 ];
 /// Buckets of run-scale histograms (master production, ingest).
 const RUN_BUCKETS: &[f64] = &[0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0];
-/// How often the recorder drains histogram samples into its buckets.
-const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
-static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-
-fn builder() -> PrometheusBuilder {
-    let mut builder = PrometheusBuilder::new();
-    for (name, buckets) in [
+/// Install the process-wide Prometheus recorder (once; later calls return the
+/// same handle) and start its upkeep task (`sekai_http::telemetry::install`).
+/// Needs a Tokio runtime. `binary` labels `haruki_sekai_build_info`.
+pub fn install(binary: &'static str) -> PrometheusHandle {
+    let handle = sekai_http::telemetry::install(&[
         (names::GAME_API_DURATION, LATENCY_BUCKETS),
         (names::API_LOCK_WAIT, LATENCY_BUCKETS),
         (names::MASTER_RUN_DURATION, RUN_BUCKETS),
         (names::INGEST_RUN_DURATION, RUN_BUCKETS),
-    ] {
-        builder = builder
-            .set_buckets_for_metric(Matcher::Full(name.to_string()), buckets)
-            .expect("bucket lists are non-empty");
-    }
-    builder
-}
-
-/// Install the process-wide Prometheus recorder (once; later calls return the
-/// same handle) and start its upkeep task. Needs a Tokio runtime. `binary`
-/// labels `haruki_sekai_build_info`.
-pub fn install(binary: &'static str) -> PrometheusHandle {
-    let handle = HANDLE.get_or_init(|| {
-        let recorder = builder().build_recorder();
-        let handle = recorder.handle();
-        if metrics::set_global_recorder(recorder).is_err() {
-            tracing::warn!("A metrics recorder was already installed; /metrics stays empty");
-        }
-        let upkeep = handle.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(UPKEEP_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                upkeep.run_upkeep();
-            }
-        });
-        handle
-    });
+    ]);
     gauge!(names::BUILD_INFO, "binary" => binary, "version" => env!("CARGO_PKG_VERSION")).set(1.0);
-    handle.clone()
+    handle
 }
 
-/// The `/metrics` token: `primary` (`backend.internal_token`) when set, else
-/// the role's own admin token. Empty means `/metrics` answers 404.
-pub fn metrics_token(primary: &str, fallback: &str) -> String {
-    if primary.is_empty() {
-        fallback.to_string()
-    } else {
-        primary.to_string()
-    }
-}
-
-/// Called before each render to set gauges whose value is a snapshot of
-/// state (gate timers, breaker cooldowns) rather than an event.
-pub type Refresh = Arc<dyn Fn() + Send + Sync>;
-
-/// `GET /metrics`, gated like `/internal`: 404 without a token, 401 unless
-/// `Authorization: Bearer <token>` matches (constant time). Renders the
-/// installed recorder; an empty body when none is installed.
-pub fn router(token: String, refresh: Option<Refresh>) -> Router {
-    let token: Arc<str> = Arc::from(token);
-    Router::new().route(
-        "/metrics",
-        get(move |headers: HeaderMap| {
-            let token = token.clone();
-            let refresh = refresh.clone();
-            async move { render(&token, refresh.as_deref(), &headers) }
-        }),
-    )
-}
-
-fn render(
-    token: &str,
-    refresh: Option<&(dyn Fn() + Send + Sync)>,
-    headers: &HeaderMap,
-) -> Response {
-    if token.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if !presented.is_some_and(|p| token_matches(p, token)) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if let Some(refresh) = refresh {
-        refresh();
-    }
-    let body = HANDLE
-        .get()
-        .map(PrometheusHandle::render)
-        .unwrap_or_default();
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-/// Constant-time comparison: both sides are hashed first, so neither the
-/// content nor the length of the token leaks through timing.
-fn token_matches(presented: &str, expected: &str) -> bool {
-    use sha2::Digest as _;
-    let a = sha2::Sha256::digest(presented.as_bytes());
-    let b = sha2::Sha256::digest(expected.as_bytes());
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
+// The token-gated `GET /metrics` route and its token rule live in
+// `sekai_http::telemetry`; re-exported for the three serving binaries.
+pub use sekai_http::telemetry::{metrics_token, router, Refresh};
 
 fn unix_secs() -> f64 {
     std::time::SystemTime::now()
@@ -740,7 +633,10 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use axum::Router;
+    use sekai_http::telemetry::token_matches;
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     async fn get(app: Router, auth: Option<&str>) -> (StatusCode, String, HeaderMap) {

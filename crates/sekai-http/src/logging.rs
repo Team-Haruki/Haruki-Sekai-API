@@ -1,3 +1,7 @@
+//! Console logging shared by every binary: an `EnvFilter` seeded from the
+//! config's log level and a coloured one-line formatter that also prints the
+//! fields of enclosing spans.
+
 use std::fmt;
 
 use tracing::field::{Field, Visit};
@@ -25,13 +29,36 @@ const COLOR_BRIGHT_MAGENTA: &str = "\x1b[95m";
 const COLOR_BRIGHT_CYAN: &str = "\x1b[96m";
 const COLOR_RESET: &str = "\x1b[0m";
 
-/// Initialize logging. `default_level` (from backend.log_level) sets this
-/// crate's level when RUST_LOG is not set; RUST_LOG always takes precedence.
+const COMPONENT_MAIN: &str = "main";
+
+/// The crates of this workspace. Their events take `backend.log_level`, every
+/// other target `warn`. Code that moved from the app crate into a workspace
+/// crate therefore logs at the same default level as before.
+pub const WORKSPACE_TARGETS: [&str; 4] = [
+    "haruki_sekai_api",
+    "sekai_core",
+    "sekai_crypto",
+    "sekai_http",
+];
+
+/// The default filter directives for `level`: each workspace crate at
+/// `level`, everything else at `warn`.
+pub fn default_directives(level: &str) -> String {
+    let mut directives: Vec<String> = WORKSPACE_TARGETS
+        .iter()
+        .map(|target| format!("{target}={level}"))
+        .collect();
+    directives.push("warn".to_string());
+    directives.join(",")
+}
+
+/// Initialize logging. `default_level` (from backend.log_level) sets the
+/// workspace crates' level when RUST_LOG is not set; RUST_LOG always takes
+/// precedence.
 pub fn init(default_level: &str) {
-    let default_directives = format!("haruki_sekai_api={},warn", default_level);
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .or_else(|_| tracing_subscriber::EnvFilter::try_new(&default_directives))
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("haruki_sekai_api=info,warn"));
+        .or_else(|_| tracing_subscriber::EnvFilter::try_new(default_directives(default_level)))
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_directives("info")));
     let _ = subscriber(env_filter, std::io::stdout).try_init();
 }
 
@@ -265,6 +292,11 @@ fn level_color(level: &Level) -> &'static str {
 fn component_name(target: &str) -> &str {
     let mut parts = target.split("::");
     match parts.next() {
+        // A module that moved out of the app crate keeps its component name
+        // (`sekai_http::server` is `server`, as `haruki_sekai_api::server` was).
+        Some("sekai_core" | "sekai_crypto" | "sekai_http") => {
+            parts.next().unwrap_or(COMPONENT_MAIN)
+        }
         Some("haruki_sekai_api") => match parts.next() {
             None => "main",
             Some(component @ ("api" | "client" | "updater")) => parts.next().unwrap_or(component),
@@ -393,5 +425,35 @@ mod tests {
                 "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mKR\x1b[0m] \x1b[37mown region wins path=/system\x1b[0m",
             ]
         );
+    }
+
+    // Workspace crates log at the configured level, others at `warn`.
+    #[test]
+    fn default_directives_cover_every_workspace_crate() {
+        assert_eq!(
+            default_directives("debug"),
+            "haruki_sekai_api=debug,sekai_core=debug,sekai_crypto=debug,sekai_http=debug,warn"
+        );
+        let out = Buffer::default();
+        let filter = tracing_subscriber::EnvFilter::new(default_directives("info"));
+        tracing::subscriber::with_default(subscriber(filter, out.clone()), || {
+            tracing::info!(target: "sekai_http::server", "kept");
+            tracing::info!(target: "hyper::proto", "dropped");
+            tracing::debug!(target: "sekai_http::server", "dropped");
+        });
+        assert_eq!(out.lines().len(), 1);
+    }
+
+    // Modules moved out of the app crate print the component they printed
+    // before the move.
+    #[test]
+    fn moved_modules_keep_their_component() {
+        assert_eq!(component_name("haruki_sekai_api::server"), "server");
+        assert_eq!(component_name("sekai_http::server"), "server");
+        assert_eq!(component_name("sekai_core::manifest"), "manifest");
+        assert_eq!(component_name("sekai_crypto"), "main");
+        assert_eq!(component_name("hyper::proto"), "hyper");
+        assert_eq!(component_name("haruki_sekai_api"), "main");
+        assert_eq!(component_name("haruki_sekai_api::api::routes"), "routes");
     }
 }

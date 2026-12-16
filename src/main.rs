@@ -16,8 +16,6 @@ use haruki_sekai_api::upstream::RegionRouter;
 
 use haruki_sekai_api::AppState;
 
-mod logging;
-
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -34,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
-    logging::init(&config.backend.log_level);
+    sekai_http::logging::init(&config.backend.log_level);
     haruki_sekai_api::telemetry::install("haruki-sekai-api");
 
     info!(

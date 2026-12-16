@@ -1528,8 +1528,6 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
- "hyper",
- "hyper-util",
  "indexmap",
  "jsonwebtoken",
  "libc",
@@ -1549,10 +1547,10 @@ dependencies = [
  "sea-orm",
  "sekai-core",
  "sekai-crypto",
+ "sekai-http",
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "socket2",
  "sonic-rs",
  "tar",
  "thiserror 2.0.21",
@@ -4195,6 +4193,31 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sekai-http"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "sha2 0.11.1",
+ "socket2",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "yaml_serde",
 ]
 
 [[package]]
