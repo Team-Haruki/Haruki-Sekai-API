@@ -25,10 +25,11 @@ use crate::error::AppError;
 
 /// How long a fetched image is served from memory.
 pub const IMAGE_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Bytes held across all cached images; the oldest go first.
-pub const IMAGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes held per region (one cache per region router, so at most five
+/// times this per process); the oldest go first.
+pub const IMAGE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Larger images are served but not kept.
-pub const IMAGE_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+pub const IMAGE_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 type Cell = Arc<tokio::sync::OnceCell<Result<Bytes, AppError>>>;
 

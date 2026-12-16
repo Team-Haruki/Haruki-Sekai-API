@@ -602,8 +602,8 @@ the current `v3.24` index.
 5. The public image routes (housing and profile-card thumbnails, custom music score) take no
    caller auth on purpose (consumers fetch them without a token; paths are content hashes) but
    CP ones use a bot session, so they go through `RegionRouter::get_public_image`: concurrent
-   requests for one image share a fetch and a success is kept in memory for 60 s (32 MiB,
-   4 MiB per image). Never add per-user data to that cache; the mysekai route stays
+   requests for one image share a fetch and a success is kept in memory for 60 s (8 MiB per
+   region router, 2 MiB per image). Never add per-user data to that cache; the mysekai route stays
    authenticated and uncached
 
 ### Adding a New Error Variant
