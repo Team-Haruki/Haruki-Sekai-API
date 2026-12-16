@@ -1628,3 +1628,55 @@ async fn session_guards_apply_to_target_connections() {
     drop(target);
     dbs.drop_all().await;
 }
+
+// `/metrics` takes the webhook token, or the one the binary passes
+// (backend.internal_token); each target's run result is counted.
+#[tokio::test]
+async fn metrics_are_gated_and_runs_counted() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let (url, _mock) = mock_registry("fs").await;
+    let ing = Arc::new(Ingester::with_targets(
+        ingest_cfg(&url, 25),
+        vec![lazy_target("main")],
+    ));
+    ing.reconcile_region(JP).await;
+    assert_eq!(
+        capture.counter(
+            names::INGEST_RUNS,
+            &[("target", "main"), ("region", "jp"), ("result", "skipped")]
+        ),
+        1
+    );
+    assert_eq!(
+        capture.histogram_count(names::INGEST_RUN_DURATION, &[("region", "jp")]),
+        1
+    );
+
+    let client = reqwest::Client::new();
+    let status = |base: String, token: &'static str| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("{base}/metrics"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let base = serve(super::http::router(ing.clone())).await;
+    assert_eq!(status(base.clone(), "wrong").await, 401);
+    assert_eq!(status(base, "hook-token").await, 200);
+    let base = serve(super::http::router_with_metrics(
+        ing.clone(),
+        "internal".to_string(),
+    ))
+    .await;
+    assert_eq!(status(base.clone(), "hook-token").await, 401);
+    assert_eq!(status(base, "internal").await, 200);
+    let base = serve(super::http::router_with_metrics(ing, String::new())).await;
+    assert_eq!(status(base, "").await, 404);
+}

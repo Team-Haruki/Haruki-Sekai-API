@@ -97,7 +97,13 @@ curl -X PUT -H "Authorization: Bearer $INTERNAL_TOKEN" -H 'Content-Type: applica
 `GET /health` (no auth) lists each local region with `sessions`, `egress`, `primary`,
 `gated` and `lastSuccessAt`, and reports `status: degraded` when a region has no sessions
 or its gate is closed. Alert on `degraded`, and on `primary: false` if a region running on
-a standby route should page someone.
+a standby route should page someone. A `routers` map lists every region router's targets
+in priority order with their breaker state (`closed`, `open`, `half_open`) and
+`consecutiveFailures`; it is informational and never changes `status`.
+
+`GET /metrics` (bearer `backend.internal_token`) has the same picture as time series: login
+attempts and failures, relogins by trigger, the gate, the active route, standby/failback
+probes and router fallbacks. See `docs/metrics.md`.
 
 ## Layer 2: standby node
 

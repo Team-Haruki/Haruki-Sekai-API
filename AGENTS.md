@@ -9,7 +9,8 @@ Haruki Sekai API is a Rust service that proxies encrypted API calls to regional 
 ```
 src/
   main.rs                  – App bootstrap (config, server, graceful shutdown)
-  logging.rs               – Tracing setup, custom console formatter (main-only module)
+  logging.rs               – Tracing setup, custom console formatter (main-only module);
+                             events inside a span inherit its region/user and fields
   lib.rs                   – Public modules, AppState struct, RequestCoalescer (single-flight)
   config.rs                – YAML config structs with serde defaults
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
@@ -26,10 +27,13 @@ src/
     http.rs                – /health, publish webhook, allow-shrink
   server.rs                – Shared HTTP/1 accept loop of every listening binary: TCP
                              keepalive, header-read (idle) timeout, graceful shutdown
+  telemetry.rs             – Prometheus metrics: recorder install, token-gated GET /metrics
+                             router, every metric name and its emit helper (docs/metrics.md)
   relay.rs                 – Egress relay (`egress_relay` binary): token-gated CONNECT
                              tunnel to allowlisted game hosts, nothing else
   upstream.rs              – RegionRouter: multi-upstream routing with priority-ordered
-                             targets (local client + remote Haruki nodes), circuit breakers
+                             targets (local client + remote Haruki nodes), circuit breakers,
+                             per-target status for /health
   api/
     routes.rs              – Axum router (health, image, protected API, internal routes)
     apis.rs                – Handler functions (profile, system, ranking proxies)
@@ -109,6 +113,7 @@ tools/
                              Il2Cpp DummyDll dump and emits Data/structures/nuverse_schema_bundle.json
 docs/
   nuverse-schema-guide.md  – Nuverse schema assets: layout, field naming, update workflow
+  metrics.md               – Every Prometheus metric, its labels, access and suggested alerts
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
   migrations/              – Hand-written, idempotent DDL for ingest targets that run with
@@ -189,7 +194,10 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   doubling to 6 h; `PUT /internal/egress {server, egress?, hold?}` switches or holds a
   route without a restart, `GET /internal/egress` reports every region
 - `/health` lists local regions (`sessions`, `egress`, `primary`, `gated`,
-  `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated
+  `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated.
+  It also lists each region router's targets (`routers`: name, priority, kind, breaker,
+  consecutiveFailures); that part is informational and never changes `status`. Kuma
+  matches the `degraded` keyword: only ever add fields to `/health`
 
 ### Egress Relay and Standby Nodes
 See `docs/failover.md` for the three roles and their config. Rules:
@@ -220,9 +228,24 @@ See `docs/failover.md` for the three roles and their config. Rules:
   was still in flight when the region switched
 - `/health` also lists an enabled region whose client failed to initialise (0 sessions)
 
+### Metrics (`telemetry.rs`, `docs/metrics.md`)
+- `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` once at
+  startup and serve `GET /metrics`, gated like `/internal`: bearer `backend.internal_token`
+  (registry: else `registry.token`; ingest: else `ingest.webhook_token`), 404 when no token,
+  401 on a wrong one. Never add an unauthenticated metrics path
+- Emit through the helpers in `telemetry.rs` (names live in `telemetry::names`) and add every
+  new metric to `docs/metrics.md`. Labels are bounded sets only: region, config names (route,
+  target, ingest target; an unnamed upstream is `upstream<n>`, never its URL), error kinds,
+  fixed kinds. Never a user id, uid, token, URL or raw path (`telemetry::endpoint_kind` maps
+  game paths to a fixed set)
+- State that changes with time alone (gate backoff, breaker cooldown) is set at the
+  transition and refreshed on every scrape (`api::routes::refresh_metrics`)
+- Tests capture metrics with `telemetry::testing::capture()` (a thread-local recorder; works in
+  current-thread `#[tokio::test]`, not across `spawn_blocking`)
+
 ### Multi-Node Topology
 - `backend.internal_token` gates all `/internal/*` node-to-node endpoints
-  (Bearer auth; endpoints answer 404 when the token is unset)
+  (Bearer auth; endpoints answer 404 when the token is unset) and `GET /metrics`
 - Game API failover: per-region `upstreams` list of remote Haruki nodes; a
   region with upstreams but `enabled: false` (no local accounts) is served
   remote-only
@@ -421,6 +444,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
 
 ### Logging
 - Use `tracing::{info, warn, error, debug}` — never `println!` in library code
+- The console formatter prints the fields of enclosing spans after the event's own (an
+  event's `region`/`user_id` wins over a span's); a line outside any span is unchanged
+  (`logging::tests` pins its bytes)
 - Region-specific messages: prefix with `"{} message", region.as_str().to_uppercase()`
 - Log levels: `error` for unrecoverable failures, `warn` for handled failures, `info` for state changes, `debug` for diagnostics
 

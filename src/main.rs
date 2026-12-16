@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     logging::init(&config.backend.log_level);
+    haruki_sekai_api::telemetry::install("haruki-sekai-api");
 
     info!(
         "========================= Haruki Sekai API v{} =========================",

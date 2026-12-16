@@ -476,6 +476,14 @@ impl MasterUpdater {
                 return;
             }
         };
+        let started = std::time::Instant::now();
+        let result = self.run_update_check().await;
+        crate::telemetry::master_run(self.region, result, started.elapsed());
+    }
+
+    /// One update check under the update lock.
+    async fn run_update_check(&self) -> crate::telemetry::MasterRunResult {
+        use crate::telemetry::MasterRunResult;
         info!(
             "{} Checking for master data updates...",
             self.region.as_str().to_uppercase()
@@ -488,11 +496,11 @@ impl MasterUpdater {
                     self.region.as_str().to_uppercase(),
                     e
                 );
-                return;
+                return MasterRunResult::Failed;
             }
         };
         let Some((session, login_response, remote_app)) = self.load_login_context().await else {
-            return;
+            return MasterRunResult::Failed;
         };
         let (need_master_update, need_asset_update, need_version_save) =
             self.required_updates(&login_response, &current_version);
@@ -526,7 +534,7 @@ impl MasterUpdater {
                     self.region.as_str().to_uppercase(),
                     e
                 );
-                return;
+                return MasterRunResult::Failed;
             }
         }
         if need_version_save {
@@ -544,13 +552,18 @@ impl MasterUpdater {
                     self.region.as_str().to_uppercase(),
                     e
                 );
-                return;
+                return MasterRunResult::Failed;
             }
         }
         info!(
             "{} Master data check complete",
             self.region.as_str().to_uppercase()
         );
+        if need_master_update {
+            MasterRunResult::Ok
+        } else {
+            MasterRunResult::NoChange
+        }
     }
 
     /// Login (locally or via the remote probe) and return the session used
@@ -700,6 +713,7 @@ impl MasterUpdater {
             .save_and_apply_version(&new_version)
             .await?
             .data_version;
+        crate::telemetry::master_data_version(self.region, &data_version);
         self.push_master_changes(&data_version).await;
         if notify_peers {
             self.notify_sync_peers(&data_version).await;
@@ -963,16 +977,17 @@ treating difference as an update",
                 .collect();
             for (index, api_path) in paths.iter().enumerate() {
                 let cipher = staging.file(&format!("split-{}.bin", index));
-                if let Some(ref remote) = self.remote_source {
+                let bytes = if let Some(ref remote) = self.remote_source {
                     self.download_cp_master_split_remote(remote, api_path, &cipher)
-                        .await?;
+                        .await?
                 } else {
                     let session = session.ok_or_else(|| {
                         AppError::Internal("no session for local master download".to_string())
                     })?;
                     self.download_cp_master_split(session, api_path, &cipher)
-                        .await?;
-                }
+                        .await?
+                };
+                crate::telemetry::master_download_bytes(self.region, bytes);
                 produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
                 let _ = tokio::fs::remove_file(&cipher).await;
             }
@@ -982,7 +997,8 @@ treating difference as an update",
                 self.client.config.nuverse_master_data_url, login.cdn_version
             );
             let cipher = staging.file("nuverse.bin");
-            self.download_nuverse_master(&url, &cipher).await?;
+            let bytes = self.download_nuverse_master(&url, &cipher).await?;
+            crate::telemetry::master_download_bytes(self.region, bytes);
             produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
         }
         Ok(produced)
@@ -2527,6 +2543,8 @@ mod tests {
 
     #[tokio::test]
     async fn check_update_runs_complete_remote_nuverse_pipeline() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
         // The local version file says 6.0.2 / app-hash (`version_info`).
         for (remote_version, expected_version, expected_hash) in [
             // A newer account node identity is adopted.
@@ -2569,6 +2587,19 @@ mod tests {
             ));
             updater.check_update().await;
             assert!(root.join("master/cards.json").exists());
+            let cn = ("region", "cn");
+            assert_eq!(
+                capture.gauge(names::MASTER_LAST_RESULT, &[cn, ("result", "ok")]),
+                Some(1.0)
+            );
+            assert_eq!(
+                capture.gauge(
+                    names::MASTER_DATA_VERSION,
+                    &[cn, ("data_version", "6.0.0.49")]
+                ),
+                Some(1.0)
+            );
+            assert!(capture.counter(names::MASTER_DOWNLOAD_BYTES, &[cn]) > 0);
             let persisted: VersionInfo =
                 sonic_rs::from_slice(&std::fs::read(root.join("version.json")).unwrap()).unwrap();
             assert_eq!(persisted.data_version, "6.0.0.49");
@@ -2698,10 +2729,22 @@ mod tests {
     #[tokio::test]
     async fn check_update_returns_cleanly_without_session_or_version_file() {
         let root = temp_dir();
+        let capture = crate::telemetry::testing::capture();
         let updater = make_updater(ServerRegion::Jp, "http://127.0.0.1:1", &root, Vec::new()).await;
         updater.check_update().await;
         std::fs::remove_file(&updater.client.config.version_path).unwrap();
         updater.check_update().await;
+        let jp = ("region", "jp");
+        assert_eq!(
+            capture.counter(
+                crate::telemetry::names::MASTER_RUNS,
+                &[jp, ("result", "failed")]
+            ),
+            2
+        );
+        assert!(capture
+            .gauge(crate::telemetry::names::MASTER_LAST_RUN, &[jp])
+            .is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

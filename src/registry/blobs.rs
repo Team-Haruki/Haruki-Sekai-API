@@ -727,10 +727,14 @@ impl BlobStore for DbBlobStore {
                 },
                 Err(e) => match local {
                     Some(path) => {
+                        crate::telemetry::registry_blob_read_error("file");
                         debug!("Blob store read failed ({e}); serving {sha256} from disk");
                         FsBlobStore.get_file(sha256, path).await
                     }
-                    None => Err(e),
+                    None => {
+                        crate::telemetry::registry_blob_read_error("file");
+                        Err(e)
+                    }
                 },
             }
         })
@@ -747,7 +751,13 @@ impl BlobStore for DbBlobStore {
         &'a self,
         digests: &'a [String],
     ) -> BoxFuture<'a, Result<Option<BlobSet>, AppError>> {
-        Box::pin(async move { self.load(digests).await })
+        Box::pin(async move {
+            let loaded = self.load(digests).await;
+            if loaded.is_err() {
+                crate::telemetry::registry_blob_read_error("bundle");
+            }
+            loaded
+        })
     }
 
     fn collect_garbage<'a>(

@@ -41,6 +41,10 @@
 //! - `POST /v1/metas/{region}/refresh`             pull music_metas from upstream now
 //! - `POST /internal/master-updated`               owner webhook (same shape a
 //!   SekaiAPI peer accepts, so an owner's `master_sync.notify` can point here)
+//!
+//! `GET /metrics` (Prometheus) takes `Authorization: Bearer` with
+//! `backend.internal_token`, or `registry.token` when that is unset; 404 when
+//! neither is set.
 
 use std::sync::Arc;
 
@@ -64,6 +68,10 @@ use crate::updater::master::is_safe_path_component;
 type Shared = Arc<Registry>;
 
 pub fn router(registry: Shared) -> Router {
+    let metrics_token = crate::telemetry::metrics_token(
+        &registry.config.backend.internal_token,
+        &registry.config.registry.token,
+    );
     Router::new()
         .route("/health", get(health))
         .route("/v1/master/{region}/current", get(current))
@@ -91,6 +99,7 @@ pub fn router(registry: Shared) -> Router {
         .layer(super::encoding::compression_layer())
         .layer(axum::middleware::from_fn(super::encoding::encoded_etags))
         .with_state(registry)
+        .merge(crate::telemetry::router(metrics_token, None))
 }
 
 fn parse_region(region: &str) -> Result<ServerRegion, AppError> {
@@ -1781,6 +1790,65 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    // `/metrics` takes backend.internal_token, else the registry token; a
+    // publish is counted with its outcome.
+    #[tokio::test]
+    async fn metrics_are_gated_and_publishes_counted() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let root = temp_dir();
+        let mut config = base_config(&root, "");
+        std::fs::write(root.join("master/cards.json"), "[{\"id\":1}]").unwrap();
+        write_version(&root, "5.6.1.11");
+        let status = |router: Router, auth: Option<&'static str>| async move {
+            use tower::ServiceExt;
+            let mut req = axum::http::Request::get("/metrics");
+            if let Some(auth) = auth {
+                req = req.header("authorization", auth);
+            }
+            router
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        };
+        let registry = Arc::new(Registry::new(Arc::new(config.clone()), HashMap::new()));
+        assert_eq!(status(router(registry), Some("Bearer x")).await, 404);
+
+        config.registry.token = "admin".to_string();
+        let registry = Arc::new(Registry::new(Arc::new(config.clone()), HashMap::new()));
+        assert_eq!(status(router(registry.clone()), None).await, 401);
+        assert_eq!(status(router(registry), Some("Bearer admin")).await, 200);
+
+        config.backend.internal_token = "internal".to_string();
+        let registry = Arc::new(Registry::new(Arc::new(config), HashMap::new()));
+        assert_eq!(
+            status(router(registry.clone()), Some("Bearer admin")).await,
+            401
+        );
+        assert_eq!(
+            status(router(registry.clone()), Some("Bearer internal")).await,
+            200
+        );
+
+        registry.publish(ServerRegion::Jp).await.unwrap();
+        registry.publish(ServerRegion::Jp).await.unwrap();
+        let jp = ("region", "jp");
+        let count =
+            |outcome| capture.counter(names::REGISTRY_PUBLISHES, &[jp, ("outcome", outcome)]);
+        assert_eq!((count("published"), count("unchanged")), (1, 1));
+        assert!(capture.gauge(names::REGISTRY_LAST_PUBLISH, &[jp]).is_some());
+        assert!(registry.publish(ServerRegion::Kr).await.is_err());
+        assert_eq!(
+            capture.counter(
+                names::REGISTRY_PUBLISHES,
+                &[("region", "kr"), ("outcome", "failed")]
+            ),
+            1
+        );
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]

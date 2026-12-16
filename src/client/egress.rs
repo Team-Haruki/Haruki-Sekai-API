@@ -28,6 +28,7 @@ use tracing::{info, warn};
 
 use crate::config::{EgressFailback, ServerRegion};
 use crate::error::AppError;
+use crate::telemetry;
 
 /// Consecutive route-level failures (no success in between) before the active
 /// route is evaluated.
@@ -356,6 +357,34 @@ impl EgressPool {
             error: error.clone(),
             cause,
         });
+        telemetry::egress_gate_closed(
+            self.region,
+            match cause {
+                GateCause::Login => "login",
+                GateCause::Futile => "futile",
+            },
+        );
+        self.publish_locked(state);
+    }
+
+    /// Set the gate and active-route gauges from `state` (lock held).
+    fn publish_locked(&self, state: &State) {
+        let now = Instant::now();
+        let gated = state.gate.as_ref().is_some_and(|gate| now < gate.until);
+        let names: Vec<String> = self.routes.iter().map(|route| route.name.clone()).collect();
+        telemetry::egress_state(
+            self.region,
+            gated,
+            &names,
+            self.active.load(Ordering::Acquire),
+        );
+    }
+
+    /// Refresh the gate and route gauges (a gate whose backoff ran out stops
+    /// counting as closed without any event, so `/metrics` calls this).
+    pub fn publish_metrics(&self) {
+        let state = self.state.lock();
+        self.publish_locked(&state);
     }
 
     /// A game call succeeded on `epoch`'s route: everything is healthy.
@@ -376,6 +405,7 @@ impl EgressPool {
             state.clear_futility();
             if state.gate.take().is_some() {
                 info!("{} Login gate reopened", self.region_tag());
+                self.publish_locked(&state);
             }
         }
     }
@@ -396,6 +426,7 @@ impl EgressPool {
         {
             state.gate = None;
             info!("{} Login gate reopened", self.region_tag());
+            self.publish_locked(&state);
         }
     }
 
@@ -503,6 +534,7 @@ impl EgressPool {
         state.clear_futility();
         if state.gate.take().is_some() {
             info!("{} Login gate reset", self.region_tag());
+            self.publish_locked(&state);
         }
     }
 
@@ -516,6 +548,7 @@ impl EgressPool {
         state.clear_futility();
         state.gate = None;
         if previous == index {
+            self.publish_locked(&state);
             return;
         }
         self.epoch.fetch_add(1, Ordering::AcqRel);
@@ -537,6 +570,8 @@ impl EgressPool {
             self.routes[index].name,
             reason
         );
+        telemetry::egress_switch(self.region, &self.routes[index].name);
+        self.publish_locked(&state);
     }
 
     /// Operator switch. `hold` keeps automatic failback off until cleared;
@@ -645,6 +680,51 @@ mod tests {
             .iter()
             .map(|(_, route)| route.name.clone())
             .collect()
+    }
+
+    // Gate closures, reopenings and switches move the gauges; an expired
+    // gate stops reading as closed once `/metrics` refreshes them.
+    #[test]
+    fn gate_and_route_metrics_follow_the_pool() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let pool = pool(2, EgressFailback::Auto);
+        let cn = ("region", "cn");
+        let gate = || capture.gauge(names::EGRESS_GATE_CLOSED, &[cn]);
+        let active = |route| capture.gauge(names::EGRESS_ACTIVE_ROUTE, &[cn, ("route", route)]);
+        pool.publish_metrics();
+        assert_eq!(
+            (gate(), active("r0"), active("r1")),
+            (Some(0.0), Some(1.0), Some(0.0))
+        );
+
+        let epoch = pool.epoch();
+        pool.note_failure(epoch, FailureKind::Login, 1, &session_error(), 2);
+        pool.note_failure(epoch, FailureKind::Login, 2, &session_error(), 2)
+            .expect("evaluation")
+            .reject(&session_error());
+        assert_eq!(gate(), Some(1.0));
+        assert_eq!(
+            capture.counter(names::EGRESS_GATE_CLOSURES, &[cn, ("cause", "login")]),
+            1
+        );
+        pool.expire_timers_for_test();
+        pool.publish_metrics();
+        assert_eq!(gate(), Some(0.0), "an expired gate refuses nothing");
+        pool.note_login_success(epoch);
+
+        pool.note_futile(epoch, 1, &session_error(), 1);
+        pool.note_futile(epoch, 1, &session_error(), 1);
+        assert_eq!(gate(), Some(1.0));
+        pool.note_api_success(epoch);
+        assert_eq!(gate(), Some(0.0));
+
+        pool.switch_to("r1", None).unwrap();
+        assert_eq!((active("r0"), active("r1")), (Some(0.0), Some(1.0)));
+        assert_eq!(
+            capture.counter(names::EGRESS_SWITCHES, &[cn, ("route", "r1")]),
+            1
+        );
     }
 
     // One bad account must not indict the route while the pool has others;

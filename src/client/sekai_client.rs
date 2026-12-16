@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::config::{AccountProviderConfig, ServerConfig, ServerRegion};
 use crate::crypto::SekaiCryptor;
 use crate::error::{AppError, SekaiHttpStatus};
+use crate::telemetry::{self, ReloginTrigger};
 
 use super::account::{AccountType, SekaiAccount, SekaiAccountCP, SekaiAccountNuverse};
 use super::account_provider::{AccountProvider, ProviderCredential, POLL_INTERVAL};
@@ -898,6 +899,7 @@ impl SekaiClient {
         if !session.needs_login_on(self.egress.epoch()) {
             return Ok(());
         }
+        telemetry::relogin(self.region, ReloginTrigger::FirstUse);
         self.login_locked(session).await.map(|_| ()).map_err(|e| {
             error!(
                 "{} Login before first use failed: {}",
@@ -994,11 +996,12 @@ impl SekaiClient {
         timeouts: SendTimeouts,
     ) -> Result<(Response, Sent), AppError> {
         let api_guard = if session.provider().is_some() {
-            let guard = session.lock_api().await;
+            let guard = self.lock_api_timed(session).await;
             if !session.is_usable(chrono::Utc::now().timestamp()) {
                 return Err(AppError::NoAccountError);
             }
             if session.needs_login_on(self.egress.epoch()) {
+                telemetry::relogin(self.region, ReloginTrigger::FirstUse);
                 match self.login_locked(session).await {
                     Ok(_) => {}
                     Err(AppError::UpgradeRequired) if !self.egress.is_gated() => {
@@ -1012,7 +1015,7 @@ impl SekaiClient {
             guard
         } else {
             self.ensure_logged_in(session).await?;
-            session.lock_api().await
+            self.lock_api_timed(session).await
         };
         let (epoch, http) = self.egress.active();
         let sent = self.sent(session);
@@ -1089,6 +1092,18 @@ impl SekaiClient {
         drop(api_guard);
         self.handle_route_failure(session, epoch, &error).await;
         Err(error)
+    }
+
+    /// Take the account's api lock for a game call, recording the wait and
+    /// the queue in front of it.
+    async fn lock_api_timed<'a>(
+        &self,
+        session: &'a AccountSession,
+    ) -> tokio::sync::MutexGuard<'a, ()> {
+        let wait = telemetry::LockWait::start(self.region);
+        let guard = session.lock_api().await;
+        wait.acquired();
+        guard
     }
 
     fn build_api_request(
@@ -1279,7 +1294,10 @@ impl SekaiClient {
         &self,
         session: &AccountSession,
     ) -> Result<LoginResponse, AppError> {
-        self.egress.check_gate()?;
+        if let Err(gated) = self.egress.check_gate() {
+            telemetry::login_gate_rejection(self.region);
+            return Err(gated);
+        }
         let (epoch, http) = self.egress.active();
         let mut result = match self.login_via(session, &http, None).await {
             Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
@@ -1359,10 +1377,11 @@ impl SekaiClient {
         let from = self.egress.active_name().to_string();
         let mut found = None;
         for (index, route) in evaluation.standbys() {
-            match self
+            let probe = self
                 .login_via(session, &route.client, Some(EGRESS_PROBE_TIMEOUT))
-                .await
-            {
+                .await;
+            telemetry::egress_probe(self.region, &route.name, "standby", probe.is_ok());
+            match probe {
                 Ok(login) => {
                     found = Some((*index, route.name.clone(), login));
                     break;
@@ -1436,10 +1455,11 @@ impl SekaiClient {
         // both are held.
         let _login_guard = session.lock_login().await;
         let _api_guard = session.lock_api().await;
-        match self
+        let probe = self
             .login_via(&session, &primary.client, Some(EGRESS_PROBE_TIMEOUT))
-            .await
-        {
+            .await;
+        telemetry::egress_probe(self.region, &primary.name, "failback", probe.is_ok());
+        match probe {
             Ok(_) => {
                 evaluation.switch(
                     0,
@@ -1527,6 +1547,7 @@ impl SekaiClient {
             }
             current
         };
+        telemetry::relogin(self.region, ReloginTrigger::Provider);
         self.login_with_provider_credential(session, http, None, &replacement)
             .await
     }
@@ -1556,7 +1577,25 @@ impl SekaiClient {
         .await
     }
 
+    /// One login request to the game (every route, probes included): the
+    /// login rate an egress IP shows.
     async fn send_login(
+        &self,
+        session: &AccountSession,
+        http: &Client,
+        timeout: Option<Duration>,
+        payload: &[u8],
+        device_id: Option<&str>,
+    ) -> Result<LoginResponse, AppError> {
+        telemetry::login_attempt(self.region);
+        let result = self
+            .send_login_request(session, http, timeout, payload, device_id)
+            .await;
+        telemetry::login_result(self.region, &result.as_ref().map(|_| ()));
+        result
+    }
+
+    async fn send_login_request(
         &self,
         session: &AccountSession,
         http: &Client,
@@ -1723,9 +1762,16 @@ impl SekaiClient {
         path: &str,
         params: Option<&HashMap<String, String>>,
     ) -> Result<(JsonValue, u16), AppError> {
-        let session = self.get_session().ok_or(AppError::NoClientAvailable)?;
-        self.drive_game_api::<()>(&session, reqwest::Method::GET, path, None, params, true)
-            .await
+        let started = std::time::Instant::now();
+        let result = match self.get_session() {
+            Some(session) => {
+                self.drive_game_api::<()>(&session, reqwest::Method::GET, path, None, params, true)
+                    .await
+            }
+            None => Err(AppError::NoClientAvailable),
+        };
+        telemetry::game_api_call(self.region, path, started, &result);
+        result
     }
 
     /// Shared driver for game-API calls: sends the request via `call_api`, decodes
@@ -1801,6 +1847,7 @@ impl SekaiClient {
     /// recovered from it. Count it toward the login gate and give up on this
     /// request.
     fn futile_recovery(&self, session: &AccountSession, error: AppError) -> AppError {
+        telemetry::futile_recovery(self.region, &error);
         warn!(
             "{} Account #{} still rejected ({}) right after recovering",
             self.region.as_str().to_uppercase(),
@@ -1833,6 +1880,7 @@ impl SekaiClient {
             "{} Session expired, re-logging in...",
             self.region.as_str().to_uppercase()
         );
+        telemetry::relogin(self.region, ReloginTrigger::Session);
         self.login_locked(session).await.map(|_| true).map_err(|e| {
             error!(
                 "{} Re-login failed: {}",
@@ -1854,6 +1902,7 @@ impl SekaiClient {
         let cookie_before = self.headers.lock().get("Cookie").cloned();
         let _guard = self.cookie_lock.lock().await;
         if self.headers.lock().get("Cookie").cloned() == cookie_before {
+            telemetry::relogin(self.region, ReloginTrigger::Cookies);
             self.refresh_cookies().await?;
         }
         Ok(())
@@ -1881,6 +1930,7 @@ impl SekaiClient {
                 "{} Server upgrade required, refreshing version and re-logging in...",
                 self.region.as_str().to_uppercase()
             );
+            telemetry::relogin(self.region, ReloginTrigger::Upgrade);
             self.refresh_version().await?;
             self.login_locked(session).await
         };
@@ -1935,6 +1985,7 @@ impl SekaiClient {
         );
         tokio::time::sleep(Duration::from_secs(10)).await;
         self.refresh_version().await?;
+        telemetry::relogin(self.region, ReloginTrigger::Upgrade);
         match self.login(session).await {
             Ok(login) => {
                 self.adopt_login_versions(session, login).await;
@@ -1958,16 +2009,23 @@ impl SekaiClient {
         body: &T,
         params: Option<&HashMap<String, String>>,
     ) -> Result<(JsonValue, u16), AppError> {
-        let session = self.get_session().ok_or(AppError::NoClientAvailable)?;
-        self.drive_game_api(
-            &session,
-            reqwest::Method::POST,
-            path,
-            Some(body),
-            params,
-            false,
-        )
-        .await
+        let started = std::time::Instant::now();
+        let result = match self.get_session() {
+            Some(session) => {
+                self.drive_game_api(
+                    &session,
+                    reqwest::Method::POST,
+                    path,
+                    Some(body),
+                    params,
+                    false,
+                )
+                .await
+            }
+            None => Err(AppError::NoClientAvailable),
+        };
+        telemetry::game_api_call(self.region, path, started, &result);
+        result
     }
 
     /// Authenticated game GET that returns the raw [`Response`] with its
@@ -1990,6 +2048,18 @@ impl SekaiClient {
     /// `get_game_api_raw` on a caller-chosen session (the master updater
     /// reuses the account it just logged in with).
     pub async fn get_game_api_raw_with_session(
+        &self,
+        session: &AccountSession,
+        path: &str,
+        timeouts: RawTimeouts,
+    ) -> Result<Response, AppError> {
+        let started = std::time::Instant::now();
+        let result = self.drive_raw_game_api(session, path, timeouts).await;
+        telemetry::game_api_call(self.region, path, started, &result);
+        result
+    }
+
+    async fn drive_raw_game_api(
         &self,
         session: &AccountSession,
         path: &str,
@@ -2130,6 +2200,14 @@ impl SekaiClient {
                 "{} Raw game GET hit {} — recovering session...",
                 self.region.as_str().to_uppercase(),
                 status
+            );
+            telemetry::relogin(
+                self.region,
+                if refresh_version {
+                    ReloginTrigger::Upgrade
+                } else {
+                    ReloginTrigger::Session
+                },
             );
             if refresh_version {
                 self.refresh_version().await?;
@@ -3618,6 +3696,127 @@ mod tests {
         game.set_api_status(200);
         client.get_game_api(PROFILE, None).await.unwrap();
         assert!(!client.egress.is_gated(), "a working call reopens the gate");
+        game.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The login rate, its failures by reason, the standby probe and the
+    // switch it causes, and the calls that follow are all counted.
+    #[tokio::test]
+    async fn failover_logins_probes_and_calls_are_counted() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let primary = spawn_route(403, 200).await;
+        let standby = spawn_route(200, 200).await;
+        let (client, root) =
+            make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+        write_accounts(&root, &["10", "11"]);
+        client.reload_accounts().await.unwrap();
+        let en = ("region", "en");
+        assert_eq!(capture.counter(names::LOGIN_ATTEMPTS, &[en]), 4);
+        // A CP login refused with 403 decodes as a session error.
+        assert_eq!(
+            capture.counter(names::LOGIN_FAILURES, &[en, ("reason", "session_error")]),
+            2
+        );
+        assert_eq!(capture.counter(names::LOGIN_SUCCESS, &[en]), 2);
+        assert_eq!(
+            capture.counter(
+                names::EGRESS_PROBES,
+                &[
+                    en,
+                    ("route", "standby"),
+                    ("kind", "standby"),
+                    ("outcome", "success")
+                ]
+            ),
+            1
+        );
+        assert_eq!(
+            capture.counter(names::EGRESS_SWITCHES, &[en, ("route", "standby")]),
+            1
+        );
+        assert_eq!(
+            capture.gauge(names::EGRESS_ACTIVE_ROUTE, &[en, ("route", "standby")]),
+            Some(1.0)
+        );
+
+        client.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!(
+            capture.counter(
+                names::GAME_API_REQUESTS,
+                &[en, ("endpoint", "profile"), ("outcome", "ok")]
+            ),
+            1
+        );
+        assert_eq!(
+            capture.histogram_count(names::GAME_API_DURATION, &[en, ("endpoint", "profile")]),
+            1
+        );
+        assert_eq!(capture.histogram_count(names::API_LOCK_WAIT, &[en]), 1);
+        assert_eq!(capture.gauge(names::API_LOCK_WAITERS, &[en]), Some(0.0));
+
+        client.egress.expire_timers_for_test();
+        client.egress_tick().await;
+        assert_eq!(
+            capture.counter(
+                names::EGRESS_PROBES,
+                &[
+                    en,
+                    ("route", "primary"),
+                    ("kind", "failback"),
+                    ("outcome", "failure")
+                ]
+            ),
+            1
+        );
+        primary.task.abort();
+        standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Relogins by trigger, futile recoveries, the futility gate and the
+    // logins it refuses.
+    #[tokio::test]
+    async fn relogins_futility_and_gate_rejections_are_counted() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let game = spawn_route(200, 426).await;
+        let (client, root) = make_client(ServerRegion::En, &game.url).await;
+        write_accounts(&root, &["10", "11"]);
+        client.reload_accounts().await.unwrap();
+        for _ in 0..3 {
+            assert!(client.get_game_api(PROFILE, None).await.is_err());
+        }
+        let en = ("region", "en");
+        // Every request went for a relogin; the gate refused the third one.
+        assert_eq!(
+            capture.counter(names::RELOGINS, &[en, ("trigger", "426")]),
+            3
+        );
+        assert_eq!(
+            capture.counter(
+                names::FUTILE_RECOVERIES,
+                &[en, ("kind", "upgrade_required")]
+            ),
+            2
+        );
+        assert_eq!(
+            capture.counter(names::EGRESS_GATE_CLOSURES, &[en, ("cause", "futile")]),
+            1
+        );
+        assert_eq!(capture.gauge(names::EGRESS_GATE_CLOSED, &[en]), Some(1.0));
+        assert!(capture.counter(names::LOGIN_GATE_REJECTIONS, &[en]) >= 1);
+        assert_eq!(
+            capture.counter(
+                names::GAME_API_REQUESTS,
+                &[en, ("endpoint", "profile"), ("outcome", "upgrade_required")]
+            ),
+            3
+        );
+        game.set_api_status(200);
+        client.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!(capture.gauge(names::EGRESS_GATE_CLOSED, &[en]), Some(0.0));
         game.task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }

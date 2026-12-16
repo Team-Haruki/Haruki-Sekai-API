@@ -5,6 +5,9 @@
 //! - `POST /v1/ingest/{target}/{region}/allow-shrink` `{"contentHash","tables"}`
 //!   (same token): allow those tables of that version to shrink past `min_ratio`
 //!
+//! - `GET /metrics`                                   Prometheus; bearer
+//!   `backend.internal_token`, else `ingest.webhook_token` (see [`router_with_metrics`])
+//!
 //! With an empty `webhook_token` both POST endpoints answer 404.
 
 use std::sync::Arc;
@@ -25,7 +28,15 @@ use crate::config::ServerRegion;
 
 type Shared = Arc<Ingester>;
 
+/// The ingest surface with `/metrics` gated by `ingest.webhook_token`.
 pub fn router(ingester: Shared) -> Router {
+    let token = ingester.config.webhook_token.clone();
+    router_with_metrics(ingester, token)
+}
+
+/// The ingest surface with `/metrics` gated by `metrics_token` (the binary
+/// passes `backend.internal_token`, else `ingest.webhook_token`).
+pub fn router_with_metrics(ingester: Shared, metrics_token: String) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/internal/master-updated", post(master_updated))
@@ -34,6 +45,7 @@ pub fn router(ingester: Shared) -> Router {
             post(allow_shrink),
         )
         .with_state(ingester)
+        .merge(crate::telemetry::router(metrics_token, None))
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {

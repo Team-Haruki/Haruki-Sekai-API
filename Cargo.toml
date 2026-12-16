@@ -61,6 +61,11 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # bench_stages drives the router in-process.
 tower = { version = "0.5", features = ["util"] }
 bytes = "1"
+# Prometheus `/metrics` (`telemetry.rs`): the facade plus the exporter's
+# recorder only; rendering happens in our own axum handler, so no listener,
+# push gateway or TLS stack.
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 [dev-dependencies]
 # Parses the scheduler's cron expressions the way tokio-cron-scheduler does.

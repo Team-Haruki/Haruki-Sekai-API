@@ -60,6 +60,19 @@ pub enum TargetOutcome {
     },
 }
 
+impl TargetOutcome {
+    /// The `result` label of `haruki_sekai_ingest_runs_total`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::UpToDate { .. } => "up_to_date",
+            Self::Ingested { .. } => "ingested",
+            Self::Busy => "busy",
+            Self::Skipped { .. } => "skipped",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
 /// A changed file a target writes.
 struct WriteJob {
     file: MasterManifestFile,
@@ -638,6 +651,7 @@ async fn run_target(
         steady = Some(target.db.begin().await?);
     }
     let mut written = 0usize;
+    let mut rows_written = 0u64;
     loop {
         let Some(msg) = rx.recv().await else {
             bail!("the run ended before every file was sent");
@@ -719,6 +733,7 @@ async fn run_target(
                     file_started.elapsed()
                 );
                 written += 1;
+                rows_written += u64::try_from(write.rows).unwrap_or(0);
             }
             Msg::Finish => break,
         }
@@ -759,6 +774,7 @@ async fn run_target(
         )
         .await?;
     txn.commit().await?;
+    crate::telemetry::ingest_rows_written(&target.name, region, rows_written);
     Ok(Some(TargetOutcome::Ingested {
         content_hash: content_hash.to_string(),
         data_version: manifest.data_version.clone(),
