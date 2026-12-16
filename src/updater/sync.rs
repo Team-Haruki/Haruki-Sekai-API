@@ -189,12 +189,12 @@ impl MasterSyncer {
 
         self.ingest().await;
 
-        let (merged, app_changed) = {
+        let merged = {
             let _vguard = self.version_lock.lock().await;
             // The owner's appVersion/appHash (what its accounts logged in
             // with) replace this node's before the merge, which otherwise lets
             // on-disk values win; forward only, like every peer adoption.
-            let app_changed = self.adopt_owner_app_identity(&version).await?;
+            self.adopt_owner_app_identity(&version).await?;
             let merged = persist_version_file(
                 self.region,
                 self.pin_app_version_patch_to_zero,
@@ -202,15 +202,16 @@ impl MasterSyncer {
                 &version,
             )
             .await?;
-            (merged, app_changed)
-        };
-        if let Some(ref client) = self.client {
-            if app_changed {
+            // Like the producer (`save_and_apply_version`): serving requests
+            // need the synced data/asset headers too, not only a new app
+            // identity, or every call goes out with the old data version and
+            // the game answers 426 until a relogin supplies the new one.
+            // Applied under the version lock, as there.
+            if let Some(ref client) = self.client {
                 client.apply_version(merged.clone());
-            } else {
-                client.version_helper.update(merged.clone());
             }
-        }
+            merged
+        };
         self.git_push(&merged.data_version).await;
         info!(
             "{} Master sync complete (dataVersion {})",
@@ -1033,6 +1034,77 @@ mod tests {
         syncer.git_push("2.0.0.1").await;
         // Without a git helper the push is a no-op and records nothing.
         assert!(syncer.git_state().is_none());
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A syncer on a node that also serves the region puts the synced data
+    /// and asset versions into the live request headers, as the producer
+    /// does, even when the app identity is unchanged. Only updating the
+    /// in-memory version left every call on the old data version.
+    #[tokio::test]
+    async fn sync_applies_new_data_versions_to_the_local_clients_headers() {
+        let root =
+            std::env::temp_dir().join(format!("haruki_sync_headers_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let remote = VersionInfo {
+            app_version: "6.0.1".to_string(),
+            app_hash: "hash".to_string(),
+            data_version: "2.0.0.1".to_string(),
+            asset_version: "2.0.0.2".to_string(),
+            asset_hash: "asset".to_string(),
+            cdn_version: 2,
+        };
+        let local = VersionInfo {
+            data_version: "1.0.0.0".to_string(),
+            asset_version: "1.0.0.0".to_string(),
+            cdn_version: 1,
+            ..remote.clone()
+        };
+        std::fs::write(
+            root.join("version.json"),
+            sonic_rs::to_string(&local).unwrap(),
+        )
+        .unwrap();
+        let (url, server) = spawn_sync_source(SyncReply {
+            version: sonic_rs::to_string(&remote).unwrap().into_bytes(),
+            bundle: bundle_bytes(&root, &remote),
+        })
+        .await;
+
+        let mut config: Config = serde_yaml::from_str("backend: {}").unwrap();
+        let mut server_config: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
+        server_config.master_dir = root.join("master").to_string_lossy().into_owned();
+        server_config.version_path = root.join("version.json").to_string_lossy().into_owned();
+        server_config.aes_key_hex = "00".repeat(16);
+        server_config.aes_iv_hex = "00".repeat(16);
+        let client = Arc::new(
+            SekaiClient::new(
+                ServerRegion::Cn,
+                server_config.clone(),
+                None,
+                None,
+                SekaiClient::build_http_client(None).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        // What `init` leaves behind: the file's state applied to the headers.
+        client.apply_version(local.clone());
+        server_config.master_sync.source_url = url;
+        config.servers.insert(ServerRegion::Cn, server_config);
+        let clients = HashMap::from([(ServerRegion::Cn, client.clone())]);
+        let syncer = build_syncers(&config, &clients, None, &HashMap::new())
+            .remove(&ServerRegion::Cn)
+            .unwrap();
+
+        assert!(syncer.sync_once().await.unwrap());
+        let header = |name: &str| client.headers.lock().get(name).cloned();
+        assert_eq!(header("X-Data-Version").as_deref(), Some("2.0.0.1"));
+        assert_eq!(header("X-Asset-Version").as_deref(), Some("2.0.0.2"));
+        assert_eq!(header("X-App-Version").as_deref(), Some("6.0.1"));
+        assert_eq!(client.version_helper.get().data_version, "2.0.0.1");
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -266,7 +266,10 @@ See `docs/failover.md` for the three roles and their config. Rules:
   (their mtime stays, so git and digest caches stay valid); the `produced` set
   still lists every bundle file, so pruning is unaffected.
   `master_sync.compress_bundle: false` asks the owner for an uncompressed bundle
-  (same host or network)
+  (same host or network). A syncer on a node that also serves the region applies the
+  merged version with `apply_version` under the version lock, exactly like the producer's
+  `save_and_apply_version`: the data/asset headers must follow a sync, not only the
+  in-memory version
 - Remote-account master production: a node with `master_remote_source.url` runs
   the region's master pipeline locally but borrows a peer's accounts for the
   login probe and (CP) the encrypted master-split fetch, relayed as untouched
