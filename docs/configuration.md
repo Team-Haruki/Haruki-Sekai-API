@@ -26,7 +26,8 @@ file at startup (`src/config/`).
    typed parse. Neither read refuses a repeated key (the typed parse keeps the last one, and so
    does the indirection lookup).
 4. Each binary runs the startup check for itself (`ConfigFile::startup_check(Program)`): the API
-   logs every region's roles, then every binary logs its config problems.
+   logs every region's roles, then every binary warns once about each deprecated feature it runs
+   (below) and logs its config problems.
 
 ## Secrets: `X_env` and `X_file`
 
@@ -163,6 +164,25 @@ Checks per binary:
 
 Private means loopback, RFC 1918, CGNAT 100.64.0.0/10 (tailnet), link-local and IPv6 unique-local
 (fc00::/7, tailnet) addresses.
+
+### Deprecated features
+
+`Config::deprecations(Program)` (`src/config/deprecations.rs`) lists the deprecated features a
+binary runs with the config; each is logged once at startup as
+
+```text
+Deprecated: <setting>: <what replaces it> (removed in the next major version; migration: <link>)
+```
+
+| Binary | Deprecated when |
+|---|---|
+| `haruki-sekai-api` | `master_database.enabled` (in-sync ingest); `git.enabled` while a region runs the master producer (`owner` or `remote_producer`) |
+| `master_registry` | `master_database.enabled`; `registry.state_dsn` empty (file state); `registry.blob_store: fs` |
+| `run_ingest` | always (the binary itself) |
+
+A deprecation is not a problem: it never counts toward `strict_config`, and the feature works as
+before until the next major version. `docs/deprecations.md` explains each replacement. No
+production node uses any of them (a test checks the configs in `src/testdata/config/`).
 
 ### Rolling out `strict_config`
 

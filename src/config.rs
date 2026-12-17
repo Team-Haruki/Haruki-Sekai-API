@@ -9,12 +9,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 
 mod auth;
+mod deprecations;
 mod load;
 mod roles;
 mod secrets;
 mod validate;
 
 pub use auth::{AuthSettings, HydraSettings, SimpleJwtSettings, REGION_SCOPE_PLACEHOLDER};
+pub use deprecations::{Deprecated, DEPRECATIONS_DOC};
 pub use load::ConfigFile;
 pub use roles::{MasterRole, RegionRoles, ServeRole};
 pub use validate::{ConfigProblem, Program};

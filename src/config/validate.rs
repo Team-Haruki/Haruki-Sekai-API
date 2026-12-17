@@ -605,7 +605,8 @@ pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
 impl ConfigFile {
     /// What every binary does right after logging starts: warn about keys no
     /// setting takes and about secrets left unresolved in settings it does
-    /// not read, log each region's roles (API), log every
+    /// not read, log each region's roles (API), warn about every deprecated
+    /// feature the config uses ([`Config::deprecations`]), log every
     /// [`Config::validate`] problem, and with `strict_config: true` fail
     /// when there is one.
     pub fn startup_check(&self, program: Program) -> anyhow::Result<()> {
@@ -632,6 +633,11 @@ impl ConfigFile {
                     server.roles().describe()
                 );
             }
+        }
+        // Logged once per start, never refused (strict_config included):
+        // each still works as before until the next major version.
+        for deprecated in self.config.deprecations(program) {
+            warn!("Deprecated: {}", deprecated);
         }
         let problems = self.config.validate(program);
         if problems.is_empty() {

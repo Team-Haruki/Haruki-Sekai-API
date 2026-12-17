@@ -34,10 +34,18 @@ URLs to the relative path before using this endpoint.
 
 `master_registry` (shipped next to `haruki-sekai-api`) is the master data manager: it pulls each region's master from its owner node (`servers.<region>.master_sync.source_url`), owns git push and database ingest, publishes per-region manifests, maintains the `music_metas` feed and serves everything other projects consume.
 
-1. Reuse `haruki-sekai-configs.yaml`; fill in the `registry:` section (`token`, `state_dir`, `subscribers`, `music_metas`).
+1. Reuse `haruki-sekai-configs.yaml`; fill in the `registry:` section (`token`, `state_dir`, `state_dsn`, `blob_store: pg`, `subscribers`, `music_metas`). A single node can keep state and content in one SQLite file (`state_dsn: "sqlite://./Data/registry/state.db?mode=rwc"`); the JSON-file state and the `fs` blob store are deprecated.
 2. Run `master_registry` from the same directory (`CONFIG_PATH` is honoured like the API server).
 3. Consumers read `GET /v1/master/{region}/current` (revalidate with `If-None-Match`), then fetch changed files by digest from `GET /v1/master/{region}/blob/{sha256}` (immutable). `GET /v1/metas/{region}/current` and `blob/{sha256}` work the same way for music metas; `GET /v1/app/{region}` serves the app identity in the `apphash_sources` `url` shape.
 4. Point an owner's `master_sync.notify` at `POST /internal/master-updated` on the registry; mutating endpoints require `Authorization: Bearer <registry.token>`.
+
+## Master Data Ingest
+
+`master_ingest` writes master data into one or more PostgreSQL databases, only the files that changed. It reads the registry (`ingest.registry_url`), or with `ingest.source: local` the node's own master directories (no registry needed). See [docs/master-registry-storage-and-ingest.md](docs/master-registry-storage-and-ingest.md), part B.
+
+## Deprecations
+
+The in-sync ingest (`master_database`), `run_ingest`, the registry's JSON-file state and `fs` blob store, and git push from the master producer still work but are removed in the next major version. [docs/deprecations.md](docs/deprecations.md) explains how to migrate.
 
 ## Nuverse Schema
 

@@ -3,6 +3,9 @@
 # runs the master producer, an invalid cron, a pg blob store without a DSN) as a
 # warning and starts as before. strict_config: true refuses to start instead.
 # Keys no setting reads (typos, removed keys) are always only warned about.
+# Deprecated features (docs/deprecations.md: the in-sync ingest, run_ingest, the
+# registry's file state and fs blob store, git push from the master producer)
+# still work; each logs one startup warning, which strict_config does not refuse.
 strict_config: false
 
 # Secrets: every token, password, AES key, DSN and credential-carrying URL `X`
@@ -14,7 +17,8 @@ strict_config: false
 proxy: ""
 jp_sekai_cookie_url: ""
 
-git:
+git: # master_registry pushes; on an API node that runs the master producer, git push is
+  # deprecated (docs/deprecations.md#producer-git-push)
   enabled: false
   username: ""
   email: "@users.noreply.github.com"
@@ -113,7 +117,8 @@ database:
   dsn: "postgres://user:pass@host:port/database?sslmode=disable" # postgres://, sqlite:// or mysql://
   max_connections: 25
 
-master_database:
+master_database: # DEPRECATED in-sync ingest (removed in the next major version): use the master_ingest
+  # binary (`ingest` below; `source: local` without a registry). docs/deprecations.md#in-sync-ingest-and-run_ingest
   enabled: false # set to true to enable master data ingestion into PostgreSQL
   dsn: "postgres://haruki:sekai@localhost:5432/master_data"
   max_connections: 10
@@ -130,6 +135,9 @@ registry: # master data manager (`master_registry` binary); ignored by the API s
   # tables registry_state + registry_publish_history are created on start). Empty keeps the files.
   # On first start with empty tables the files are imported once (and kept). music_metas blobs stay
   # under state_dir either way.
+  # Empty (JSON files) is deprecated, as is blob_store "fs" (docs/deprecations.md#registry-file-state-and-fs-blob-store):
+  # a single node can keep state and content in one SQLite file:
+  #   state_dsn: "sqlite://./Data/registry/state.db?mode=rwc"  +  blob_store: "pg"
   state_dsn: "" # e.g. "postgres://sekai_api:pass@127.0.0.1:5432/sekai_api"
   # Exactly ONE registry instance per state database: import and publish are not multi-writer
   # safe, and each instance caches current manifests in memory. Tables are created with
@@ -163,7 +171,7 @@ ingest: # registry-driven ingest (`master_ingest` binary); absent = role off. Ig
   # Cutover from the in-sync ingest: docs/master-registry-storage-and-ingest.md, part B.
   source: registry # registry | local: no registry, read servers.<region>.master_dir + version_path
   # of this file for every region a target ingests (registry_url unused; webhook = an owner's
-  # master_sync.notify entry). docs/master-registry-storage-and-ingest.md, "Local source"
+  # master_sync.notify entry). docs/deprecations.md#without-a-registry-single-node
   registry_url: "http://127.0.0.1:9998" # source registry: reads only current and blob/{sha256}
   listen: "127.0.0.1:9997" # POST /internal/master-updated, POST /v1/ingest/{target}/{region}/allow-shrink, GET /health
   webhook_token: "" # bearer on both POSTs (= the registry's subscribers[].token); empty = webhook off (404)

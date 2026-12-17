@@ -25,7 +25,7 @@ amount of data in memory at once.
 
 | key | default | meaning |
 |---|---|---|
-| `registry.blob_store` | `fs` | `fs`: serve from the master directories (current behaviour). `pg`: serve from `registry_blobs` |
+| `registry.blob_store` | `fs` | `fs`: serve from the master directories (deprecated, see `docs/deprecations.md`). `pg`: serve from `registry_blobs` (in the state database: PostgreSQL, or SQLite on a single node) |
 | `registry.blob_gc_grace_secs` | `86400` | an unreferenced blob is deleted only after no publish has referenced it for this long (minimum 300; smaller values are raised with a warning) |
 
 `pg` requires `registry.state_dsn`, and startup fails without it. There is no
@@ -312,7 +312,8 @@ place (drop them by hand).
 ### Local source (`ingest.source: local`)
 
 A single node without a registry can run the same ingester over its own master
-directories instead of the in-sync ingest and `run_ingest`. The source is a pair of traits in
+directories, which replaces the deprecated in-sync ingest and `run_ingest`
+(`docs/deprecations.md`). The source is a pair of traits in
 `src/ingest/source.rs`: `ManifestSource` (`ready`, `current`) and `BlobSource`
 (`open_blob`); a run (`run.rs`) only talks to them. `RegistryClient` is the
 registry source; `LocalSource` reads, for every region a target ingests,

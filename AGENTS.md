@@ -74,6 +74,9 @@ src/
                              fields (what the API runs), declared `serve` / `master`
     validate.rs            – Config::validate(Program) (every problem, with its path),
                              ConfigFile::startup_check (logs; strict_config fails the start)
+    deprecations.rs        – Config::deprecations(Program): the deprecated features a binary
+                             runs (Deprecated: setting, message, docs/deprecations.md anchor);
+                             logged once by startup_check, never a problem
   auth.rs                  – Public API auth (docs/auth.md): Authenticator trait, Auth
                              (header dispatch, open mode, /health `auth`), AuthUser
   auth/
@@ -89,7 +92,8 @@ src/
   image_cache.rs           – Single-flight (+ 60 s memory for content-hashed paths) for the public image routes
   utils.rs                 – retry_async(), CachedResource<T>
   crypto.rs                – Re-exports `sekai-crypto` at the old `crypto::` paths
-  ingest_engine.rs         – Bulk JSON→DB ingestion using schema_info.json (the in-sync path);
+  ingest_engine.rs         – Bulk JSON→DB ingestion using schema_info.json (the in-sync path,
+                             deprecated; its value conversion is shared with ingest/);
                              `MasterSchema` (table map, file→table resolution) shared with ingest/
   ingest/                  – Registry-driven multi-target ingest (`master_ingest` binary):
     mod.rs                 – Ingester: targets, its source, coalesced per-region triggers,
@@ -256,15 +260,16 @@ src/
     encoding.rs            – Response compression (gzip/zstd per Accept-Encoding, not
                              bundles) and per-coding ETags (`"<tag>-gzip"`)
     state.rs               – Per-region registry state (manifests, snapshots, history,
-                             app identity, metas pointers): JSON files, or a database
-                             when `registry.state_dsn` is set (one-time file import)
+                             app identity, metas pointers): JSON files (deprecated), or a
+                             database when `registry.state_dsn` is set (one-time file import)
     blobs.rs               – Master file content store (`registry.blob_store`): the
-                             master directories (fs) or content-addressed zstd blobs in
-                             `registry_blobs` (pg): import, GC, directory fallback
+                             master directories (fs, deprecated) or content-addressed zstd
+                             blobs in `registry_blobs` (pg): import, GC, directory fallback
   models/                  – ~136 auto-generated game data model files (never hand-edit;
                              regenerate them from the source data)
   bin/
-    run_ingest.rs          – Standalone CLI for master data ingestion
+    run_ingest.rs          – Standalone CLI for master data ingestion (deprecated: master_ingest
+                             with `ingest.source: local`)
     master_registry.rs     – Master data manager (registry), runs on the same config file
     master_ingest.rs       – Registry-driven ingest role (`ingest` config section; or
                              `ingest.source: local`: the master directories, no registry)
@@ -292,6 +297,9 @@ docs/
                              layout, case.json, how to capture a case
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
+  deprecations.md          – Deprecated features (in-sync ingest, run_ingest, registry file
+                             state and fs blobs, producer git push): why, how to migrate,
+                             release-notes draft (English and Chinese)
   migrations/              – Hand-written, idempotent DDL for ingest targets that run with
                              `create_tables: false`; apply before shipping a schema_info.json
                              that adds tables
@@ -311,6 +319,8 @@ tests/startup_auth.rs      – Runs the API binary per auth setup: an unusable s
                              fake issuer) answer as configured
 tests/startup_listeners.rs – Runs the API binary with an unusable internal_listen: it must
                              exit before any login (a counting fake game server sees nothing)
+tests/startup_deprecations.rs – Runs run_ingest and master_registry: each deprecated feature is
+                             warned about once with its migration link; SQLite state warns nothing
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
                              dump (see docs/mysekai-followups.md); tested by CI (Python tools)
 schema_info.json           – Authoritative DB schema used by ingest engine
@@ -901,9 +911,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   compares them); bodies streamed through the layer must be fused streams
 
 ### Registry-Driven Ingest (`master_ingest`)
-- Opt-in role: runs only as its own process with an `ingest` config section; the in-sync path
-  (`master_database` on the syncer/registry/updater) is unchanged and stays the default. Never
-  point both at the same database
+- Opt-in role: runs only as its own process with an `ingest` config section. The in-sync path
+  (`master_database` on the syncer/registry/updater) is deprecated but unchanged (a startup
+  warning); never point both at the same database
 - Reads only its source (`ingest/source.rs`; a run talks to `ManifestSource` / `BlobSource`,
   never to a concrete source). `registry` (default): the registry's HTTP surface (`/health` must
   report `blobStore: pg`, then `current` and `blob/{sha256}`). `local`: for every region a target
@@ -932,6 +942,23 @@ See `docs/failover.md` for the three roles and their config. Rules:
   backwards; removed files are cleared after two consecutive missing versions, never protected ones
 - DB tests: `HARUKI_TEST_INGEST_DSN` (a user that may CREATE DATABASE), optional
   `HARUKI_TEST_INGEST_MASTER_DIR` for a full-directory equivalence run
+
+### Deprecations (`config/deprecations.rs`, `docs/deprecations.md`)
+Paths no production node uses are deprecated for one major version, then removed; never delete
+one before that (external users build against the lib and run the binaries). Deprecated now: the
+in-sync ingest (`master_database.enabled`, API and registry), `run_ingest`, registry file state
+(`state_dsn` empty) and the fs blob store, git push on an API node that runs a master producer.
+Rules:
+
+- A deprecated feature keeps working unchanged. Its binary logs it once at startup
+  (`Deprecated: <setting>: ... migration: <docs/deprecations.md link>`); it is never a
+  `ConfigProblem`, so `strict_config` does not refuse it
+- To deprecate something: add a `Deprecated` variant (setting, message, anchor), report it from
+  `Config::deprecations` for the binaries that run it, add its section to `docs/deprecations.md`
+  (a test checks every anchor is a heading) and to the release-notes draft there. The production
+  configs in `src/testdata/config/` must report none
+- The replacement must exist first: `master_ingest` (`ingest.source: local` for a node without a
+  registry), a SQLite or PostgreSQL `state_dsn` with `blob_store: pg`, `master_registry`'s git push
 
 ### Schema System
 - `schema_info.json` defines table names, column types, and unique keys
@@ -1032,7 +1059,7 @@ cargo build --release
 # Run server
 cargo run
 
-# Run master data ingestion
+# Run master data ingestion (deprecated: master_ingest with `ingest.source: local`)
 cargo run --bin run_ingest
 
 # Run the master data manager (registry) on the same config file

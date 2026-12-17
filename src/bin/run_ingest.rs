@@ -1,4 +1,9 @@
-use haruki_sekai_api::config::Config;
+//! Deprecated one-shot in-sync ingest of every region's `master_dir` into
+//! `master_database` (docs/deprecations.md). Replaced by the `master_ingest`
+//! binary (`ingest.source: local` reads the same directories); kept working
+//! unchanged until the next major version.
+
+use haruki_sekai_api::config::{Config, Deprecated};
 use haruki_sekai_api::ingest_engine::IngestionEngine;
 use sea_orm::{ConnectOptions, Database};
 use std::time::Duration;
@@ -9,6 +14,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().init();
+    tracing::warn!("Deprecated: {}", Deprecated::RunIngest);
     let config = Config::load()?;
     let master_db_config = &config.master_database;
     if !master_db_config.enabled {
