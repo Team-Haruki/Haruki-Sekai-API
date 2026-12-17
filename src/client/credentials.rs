@@ -749,11 +749,7 @@ impl AccountFiles {
             format!("[{}]", path.display())
         };
 
-        if self.region.is_cp_server() {
-            parse_cp_account(value, &log_prefix)
-        } else {
-            parse_nuverse_account(value, &log_prefix)
-        }
+        super::protocol::for_region(self.region).parse_account(value, &log_prefix)
     }
 
     /// The raw JSON objects of the account files, for pushing to standby
@@ -804,7 +800,7 @@ impl AccountFiles {
     }
 }
 
-fn parse_cp_account(value: JsonValue, log_prefix: &str) -> Option<AccountType> {
+pub(super) fn parse_cp_account(value: JsonValue, log_prefix: &str) -> Option<AccountType> {
     let json = serde_json::to_string(&value).ok()?;
     let mut account = match sonic_rs::from_str::<SekaiAccountCP>(&json) {
         Ok(account) => account,
@@ -825,7 +821,7 @@ fn parse_cp_account(value: JsonValue, log_prefix: &str) -> Option<AccountType> {
     Some(AccountType::CP(account))
 }
 
-fn parse_nuverse_account(value: JsonValue, log_prefix: &str) -> Option<AccountType> {
+pub(super) fn parse_nuverse_account(value: JsonValue, log_prefix: &str) -> Option<AccountType> {
     let json = serde_json::to_string(&value).ok()?;
     let mut account = match sonic_rs::from_str::<SekaiAccountNuverse>(&json) {
         Ok(account) => account,

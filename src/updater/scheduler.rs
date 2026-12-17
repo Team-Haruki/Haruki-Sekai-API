@@ -241,7 +241,9 @@ fn load_headless_schema(
     region: ServerRegion,
     server: &crate::config::ServerConfig,
 ) -> Option<Option<Arc<crate::client::nuverse_schema::NuverseSchemaStore>>> {
-    if region.is_cp_server() || server.nuverse_schema_bundle_path.is_empty() {
+    if !crate::client::protocol::for_region(region).uses_schema_bundle()
+        || server.nuverse_schema_bundle_path.is_empty()
+    {
         return Some(None);
     }
     SekaiClient::load_nuverse_schema_store(&server.nuverse_schema_bundle_path)

@@ -6,6 +6,7 @@ use tracing::{error, info, warn};
 
 use haruki_sekai_api::api::{create_internal_router, create_router};
 use haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore;
+use haruki_sekai_api::client::protocol;
 use haruki_sekai_api::client::{SekaiClient, VersionState};
 use haruki_sekai_api::config::{Config, ServerRegion};
 use haruki_sekai_api::db;
@@ -198,7 +199,7 @@ fn load_schema_cache(config: &Config) -> HashMap<String, Arc<NuverseSchemaStore>
     for (region, server_config) in &config.servers {
         let path = &server_config.nuverse_schema_bundle_path;
         if server_config.enabled
-            && !region.is_cp_server()
+            && protocol::for_region(*region).uses_schema_bundle()
             && !path.is_empty()
             && !schema_cache.contains_key(path)
         {
@@ -228,8 +229,8 @@ async fn initialize_clients(
             let proxy = proxy.clone();
             let jp_cookie_url = jp_cookie_url.clone();
             let http_client = http_client.clone();
-            let needs_store =
-                !region.is_cp_server() && !server_config.nuverse_schema_bundle_path.is_empty();
+            let needs_store = protocol::for_region(region).uses_schema_bundle()
+                && !server_config.nuverse_schema_bundle_path.is_empty();
             let nuverse_store = if needs_store {
                 schema_cache
                     .get(&server_config.nuverse_schema_bundle_path)

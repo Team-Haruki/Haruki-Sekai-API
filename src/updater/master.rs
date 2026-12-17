@@ -10,6 +10,7 @@ use super::master_stream::{walk_master_payload, MasterTableWriter};
 use crate::client::helper::{
     compare_version, effective_app_version, stream_response_to_file, VersionInfo,
 };
+use crate::client::protocol::{MasterPayload, MasterSource};
 use crate::client::{AccountSession, LoginResponse, SekaiClient, VersionError, VersionEvent};
 use crate::config::{AssetUpdaterInfo, GitConfig, MasterRemoteSourceConfig, ServerRegion};
 use crate::error::AppError;
@@ -548,23 +549,27 @@ impl MasterUpdater {
     }
 
     fn required_updates(&self, login: &LoginResponse, current: &VersionInfo) -> (bool, bool, bool) {
-        if self.region.is_cp_server() {
-            let (master, asset) = self.check_cp_versions(login, current);
-            return (master, asset, master || asset);
+        match self.client.protocol().master_source() {
+            MasterSource::ApiSplits => {
+                let (master, asset) = self.check_cp_versions(login, current);
+                (master, asset, master || asset)
+            }
+            MasterSource::Cdn => {
+                if login.data_version.trim().is_empty()
+                    || login.asset_version.trim().is_empty()
+                    || login.cdn_version <= 0
+                {
+                    warn!(
+                        "{} Ignoring incomplete Nuverse version metadata: dataVersion_present={}, assetVersion_present={}, cdnVersion={}",
+                        self.region.as_str().to_uppercase(),
+                        !login.data_version.trim().is_empty(),
+                        !login.asset_version.trim().is_empty(),
+                        login.cdn_version
+                    );
+                }
+                check_nuverse_versions(login, current)
+            }
         }
-        if login.data_version.trim().is_empty()
-            || login.asset_version.trim().is_empty()
-            || login.cdn_version <= 0
-        {
-            warn!(
-                "{} Ignoring incomplete Nuverse version metadata: dataVersion_present={}, assetVersion_present={}, cdnVersion={}",
-                self.region.as_str().to_uppercase(),
-                !login.data_version.trim().is_empty(),
-                !login.asset_version.trim().is_empty(),
-                login.cdn_version
-            );
-        }
-        check_nuverse_versions(login, current)
     }
 
     fn log_master_update(&self, login: &LoginResponse, is_new_version: bool) {
@@ -572,13 +577,14 @@ impl MasterUpdater {
             return;
         }
         let region = self.region.as_str().to_uppercase();
-        if self.region.is_cp_server() {
-            info!("{} New master data version: {}", region, login.data_version);
-        } else {
-            info!(
+        match self.client.protocol().master_source() {
+            MasterSource::ApiSplits => {
+                info!("{} New master data version: {}", region, login.data_version)
+            }
+            MasterSource::Cdn => info!(
                 "{} New master data version (cdnVersion: {})",
                 region, login.cdn_version
-            );
+            ),
         }
     }
 
@@ -859,43 +865,35 @@ treating difference as an update",
     ) -> Result<std::collections::HashSet<String>, AppError> {
         let staging = StagingDir::new(self.region)?;
         let mut produced = std::collections::HashSet::new();
-        if self.region.is_cp_server() {
-            let paths: Vec<String> = login
-                .suite_master_split_path
-                .iter()
-                .map(|p| {
-                    if p.starts_with('/') {
-                        p.clone()
+        let payloads = self
+            .client
+            .protocol()
+            .master_payloads(login, &self.client.config.nuverse_master_data_url);
+        for (index, payload) in payloads.iter().enumerate() {
+            match payload {
+                MasterPayload::ApiPath(api_path) => {
+                    let cipher = staging.file(&format!("split-{}.bin", index));
+                    let bytes = if let Some(ref remote) = self.remote_source {
+                        self.download_cp_master_split_remote(remote, api_path, &cipher)
+                            .await?
                     } else {
-                        format!("/{}", p)
-                    }
-                })
-                .collect();
-            for (index, api_path) in paths.iter().enumerate() {
-                let cipher = staging.file(&format!("split-{}.bin", index));
-                let bytes = if let Some(ref remote) = self.remote_source {
-                    self.download_cp_master_split_remote(remote, api_path, &cipher)
-                        .await?
-                } else {
-                    let session = session.ok_or_else(|| {
-                        AppError::Internal("no session for local master download".to_string())
-                    })?;
-                    self.download_cp_master_split(session, api_path, &cipher)
-                        .await?
-                };
-                crate::telemetry::master_download_bytes(self.region, bytes);
-                produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
-                let _ = tokio::fs::remove_file(&cipher).await;
+                        let session = session.ok_or_else(|| {
+                            AppError::Internal("no session for local master download".to_string())
+                        })?;
+                        self.download_cp_master_split(session, api_path, &cipher)
+                            .await?
+                    };
+                    crate::telemetry::master_download_bytes(self.region, bytes);
+                    produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
+                    let _ = tokio::fs::remove_file(&cipher).await;
+                }
+                MasterPayload::CdnUrl(url) => {
+                    let cipher = staging.file("nuverse.bin");
+                    let bytes = self.download_nuverse_master(url, &cipher).await?;
+                    crate::telemetry::master_download_bytes(self.region, bytes);
+                    produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
+                }
             }
-        } else {
-            let url = format!(
-                "{}/master-data-{}.info",
-                self.client.config.nuverse_master_data_url, login.cdn_version
-            );
-            let cipher = staging.file("nuverse.bin");
-            let bytes = self.download_nuverse_master(&url, &cipher).await?;
-            crate::telemetry::master_download_bytes(self.region, bytes);
-            produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
         }
         Ok(produced)
     }
@@ -920,11 +918,10 @@ treating difference as an update",
                 &config.master_aes_iv_hex,
             )?
         };
-        let schema = if self.region.is_cp_server() {
-            None
-        } else {
-            self.client.nuverse_schema_store.clone()
-        };
+        let schema = self
+            .client
+            .protocol()
+            .master_schema(self.client.nuverse_schema_store.as_ref());
         let cipher_path = cipher_path.to_path_buf();
         let master_dir = PathBuf::from(master_dir);
         let region_upper = self.region.as_str().to_uppercase();

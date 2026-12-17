@@ -219,7 +219,9 @@ fn load_nuverse_store(
 ) -> anyhow::Result<
     Option<std::sync::Arc<haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore>>,
 > {
-    if region.is_cp_server() || path.is_empty() {
+    if !haruki_sekai_api::client::protocol::for_region(region).uses_schema_bundle()
+        || path.is_empty()
+    {
         return Ok(None);
     }
     SekaiClient::load_nuverse_schema_store(path)

@@ -44,7 +44,7 @@ impl AccountProvider {
         config: &ExternalAccountProviderConfig,
         token: &str,
     ) -> Result<Self, AppError> {
-        if region.is_cp_server() {
+        if !super::protocol::for_region(region).supports_account_provider() {
             return Err(AppError::InvalidServerRegion(region.as_str().to_string()));
         }
         let keys: HashSet<_> = config.account_keys.iter().collect();

@@ -271,10 +271,10 @@ pub(crate) fn merge_version_state(
     let asset_version = non_empty_or_existing(&incoming.asset_version, existing, "assetVersion");
     // Nuverse legitimately returns an empty assetHash. CP servers do not, so an
     // empty CP value is treated as missing and preserves the previous hash.
-    let asset_hash = if region.is_cp_server() {
-        non_empty_or_existing(&incoming.asset_hash, existing, "assetHash")
-    } else {
+    let asset_hash = if super::protocol::for_region(region).empty_asset_hash_is_valid() {
         incoming.asset_hash.clone()
+    } else {
+        non_empty_or_existing(&incoming.asset_hash, existing, "assetHash")
     };
     let cdn_version = if incoming.cdn_version > 0 {
         incoming.cdn_version

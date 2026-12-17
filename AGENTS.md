@@ -16,7 +16,8 @@ Cargo.toml                 – [workspace] (members, shared [workspace.package] 
                              [workspace.dependencies], release profile) + the app package
 crates/
   sekai-core/              – Domain types every role shares; no client, HTTP or DB deps:
-    region.rs              – ServerRegion and ServerRegion::ALL (the one all-regions list)
+    region.rs              – ServerRegion and ServerRegion::ALL (the one all-regions list),
+                             ProtocolFamily (Cp / Nuverse) and ServerRegion::family
     version.rs             – VersionInfo (version file), AppInfo, AppIdentity,
                              compare_version / cmp_version, effective_app_version
     manifest.rs            – MasterManifest(+File), manifest_content_hash (contentHash
@@ -102,10 +103,16 @@ src/
                              capability tokens, auth-before-body and the protocol header
   client/
     sekai_client.rs        – Core game client (login, encrypted API calls, retry)
+    sekai_client/tests/protocol_wire.rs – Golden request transcripts of a CP and a Nuverse
+                             client (method, path, headers, body digest per request)
     sekai_client/recovery.rs – RecoveryDriver<M>: the one recovery state machine for
                              decoded and raw game calls (ResponseMode Decoded / Raw),
                              classify_status (the one game status table), relogin /
                              cookie / 426 recoveries
+    protocol.rs            – Protocol trait (Cp, Nuverse; `for_region`): everything that
+                             differs between the publisher families (login request/response,
+                             version metadata, master source, API paths, images, restore,
+                             account format, empty assetHash)
     egress.rs              – EgressPool: per-region egress routes, differential
                              standby probe, login gate, failback
     transport.rs           – GameTransport: the one place a request to the game API host
@@ -248,10 +255,26 @@ shares. Rules:
 - A new crate goes into `members`/`default-members` in the root `Cargo.toml`, is copied by the
   Dockerfile (`COPY crates ./crates`, already covering `crates/`) and gets `publish = false`
 
-### Server Regions & Protocols
+### Server Regions & Protocols (`client/protocol.rs`)
 - **CP servers** (Jp, En): Use cookies, JWT credentials, `PUT` login, direct AES-encrypted responses
 - **Nuverse servers** (Tw, Kr, Cn): Use access tokens, `POST` login, CDN-based master data, flat array responses that need restoration
-- Branch with `ServerRegion::is_cp_server()`
+- A region's family is a fact of the region (`ServerRegion::family()` → `ProtocolFamily`),
+  never configured. What differs between the families is a method of the `Protocol` trait
+  (`Cp`, `Nuverse`), reached with `protocol::for_region(region)` or `SekaiClient::protocol()`:
+  the login request (`login_request`), the user id a login reports (`login_user_id`), whether a
+  login carries its versions (`login_carries_versions`, `login_carries_version_metadata`), the
+  login metadata endpoint (`metadata_path`), schema restoration (`uses_schema_bundle`,
+  `restore_api`, `master_schema`), the master source and payloads (`master_source`,
+  `master_payloads`), API path variants (`ranking_border_path`), image access (`mysekai_photo`,
+  `housing_thumbnail`, `profile_card_thumbnail`, `music_score`), account file format
+  (`parse_account`, `login_needs_user_id`), the account provider (`supports_account_provider`)
+  and the version file's empty `assetHash` rule (`empty_asset_hash_is_valid`)
+- Never branch on the family elsewhere: add a `Protocol` method instead (a test in
+  `tests/module_boundaries.rs` rejects `is_cp_server(` anywhere in `src/`; the method stays on
+  `ServerRegion` for library users). The protocol describes requests and decisions; sending
+  stays with the client and `GameTransport`. `client::sekai_client::tests::protocol_wire` pins
+  every request a CP and a Nuverse client send (method, path and query, headers, body digest):
+  a failure there is a change to what the game servers see
 
 ### Data Flow (Game API Call)
 1. `RegionRouter` picks a target in ascending priority order (local client at
@@ -814,6 +837,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `upstream::tests::app_error_kinds_match_the_wire_table` means a wire change. Make it additive
   (new optional fields) and update the fixture on purpose; never edit a fixture to make an
   unintended change pass
+- `client::sekai_client::tests::protocol_wire` is the game-facing equivalent: the golden
+  request transcripts of a CP and a Nuverse client. Update them only for an intended change to
+  what the game servers see, and say so in the commit
 - Router-level behaviour (auth, `/internal` gating) is tested through
   `create_router(state).oneshot(...)`; `test_support` has a fake Redis, a fake peer node and a
   bare `AppState`

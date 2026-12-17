@@ -25,6 +25,7 @@ use super::credentials::{
 use super::egress::{EgressPool, EgressRoute, Evaluation, FailureKind};
 use super::helper::CookieHelper;
 use super::nuverse_schema::NuverseSchemaStore;
+use super::protocol::{self, LoginRequest, Protocol};
 use super::session::{AccountSession, ApiGuard};
 use super::transport::{Exchange, GameRequest, GameTransport, SendFailure};
 use super::version_state::{DataVersions, IdentityHeaders, VersionState};
@@ -312,6 +313,12 @@ impl SekaiClient {
         self.reload_accounts().await
     }
 
+    /// The protocol the region's game server speaks (from its family): every
+    /// family-specific decision of the client asks it.
+    pub fn protocol(&self) -> &'static dyn Protocol {
+        protocol::for_region(self.region)
+    }
+
     /// The region's version identity (`VersionState`): every version write
     /// goes through its `apply`.
     pub fn version_state(&self) -> &Arc<VersionState> {
@@ -430,7 +437,7 @@ impl SekaiClient {
         let loaded: Vec<Loaded> = accounts
             .into_iter()
             .filter_map(|account| {
-                if self.region.is_cp_server() && account.user_id().is_empty() {
+                if self.protocol().login_needs_user_id() && account.user_id().is_empty() {
                     warn!("{} Skipping account with empty user_id", region);
                     return None;
                 }
@@ -1430,15 +1437,8 @@ impl SekaiClient {
         let by_credential = credential.style == LoginStyle::Credential;
         let encrypted = Bytes::from(self.cryptor.pack_bytes(&credential.payload)?);
         let transport = self.transport();
-        let (url, method) = if self.region.is_cp_server() {
-            let url = transport.url(&format!(
-                "/api/user/{}/auth?refreshUpdatedResources=False",
-                session.user_id()
-            ));
-            (url, reqwest::Method::PUT)
-        } else {
-            (transport.url("/api/user/auth"), reqwest::Method::POST)
-        };
+        let LoginRequest { method, path } = self.protocol().login_request(&session.user_id());
+        let url = transport.url(&path);
         let token = session.get_session_token();
         info!("Account #{} logging in...", session.user_id());
         let request = GameRequest {
@@ -1485,16 +1485,11 @@ impl SekaiClient {
                 "Missing Provider-backed game session token".into(),
             ));
         }
-        if !self.region.is_cp_server() && !by_credential {
-            if let Some(ref user_reg) = login_resp.user_registration {
-                if !user_reg.user_id.is_empty() && user_reg.user_id != "0" {
-                    let old_uid = session.user_id();
-                    session.set_user_id(user_reg.user_id.clone());
-                    info!(
-                        "Account #{} -> {} (from login response)",
-                        old_uid, user_reg.user_id
-                    );
-                }
+        if !by_credential {
+            if let Some(user_id) = self.protocol().login_user_id(&login_resp) {
+                let old_uid = session.user_id();
+                session.set_user_id(user_id.to_string());
+                info!("Account #{} -> {} (from login response)", old_uid, user_id);
             }
         }
         info!("Account #{} logged in successfully", session.user_id());
@@ -1502,19 +1497,15 @@ impl SekaiClient {
     }
 
     /// The version metadata of a version-check login: the login itself when
-    /// it carries it (CP, or a Nuverse login with data, asset and CDN
-    /// versions), otherwise the Nuverse login metadata endpoint (which also
-    /// moves the data/asset headers).
+    /// it carries it ([`Protocol::login_carries_version_metadata`]: CP, or a
+    /// Nuverse login with data, asset and CDN versions), otherwise the login
+    /// metadata endpoint (which also moves the data/asset headers).
     async fn resolve_login_version_metadata(
         &self,
         api: &ApiGuard<'_>,
         login: LoginResponse,
     ) -> Result<LoginResponse, AppError> {
-        if self.region.is_cp_server()
-            || (!login.data_version.is_empty()
-                && !login.asset_version.is_empty()
-                && login.cdn_version > 0)
-        {
+        if self.protocol().login_carries_version_metadata(&login) {
             return Ok(login);
         }
         self.fetch_nuverse_version_metadata(api).await
@@ -1530,14 +1521,14 @@ impl SekaiClient {
         api: &ApiGuard<'_>,
     ) -> Result<LoginResponse, AppError> {
         let session = api.session();
-        if self.region.is_cp_server() {
+        let Some(path) = self.protocol().metadata_path(&session.user_id()) else {
             return Err(AppError::InvalidServerRegion(
                 self.region.as_str().to_string(),
             ));
-        }
+        };
 
         let transport = self.transport();
-        let url = transport.url(&format!("/api/user/{}/login", session.user_id()));
+        let url = transport.url(&path);
         let (epoch, route) = transport.active_route();
         let token = session.get_session_token();
         let device_id = self
@@ -1586,8 +1577,9 @@ impl SekaiClient {
     }
 
     /// Decoded game-API calls through the recovery driver
-    /// (`recovery::RecoveryDriver`). `restore` enables Nuverse array->dict
-    /// restoration on the response (GET path only); POST callers pass `false`.
+    /// (`recovery::RecoveryDriver`). `restore` enables the protocol's
+    /// response restoration ([`Protocol::restore_api`]: Nuverse array->dict
+    /// through the schema bundle; GET path only); POST callers pass `false`.
     async fn drive_game_api<T: serde::Serialize>(
         &self,
         session: &AccountSession,
@@ -1600,8 +1592,12 @@ impl SekaiClient {
         let (mut json_value, upstream_status) = RecoveryDriver::new(self, session, Decoded)
             .run(method, path, body, params)
             .await?;
-        if restore && !self.region.is_cp_server() {
-            json_value = self.restore_nuverse_api_response(path, json_value)?;
+        if restore {
+            json_value = self.protocol().restore_api(
+                self.nuverse_schema_store.as_deref(),
+                path,
+                json_value,
+            )?;
         }
         Ok((json_value, upstream_status))
     }
@@ -2017,6 +2013,7 @@ mod tests {
     use super::super::account_provider::AccountProvider;
     use super::super::credentials::{AccountFiles, CredentialKind, ProviderSource};
     use super::*;
+    use crate::config::ProtocolFamily;
     use uuid::Uuid;
 
     mod protocol_wire;
@@ -2094,7 +2091,7 @@ mod tests {
     }
 
     fn session(region: ServerRegion, user_id: &str) -> Arc<AccountSession> {
-        let account = if region.is_cp_server() {
+        let account = if region.family() == ProtocolFamily::Cp {
             AccountType::CP(SekaiAccountCP {
                 user_id: user_id.to_string(),
                 device_id: "device".to_string(),
@@ -4919,7 +4916,7 @@ mod tests {
             let account = session(region, "123");
             let login = serde_json::from_value(json!({
                 "dataVersion": "old-data", "assetVersion": "old-asset",
-                "cdnVersion": if region.is_cp_server() { 0 } else { 200 }
+                "cdnVersion": if region.family() == ProtocolFamily::Cp { 0 } else { 200 }
             }))
             .unwrap();
             let result = client
@@ -4958,7 +4955,7 @@ mod tests {
             let account = session(region, "12");
             let login = client.login(&account).await.unwrap();
             assert_eq!(login.data_version, "d9");
-            if !region.is_cp_server() {
+            if region.family() == ProtocolFamily::Nuverse {
                 client
                     .fetch_nuverse_version_metadata(&account.lock_api().await)
                     .await

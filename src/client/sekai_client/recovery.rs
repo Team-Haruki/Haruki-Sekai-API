@@ -492,11 +492,11 @@ impl SekaiClient {
         self.read_versions_after_relogin(api).await;
     }
 
-    /// Whether a login reports the data/asset versions itself: every CP
-    /// login; a Nuverse login only before 6.4.
+    /// Whether a login reports the data/asset versions itself (the
+    /// protocol's `login_carries_versions`: every CP login; a Nuverse login
+    /// only before 6.4).
     pub(super) fn login_carries_versions(&self, login: &super::LoginResponse) -> bool {
-        self.region.is_cp_server()
-            || (!login.data_version.is_empty() && !login.asset_version.is_empty())
+        self.protocol().login_carries_versions(login)
     }
 
     async fn read_versions_after_relogin(&self, api: &ApiGuard<'_>) {

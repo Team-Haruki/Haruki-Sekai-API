@@ -9,6 +9,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
+use crate::client::protocol;
 use crate::config::ServerRegion;
 use crate::error::AppError;
 use crate::AppState;
@@ -589,18 +590,15 @@ pub async fn get_event_ranking_border(
     proxy_game_api_cached(&state, &server, &path, policy).await
 }
 
-/// Nuverse servers (tw/kr/cn) moved the border endpoint under `/user/{userId}`
-/// with the 6.4.0 client; the old `/event/{id}/ranking-border` is a 404 there.
+/// The region protocol's border path (`Protocol::ranking_border_path`:
+/// Nuverse servers moved it under `/user/{userId}` with the 6.4.0 client).
+/// An unknown server keeps the CP path; the proxy rejects the server anyway.
 fn ranking_border_path(server: &str, event_id: &str) -> String {
-    let nuverse = server
+    let region_protocol = server
         .parse::<ServerRegion>()
-        .map(|region| !region.is_cp_server())
-        .unwrap_or(false);
-    if nuverse {
-        format!("/user/{{userId}}/event/{}/ranking-border", event_id)
-    } else {
-        format!("/event/{}/ranking-border", event_id)
-    }
+        .map(protocol::for_region)
+        .unwrap_or(&protocol::Cp);
+    region_protocol.ranking_border_path(event_id)
 }
 
 #[cfg(test)]
