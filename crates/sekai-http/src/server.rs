@@ -30,7 +30,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tracing::{debug, error, info, trace};
 
 /// Idle time before the kernel sends the first keepalive probe.
@@ -127,6 +127,53 @@ pub fn default_keepalive() -> TcpKeepalive {
 /// count.
 pub fn set_tcp_keepalive(stream: &TcpStream, keepalive: &TcpKeepalive) -> io::Result<()> {
     SockRef::from(stream).set_tcp_keepalive(keepalive)
+}
+
+/// The listen backlog of [`ReservedAddr::listen`]: the value
+/// `TcpListener::bind` uses (mio, after the standard library), so a reserved
+/// listener queues exactly like one bound directly.
+pub const LISTEN_BACKLOG: u32 = 128;
+
+/// A TCP socket bound to its address but not listening yet (see [`reserve`]).
+#[derive(Debug)]
+pub struct ReservedAddr {
+    socket: TcpSocket,
+}
+
+/// Binds `addr` without listening, so a binary can find out that it cannot
+/// serve (address taken, address not assigned to this host yet, bad port)
+/// before a slow or side-effecting startup, and fail without having done it.
+/// Nothing accepts connections until [`ReservedAddr::listen`]: a client
+/// connecting in between is refused immediately, as when nothing was bound,
+/// rather than queued while startup runs.
+///
+/// The socket is set up like `TcpListener::bind` (`SO_REUSEADDR` outside
+/// Windows). With `SO_REUSEADDR` the kernel may let a second socket bind an
+/// address that is bound but not listening yet; only the later `listen` then
+/// fails. Callers reserving several addresses check them for overlap first.
+pub fn reserve(addr: SocketAddr) -> io::Result<ReservedAddr> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    Ok(ReservedAddr { socket })
+}
+
+impl ReservedAddr {
+    /// The bound address (the actual port when port 0 was reserved).
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Starts listening; the result goes to [`serve`] or [`serve_all`].
+    /// Must run inside a Tokio runtime.
+    pub fn listen(self) -> io::Result<TcpListener> {
+        self.socket.listen(LISTEN_BACKLOG)
+    }
 }
 
 /// Serves `app` on `listener` until `shutdown` resolves, then stops accepting

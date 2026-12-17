@@ -24,6 +24,9 @@ async fn main() -> anyhow::Result<()> {
         "Haruki Master Ingest v{} starting",
         env!("CARGO_PKG_VERSION")
     );
+    if let Some(warning) = config.backend.internal_listen_ignored("master_ingest") {
+        warn!("{}", warning);
+    }
     let Some(ingest_config) = config.ingest.clone() else {
         anyhow::bail!("the config has no `ingest` section");
     };

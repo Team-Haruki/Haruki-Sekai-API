@@ -156,13 +156,27 @@ every `upstreams` entry and `master_remote_source` whose URL is one of the same 
 
 ## Separate internal listener
 
-`backend.internal_listen` (`host:port`, optional) opens a second listener that serves
+`backend.internal_listen` (`ip:port`, optional) opens a second listener that serves
 `/internal/*` and `/metrics` and nothing else. While it is set, the public listener
 (`backend.host`/`backend.port`) answers **404** for those paths, as for any unknown route, and
 keeps `/health`, `/image/*` and `/api/*`. Both listeners use the same connection limits
 (`sekai_http::server`), the same tokens and capability checks, and stop together on
-shutdown. Unset (the default), everything stays on the one listener as before. A bind failure
-of either listener stops the process at startup.
+shutdown. Unset (the default), everything stays on the one listener as before.
+
+The key applies to `haruki-sekai-api` only. `master_registry` and `master_ingest` ignore it
+(with a startup warning) and keep serving their `/internal/*` and `/metrics` on their own
+listener.
+
+**Startup check.** The API checks and binds both addresses first, before any account logs in
+and before the scheduler starts; the sockets start listening (accepting connections) only once
+startup is done, so a caller is refused, not queued, while the node starts. `internal_listen`
+must be an IP address and port (no host name) and must not claim the public listener's port on
+the same address (equal, or either one a wildcard such as `0.0.0.0`). A malformed value, a
+port in use or an address this host does not have (yet) stops the process with exit code 1
+and an error naming the key, without a login round, so a restart policy cannot turn it into a
+relogin storm. With host networking and a tailnet address, the address exists only once
+tailscale is up: start the service after it (systemd `After=`/`Wants=tailscaled.service`) or
+use the bridge-network form below; until then the container restarts without logging in.
 
 ### What to change on a node
 
@@ -184,6 +198,7 @@ of either listener stops the process at startup.
   | the registry | `registry.account_nodes[].url`, `registry.subscribers[]` entries | the entry is this API node |
   | remote-account producers | `servers.<r>.master_remote_source.url` | this node lends its accounts |
   | outside the service | sekai-apphash push URL, Prometheus target, operator scripts for `/internal/egress` | always |
+  | timers and scripts on the node itself | e.g. CN04's `haruki-cn-upstream-version.timer` (`sync-version.py`, `POST /internal/app-identity` every minute), runbook `login-probe` / `sekai-api` probes | always: they now get 404 on the public port, and a version timer fails without a visible error |
 
   `/health` stays on the public listener: monitors of it need no change.
 
@@ -204,6 +219,14 @@ move a master's internal endpoints in this order:
    minutes, a missed `master-updated` notice is covered by `poll_cron`. Re-send an app
    identity push that fell into the window.
 5. Remove the old router entries from step 2.
+
+Callers with a single URL (`master_sync.source_url`, `master_remote_source.url`, the
+registry's `account_nodes` and `subscribers`, the sekai-apphash push URL, local timers) cannot
+carry both addresses, so between steps 3 and 4 they get 404 from the node. That window is
+expected: the registry, which is authoritative, publishes this node's masters late (its sync
+fails until it is pointed at the new address), app identity pushes fail, and a monitor of
+those pushes (Kuma "App Identity Refresh") may fire. Keep it short: have the new config of
+those callers ready and restart them right after the node, starting with the registry.
 
 Rolling back is unsetting `internal_listen` and restarting the node; keep the step 2 entries
 until then.

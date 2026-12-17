@@ -31,7 +31,8 @@ crates/
   sekai-http/              – Shared by every listening binary:
     server.rs              – HTTP/1 accept loop: TCP keepalive, header-read (idle)
                              timeout, graceful shutdown; `serve_all` (several listeners,
-                             one shutdown); `shutdown_signal` (Ctrl-C or SIGTERM)
+                             one shutdown); `reserve` (bind now, listen after startup);
+                             `shutdown_signal` (Ctrl-C or SIGTERM)
     logging.rs             – Tracing setup, custom console formatter; events inside a span
                              inherit its region/user and fields
     telemetry.rs           – Prometheus recorder install, token-gated GET /metrics router
@@ -39,7 +40,8 @@ crates/
     coalescer.rs           – RequestCoalescer<V> (single-flight)
     swr.rs                 – Stale-while-revalidate cache entry format (`<ms>|<json>`)
     tests/                 – http_server.rs (idle close, long streamed responses, graceful
-                             shutdown, serve_all), shutdown_signal.rs (SIGTERM, own process)
+                             shutdown, serve_all, reserve), shutdown_signal.rs (SIGTERM,
+                             own process)
   sekai-internal/          – The node-to-node /internal protocol (docs/internal-protocol.md):
     dto.rs                 – Every /internal body (requests, envelopes, typed results),
                              decode_master_version (bare file or error envelope)
@@ -189,6 +191,8 @@ src/testdata/wire/         – Exact wire bytes of every /internal DTO and notic
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
 tests/module_boundaries.rs – Fails when src/registry or src/ingest imports crate::api or
                              crate::client
+tests/startup_listeners.rs – Runs the API binary with an unusable internal_listen: it must
+                             exit before any login (a counting fake game server sees nothing)
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
                              dump (see docs/mysekai-followups.md); tested by CI (Python tools)
 schema_info.json           – Authoritative DB schema used by ingest engine
@@ -364,7 +368,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   and `/metrics` are served only on that second listener (`create_internal_router`, same
   layers and checks) and the public one answers 404 for them; unset, one listener serves
   everything (`docs/internal-protocol.md` has the per-node URL changes and the gap-free
-  rollout). `api/routes.rs` builds the `/internal` routes
+  rollout). `main` checks (`BackendConfig::listen_addrs`) and binds
+  (`sekai_http::server::reserve`, bound but not listening) both addresses before
+  `init_app_state`, so a bad address exits before any login; keep anything that can fail on
+  config alone ahead of the login round. The registry and ingest ignore `internal_listen`
+  with a warning (`internal_listen_ignored`). `api/routes.rs` builds the `/internal` routes
   from `paths::ENDPOINTS` (handler per entry in `internal_handler`), one group per
   capability behind its `RequireCapability` route layer: it runs before body extraction, and
   handlers never check tokens themselves. Comparisons are constant time

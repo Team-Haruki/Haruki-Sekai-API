@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 /// Re-exported from `sekai-core`, where every role shares it.
 pub use sekai_core::ServerRegion;
@@ -62,6 +63,61 @@ impl BackendConfig {
         let listen = self.internal_listen.trim();
         (!listen.is_empty()).then_some(listen)
     }
+
+    /// The API's listen addresses: the public one (`host`:`port`) and the
+    /// internal one (`internal_listen`) when set. Errors when either is not
+    /// an `ip:port` (`internal_listen` takes no host name) or when the two
+    /// would claim the same port on the same address (equal, or one of them
+    /// a wildcard covering the other). The API checks this before it logs
+    /// anything in, so a bad value fails the start without a login round.
+    pub fn listen_addrs(&self) -> anyhow::Result<(SocketAddr, Option<SocketAddr>)> {
+        let public = format!("{}:{}", self.host, self.port);
+        let public: SocketAddr = public.parse().map_err(|e| {
+            anyhow::anyhow!("backend.host/port '{public}' is not an ip:port address: {e}")
+        })?;
+        let Some(listen) = self.internal_listen() else {
+            return Ok((public, None));
+        };
+        let internal: SocketAddr = listen.parse().map_err(|e| {
+            anyhow::anyhow!(
+                "backend.internal_listen '{listen}' is not an ip:port address \
+                 (e.g. \"0.0.0.0:9990\" or \"100.64.0.1:9990\"): {e}"
+            )
+        })?;
+        if addrs_overlap(public, internal) {
+            anyhow::bail!(
+                "backend.internal_listen {internal} overlaps the public listener {public} \
+                 (backend.host/port): use another port"
+            );
+        }
+        Ok((public, Some(internal)))
+    }
+
+    /// The startup warning of a binary that has no internal listener (the
+    /// master registry, the ingest) when `internal_listen` is set anyway:
+    /// the key applies to `haruki-sekai-api` only, so that binary keeps
+    /// serving `/internal/*` and `/metrics` on its own listener.
+    pub fn internal_listen_ignored(&self, binary: &str) -> Option<String> {
+        self.internal_listen().map(|listen| {
+            format!(
+                "backend.internal_listen ({listen}) is ignored by {binary}: it applies to \
+                 haruki-sekai-api only; {binary} serves /internal/* and /metrics on its own listener"
+            )
+        })
+    }
+}
+
+/// Whether two listeners would claim the same port on a common address: equal
+/// addresses, or a wildcard of the other's family (`::` covers IPv4 too on a
+/// dual-stack host). Port 0 (any free port) never collides.
+fn addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() || a.port() == 0 {
+        return false;
+    }
+    let covers = |wild: SocketAddr, other: SocketAddr| {
+        wild.ip().is_unspecified() && (wild.is_ipv6() || other.is_ipv4())
+    };
+    a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 
 fn default_host() -> String {
@@ -1314,6 +1370,73 @@ ingest:
         let config: Config =
             serde_yaml::from_str("backend: {internal_listen: ' 100.64.0.1:9990 '}").unwrap();
         assert_eq!(config.backend.internal_listen(), Some("100.64.0.1:9990"));
+    }
+
+    #[test]
+    fn listen_addrs_are_checked_before_startup() {
+        let backend = |yaml: &str| -> BackendConfig { serde_yaml::from_str(yaml).unwrap() };
+        let addr = |s: &str| -> SocketAddr { s.parse().unwrap() };
+
+        assert_eq!(
+            backend("{}").listen_addrs().unwrap(),
+            (addr("0.0.0.0:9999"), None),
+            "defaults, no internal listener"
+        );
+        assert_eq!(
+            backend("{host: 127.0.0.1, port: 8080, internal_listen: ' 100.64.0.1:9990 '}")
+                .listen_addrs()
+                .unwrap(),
+            (addr("127.0.0.1:8080"), Some(addr("100.64.0.1:9990")))
+        );
+        // Same port on another specific address, or another port on the
+        // same address, are separate listeners.
+        for ok in [
+            "{host: 127.0.0.1, internal_listen: '100.64.0.1:9999'}",
+            "{internal_listen: '0.0.0.0:9990'}",
+            "{host: 127.0.0.1, internal_listen: '[::1]:9999'}",
+            "{host: 127.0.0.1, port: 0, internal_listen: '127.0.0.1:0'}",
+        ] {
+            assert!(backend(ok).listen_addrs().is_ok(), "{ok}");
+        }
+
+        for (yaml, expected) in [
+            ("{internal_listen: '100.64.0.1'}", "not an ip:port"),
+            ("{internal_listen: 'tailnet:9990'}", "not an ip:port"),
+            ("{internal_listen: '100.64.0.1:99999'}", "not an ip:port"),
+            ("{host: 'not a host'}", "backend.host/port"),
+            ("{internal_listen: '0.0.0.0:9999'}", "overlaps"),
+            ("{internal_listen: '100.64.0.1:9999'}", "overlaps"),
+            (
+                "{host: 100.64.0.1, internal_listen: '0.0.0.0:9999'}",
+                "overlaps",
+            ),
+            (
+                "{host: '[::]', internal_listen: '100.64.0.1:9999'}",
+                "overlaps",
+            ),
+            ("{host: '::'}", "backend.host/port"),
+            (
+                "{host: 127.0.0.1, internal_listen: '127.0.0.1:9999'}",
+                "overlaps",
+            ),
+        ] {
+            let err = backend(yaml).listen_addrs().unwrap_err().to_string();
+            assert!(err.contains(expected), "{yaml}: {err}");
+        }
+    }
+
+    #[test]
+    fn internal_listen_is_reported_as_ignored_outside_the_api() {
+        let backend = |yaml: &str| -> BackendConfig { serde_yaml::from_str(yaml).unwrap() };
+        assert_eq!(
+            backend("{}").internal_listen_ignored("master_registry"),
+            None
+        );
+        let warning = backend("{internal_listen: '100.64.0.1:9990'}")
+            .internal_listen_ignored("master_registry")
+            .unwrap();
+        assert!(warning.contains("100.64.0.1:9990"), "{warning}");
+        assert!(warning.contains("haruki-sekai-api only"), "{warning}");
     }
 
     // A master whose router or remote-source producer points at the node it
