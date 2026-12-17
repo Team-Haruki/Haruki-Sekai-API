@@ -102,7 +102,20 @@ src/
                              src/testdata/wire/ (DTOs, envelopes, handler responses), plus
                              capability tokens, auth-before-body and the protocol header
   client/
-    sekai_client.rs        – Core game client (login, encrypted API calls, retry)
+    sekai_client.rs        – SekaiClient: the struct, its construction and accessors; one
+                             module per concern below (fields stay private to these)
+    sekai_client/identity.rs – The identity/cookie headers a call is sent with
+    sekai_client/accounts.rs – Session pool: account reloads, account watcher/pollers,
+                             session selection
+    sekai_client/calls.rs  – One game call through GameTransport (`send_api`, Target) and
+                             the decoding of its answer
+    sekai_client/login.rs  – Serving login (gate, standby probes), version-check login
+                             (`probe_login`), Nuverse login metadata
+    sekai_client/failover.rs – Standby probes after route failures, operator switch,
+                             failback monitor
+    sekai_client/game_api.rs – Game API entry points (decoded GET/POST, raw relay GET)
+    sekai_client/images.rs – CP images/blobs, Nuverse photos and housing thumbnails
+    sekai_client/tests.rs  – The client's stub-server tests
     sekai_client/tests/protocol_wire.rs – Golden request transcripts of a CP and a Nuverse
                              client (method, path, headers, body digest per request)
     sekai_client/recovery.rs – RecoveryDriver<M>: the one recovery state machine for

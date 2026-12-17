@@ -18,7 +18,8 @@ use reqwest::Response;
 use serde_json::Value as JsonValue;
 use tracing::{error, warn};
 
-use super::{SekaiClient, SendTimeouts, Sent, Target};
+use super::calls::{SendTimeouts, Sent, Target};
+use super::SekaiClient;
 use crate::client::session::{AccountSession, ApiGuard, LoginGuard};
 use crate::client::RawTimeouts;
 use crate::error::{AppError, SekaiHttpStatus};
