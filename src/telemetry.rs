@@ -49,6 +49,7 @@ pub mod names {
     pub const ROUTER_FALLBACKS: &str = "haruki_sekai_router_fallbacks_total";
     pub const ROUTER_BREAKER_STATE: &str = "haruki_sekai_router_breaker_state";
     pub const ROUTER_BREAKER_OPENS: &str = "haruki_sekai_router_breaker_opens_total";
+    pub const INTERNAL_STANDBY_REFUSALS: &str = "haruki_sekai_internal_standby_refusals_total";
 
     pub const API_CACHE_REQUESTS: &str = "haruki_sekai_api_cache_requests_total";
     pub const API_CACHE_COALESCED: &str = "haruki_sekai_api_cache_coalesced_total";
@@ -353,6 +354,14 @@ pub fn router_fallback(region: ServerRegion, target: &str) {
 pub fn router_breaker_state(region: ServerRegion, target: &str, state: f64) {
     gauge!(names::ROUTER_BREAKER_STATE, "region" => region.as_str(), "target" => target.to_string())
         .set(state);
+}
+
+/// A peer's `/internal` call this node refused because the region is a
+/// standby here (`endpoint`: `sekai_api`, `sekai_image`, `login_probe`,
+/// `game_stream`, `egress_switch`).
+pub fn internal_standby_refusal(region: ServerRegion, endpoint: &'static str) {
+    counter!(names::INTERNAL_STANDBY_REFUSALS, "region" => region.as_str(), "endpoint" => endpoint)
+        .increment(1);
 }
 
 pub fn router_breaker_opened(region: ServerRegion, target: &str) {

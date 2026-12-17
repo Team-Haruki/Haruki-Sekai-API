@@ -125,6 +125,35 @@ webhooks are gated by `registry.token` / `ingest.webhook_token`, unchanged.
 
 Rolling back a step means restoring the previous token values; no step changes a wire body.
 
+## Standby regions
+
+A region with `account_sync.receive: true` is a standby on that node: it holds the master's
+accounts logged out and logs one in only when its own router falls back to the local client
+(the master does not answer). That fallback calls the client directly and never goes through
+`/internal`, so it is not affected by what follows.
+
+A standby region refuses the endpoints that would make it log in, or drop its sessions, on a
+peer's behalf:
+
+| Refused for a standby region | Answer |
+|---|---|
+| `POST /internal/sekai-api`, `POST /internal/sekai-image`, `POST /internal/game-stream`, `PUT /internal/egress` | 200 envelope `{"ok":false,"kind":"no_client","message":"<region> is a standby region on this node (account_sync.receive): ..."}` |
+| `POST /internal/login-probe` | 200 probe object with `ok: false`, `kind: "no_client"` and the same message |
+
+`no_client` is what a node that does not serve the region at all answers, so every caller,
+of any version, treats it as a target fault: a region router moves on to its next target
+(and counts it toward that target's breaker), a remote-account producer fails that check.
+Nothing on the standby logs in. Every other endpoint works as before for a standby region:
+`POST /internal/accounts`, `POST /internal/app-identity`, the master reads,
+`POST /internal/master-updated`, `GET /internal/egress` and `/metrics`. The check reads only
+the node's own config (`servers.<region>.account_sync.receive`); a region that is not a
+standby is unaffected.
+
+A master must therefore never send game calls to its standby. At startup a node warns about
+every `upstreams` entry and `master_remote_source` whose URL is one of the same region's
+`account_sync.peers`. Each refusal is logged (warn) and counted in
+`haruki_sekai_internal_standby_refusals_total{region,endpoint}`.
+
 ## Separate internal listener
 
 `backend.internal_listen` (`host:port`, optional) opens a second listener that serves

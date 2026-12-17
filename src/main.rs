@@ -44,6 +44,13 @@ async fn main() -> anyhow::Result<()> {
         "{}",
         haruki_sekai_api::api::internal::auth_summary(&config.backend)
     );
+    for entry in config.forwarding_to_standby() {
+        warn!(
+            "{} points at a node this node pushes the region's accounts to (account_sync.peers): \
+             a standby refuses game calls from peers, so this entry can only fail",
+            entry
+        );
+    }
     let state = match init_app_state(config).await {
         Ok(s) => Arc::new(s),
         Err(e) => {

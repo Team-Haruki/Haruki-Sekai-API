@@ -10,7 +10,9 @@
 //! and answers 404, so a node never exposes forwarding by default. The DTOs
 //! and paths are `sekai_internal`'s. Requests execute on the local
 //! [`SekaiClient`] only — never through this node's own upstream router — so
-//! forwarding cannot loop between nodes.
+//! forwarding cannot loop between nodes. A standby region
+//! (`account_sync.receive`) refuses the endpoints that would log in for a
+//! peer (`standby_refusal`).
 
 use std::sync::Arc;
 
@@ -30,7 +32,7 @@ use crate::upstream::{
     InternalApiResponse, InternalImageRequest, LoginProbeRequest, LoginProbeResponse,
 };
 use crate::AppState;
-use sekai_internal::{AccountPushResult, AppIdentityResult};
+use sekai_internal::{paths, AccountPushResult, AppIdentityResult};
 
 use crate::updater::master::{
     MASTER_HEADER_TIMEOUT_SECS, MASTER_STALL_TIMEOUT_SECS, MASTER_TOTAL_TIMEOUT_SECS,
@@ -85,6 +87,63 @@ fn error_envelope(e: &AppError) -> InternalApiResponse {
     InternalApiResponse::error(e.kind(), status, e.to_string())
 }
 
+/// Why this node refuses `path` for `region`, when the region is a standby
+/// here (`account_sync.receive`); `None` otherwise.
+///
+/// A standby holds the master's accounts logged out: its sessions log in
+/// only when its own router falls back to the local client (that path calls
+/// the client directly and never comes through here). A peer that asks it to
+/// run a game call, a login probe or a byte stream, or to switch its egress,
+/// would make it log in (or drop its sessions) beside the master, and the two
+/// would displace each other's sessions. The refusal is answered as
+/// `no_client`, the answer of a node that does not serve the region at all:
+/// every caller, of any version, treats it as a target fault and moves on to
+/// its next target, and nothing here logs in. Account pushes, app identity,
+/// master reads and the egress report stay allowed.
+fn standby_refusal(
+    state: &AppState,
+    region: ServerRegion,
+    endpoint: &'static str,
+    path: &str,
+) -> Option<String> {
+    let standby = state
+        .config
+        .servers
+        .get(&region)
+        .is_some_and(|server| server.is_standby());
+    if !standby {
+        return None;
+    }
+    crate::telemetry::internal_standby_refusal(region, endpoint);
+    tracing::warn!(
+        "{} Refused {} from a peer: the region is a standby on this node (account_sync.receive)",
+        region.as_str().to_uppercase(),
+        path
+    );
+    Some(format!(
+        "{} is a standby region on this node (account_sync.receive): it does not serve {} \
+         for peers; call the region's master",
+        region.as_str(),
+        path
+    ))
+}
+
+/// [`standby_refusal`] as the error envelope the endpoint answers.
+fn standby_envelope(
+    state: &AppState,
+    region: ServerRegion,
+    endpoint: &'static str,
+    path: &str,
+) -> Option<Response> {
+    standby_refusal(state, region, endpoint, path).map(|message| {
+        envelope_response(&InternalApiResponse::error(
+            AppError::NoClientAvailable.kind(),
+            None,
+            message,
+        ))
+    })
+}
+
 pub async fn post_sekai_api(
     State(state): State<Arc<AppState>>,
     Json(req): Json<InternalApiRequest>,
@@ -97,6 +156,9 @@ pub async fn post_sekai_api(
             )));
         }
     };
+    if let Some(refused) = standby_envelope(&state, region, "sekai_api", paths::SEKAI_API) {
+        return refused;
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -160,6 +222,10 @@ pub async fn put_egress(
             )));
         }
     };
+    if let Some(refused) = standby_envelope(&state, region, "egress_switch", "PUT /internal/egress")
+    {
+        return refused;
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -226,6 +292,12 @@ pub async fn post_login_probe(
             )));
         }
     };
+    if let Some(message) = standby_refusal(&state, region, "login_probe", paths::LOGIN_PROBE) {
+        return probe_response(&LoginProbeResponse::error(
+            AppError::NoClientAvailable.kind(),
+            message,
+        ));
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -273,7 +345,11 @@ pub async fn post_login_probe(
         }
         Err(e) => LoginProbeResponse::error(e.kind(), e.to_string()),
     };
-    match serde_json::to_string(&probe) {
+    probe_response(&probe)
+}
+
+fn probe_response(probe: &LoginProbeResponse) -> Response {
+    match serde_json::to_string(probe) {
         Ok(json) => (StatusCode::OK, [("content-type", "application/json")], json).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -403,6 +479,9 @@ pub async fn post_game_stream(
             )));
         }
     };
+    if let Some(refused) = standby_envelope(&state, region, "game_stream", paths::GAME_STREAM) {
+        return refused;
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -454,6 +533,9 @@ pub async fn post_sekai_image(
             )));
         }
     };
+    if let Some(refused) = standby_envelope(&state, region, "sekai_image", paths::SEKAI_IMAGE) {
+        return refused;
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -779,9 +861,12 @@ mod tests {
     struct GameReply {
         login: Vec<u8>,
         game: Vec<u8>,
+        /// Every request the game server received (logins included).
+        hits: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     async fn game_handler(State(reply): State<GameReply>, uri: Uri) -> Response {
+        reply.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if uri.path().contains("/auth") {
             return (
                 StatusCode::OK,
@@ -809,8 +894,25 @@ mod tests {
     async fn initialized_state(
         root: &std::path::Path,
     ) -> (Arc<AppState>, tokio::task::JoinHandle<()>) {
+        let (state, server, _) = initialized_state_with(root, false).await;
+        (state, server)
+    }
+
+    /// A node serving JP from a local game stand-in; `standby` makes JP a
+    /// standby region (`account_sync.receive`) that holds no account until
+    /// one is pushed. Also returns the stand-in's request counter.
+    async fn initialized_state_with(
+        root: &std::path::Path,
+        standby: bool,
+    ) -> (
+        Arc<AppState>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
         let app = Router::new().fallback(game_handler).with_state(GameReply {
+            hits: hits.clone(),
             login: cryptor
                 .pack(&serde_json::json!({
                     "sessionToken": "token",
@@ -828,6 +930,7 @@ mod tests {
         let mut app_state = (*state(root, false).await).clone();
         let server_config = app_state.config.servers.get_mut(&ServerRegion::Jp).unwrap();
         server_config.api_url = format!("http://{address}");
+        server_config.account_sync.receive = standby;
         std::fs::write(
             &server_config.version_path,
             r#"{"appVersion":"1","appHash":"h","dataVersion":"d","assetVersion":"a"}"#,
@@ -852,7 +955,7 @@ mod tests {
         );
         client.init().await.unwrap();
         app_state.clients.insert(ServerRegion::Jp, client);
-        (Arc::new(app_state), server)
+        (Arc::new(app_state), server, hits)
     }
 
     #[test]
@@ -1038,6 +1141,165 @@ mod tests {
         assert_eq!(
             to_bytes(image.into_body(), usize::MAX).await.unwrap(),
             vec![1, 2, 3]
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn call(app: &Router, method: &str, path: &str, body: serde_json::Value) -> Response {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    // A standby holds the master's accounts logged out. A peer must not make
+    // it log in or act for it (relay, probe, byte stream, egress switch):
+    // those are refused as `no_client`, which a caller's router takes as a
+    // target fault and moves past. Pushes, app identity and the egress report
+    // still work, and the standby's own router still falls back to its local
+    // client when the master does not answer.
+    #[tokio::test]
+    async fn standby_refuses_peer_game_calls_but_keeps_its_own_fallback() {
+        use crate::telemetry::{names, testing};
+        use std::sync::atomic::Ordering;
+        let capture = testing::capture();
+        let root = temp_dir();
+        let (state, server, hits) = initialized_state_with(&root, true).await;
+        let app = crate::api::create_router(state.clone());
+        let client = state.clients[&ServerRegion::Jp].clone();
+        assert_eq!(client.session_count(), 0, "nothing pushed yet");
+
+        let pushed = call(
+            &app,
+            "POST",
+            paths::ACCOUNTS,
+            serde_json::json!({"server": "jp", "accounts": [
+                {"userId": "1", "deviceId": "device", "credential": "credential"}
+            ], "clear": false}),
+        )
+        .await;
+        let body = json_body(pushed).await;
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["data"]["changed"], true);
+        assert_eq!(client.session_count(), 1);
+
+        let identity = call(
+            &app,
+            "POST",
+            paths::APP_IDENTITY,
+            serde_json::json!({"server": "jp", "appVersion": "2", "appHash": "h2"}),
+        )
+        .await;
+        let body = json_body(identity).await;
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["data"]["appVersion"], "2");
+
+        let refused = [
+            (
+                "POST",
+                paths::SEKAI_API,
+                serde_json::json!({"server": "jp", "method": "GET", "path": "/test"}),
+            ),
+            (
+                "POST",
+                paths::SEKAI_IMAGE,
+                serde_json::json!({"server": "jp", "kind": "cp_music_score",
+                    "param1": "a", "param2": "b"}),
+            ),
+            (
+                "POST",
+                paths::LOGIN_PROBE,
+                serde_json::json!({"server": "jp"}),
+            ),
+            (
+                "POST",
+                paths::GAME_STREAM,
+                serde_json::json!({"server": "jp", "path": "/stream"}),
+            ),
+            (
+                "PUT",
+                paths::EGRESS,
+                serde_json::json!({"server": "jp", "hold": true}),
+            ),
+        ];
+        for (method, path, body) in refused {
+            let response = call(&app, method, path, body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let body = json_body(response).await;
+            assert_eq!(body["ok"], false, "{method} {path}");
+            assert_eq!(body["kind"], "no_client", "{method} {path}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("standby"), "{message}");
+        }
+        assert!(!client.egress.status().hold, "the switch was not applied");
+        let report =
+            json_body(call(&app, "GET", paths::EGRESS, serde_json::Value::Null).await).await;
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["data"]["jp"]["sessions"], 1);
+        assert_eq!(
+            capture.counter(
+                names::INTERNAL_STANDBY_REFUSALS,
+                &[("region", "jp"), ("endpoint", "sekai_api")]
+            ),
+            1
+        );
+        assert_eq!(
+            capture.counter(names::INTERNAL_STANDBY_REFUSALS, &[("region", "jp")]),
+            5
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reached the game");
+
+        // A caller that (wrongly) routes to the standby fails over past it.
+        let standby_url = crate::test_support::serve(app.clone()).await;
+        let (other_url, other_hits) =
+            crate::test_support::fake_peer(serde_json::json!({"from": "other"})).await;
+        let upstream = |url: &str, name: &str, priority| crate::config::UpstreamConfig {
+            url: url.to_string(),
+            token: "secret".to_string(),
+            priority,
+            name: name.to_string(),
+        };
+        let caller = crate::upstream::RegionRouter::new(
+            ServerRegion::Jp,
+            None,
+            &[
+                upstream(&standby_url, "standby", 0),
+                upstream(&other_url, "other", 1),
+            ],
+            crate::upstream::build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        let (data, _) = caller.get_game_api("/test", None).await.unwrap();
+        assert_eq!(data["from"], "other");
+        assert_eq!(other_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(caller.status()[0].consecutive_failures, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "the standby did not log in");
+
+        // The standby's own router: the master does not answer, so the call
+        // falls back to the local client, which logs in on first use.
+        let dead_master = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let own = crate::upstream::RegionRouter::new(
+            ServerRegion::Jp,
+            Some((client.clone(), 10)),
+            &[upstream(&dead_master, "master", 0)],
+            crate::upstream::build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        let (data, _) = own.get_game_api("/test", None).await.unwrap();
+        assert_eq!(data["ok"], true);
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "a login and the call itself, on the standby's own fallback"
         );
         server.abort();
         std::fs::remove_dir_all(root).unwrap();

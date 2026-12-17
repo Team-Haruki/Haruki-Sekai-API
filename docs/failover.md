@@ -153,6 +153,13 @@ servers:
 - A call that reaches the standby goes to the master first. Only when the master cannot
   serve it does the standby log an account in and serve the call itself. When the master
   is back, calls go to it again and its sessions log in again on their next use.
+- The standby serves only its own callers. For a region it receives, it refuses peers'
+  `/internal/sekai-api`, `sekai-image`, `login-probe`, `game-stream` and
+  `PUT /internal/egress` with a `no_client` envelope, which a peer's router treats as a
+  target fault and moves past. Account pushes, app identity pushes, master reads and
+  `GET /internal/egress` keep working. So the master never lists the standby in its
+  `upstreams` or `master_remote_source` (the master warns at startup when it does); see
+  `docs/internal-protocol.md`, "Standby regions".
 - The tokens above can be narrowed to one capability each (`docs/internal-protocol.md`):
   the master pushes with the standby's `internal_tokens.account_push`, and the standby
   forwards with the master's `internal_tokens.game_relay`. The legacy `internal_token`

@@ -91,9 +91,10 @@ src/
     internal.rs            – Node-to-node /internal/* handlers (sekai-api relay, login probe,
                              game byte stream, master version/bundle, update webhook,
                              app-identity push, egress status/switch, account
-                             push); DTOs, paths and auth are `sekai_internal`'s, the token
-                             check is a route layer in routes.rs. The manifest and
-                             bundle helpers it serves live in `sekai_core::manifest`
+                             push) and the standby role guard; DTOs, paths and auth are
+                             `sekai_internal`'s, the token check is a route layer in
+                             routes.rs. The manifest and bundle helpers it serves live in
+                             `sekai_core::manifest`
     wire_tests.rs          – Golden tests of the /internal wire contract against
                              src/testdata/wire/ (DTOs, envelopes, handler responses), plus
                              capability tokens, auth-before-body and the protocol header
@@ -321,6 +322,15 @@ See `docs/failover.md` for the three roles and their config. Rules:
   missing directory or unusable files never clear a standby
 - The standby loads a pushed set before acknowledging it (`import_accounts` reloads); do
   not rely on the account watcher for that. Pushes use a client that refuses redirects
+- Role guard (`api::internal::standby_refusal`): for a region with `account_sync.receive`
+  the node refuses peers' `sekai-api`, `sekai-image`, `login-probe`, `game-stream` and
+  `PUT /internal/egress` with a `no_client` envelope (a target fault for every caller
+  version, so a misrouted peer moves on; nothing logs in). Pushes, app identity, master
+  reads, `GET /internal/egress` stay allowed. The standby's own fallback is its router's
+  `TargetKind::Local`, which calls the client directly and never passes the guard; keep it
+  that way. Check new `/internal` endpoints that log in or touch sessions against it.
+  `Config::forwarding_to_standby` warns at startup when a master's `upstreams` or
+  `master_remote_source` points at its own `account_sync.peers`
 - A session records the egress epoch of its last login (`mark_logged_in(epoch)`);
   `needs_login_on` is true when that is not the current epoch, which covers a login that
   was still in flight when the region switched

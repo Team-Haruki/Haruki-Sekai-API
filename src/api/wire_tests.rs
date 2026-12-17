@@ -704,6 +704,21 @@ async fn internal_success_bodies_are_exact() {
         &std::collections::HashMap::new(),
     );
     let state = Arc::new(state);
+    // A standby region refuses the relay endpoints (login probe, egress
+    // switch) from peers, so their bytes are pinned on the same node with JP
+    // not marked a standby in the node's config; the account push needs the
+    // standby config. The client is the same.
+    let serving = {
+        let mut serving = (*state).clone();
+        serving
+            .config
+            .servers
+            .get_mut(&ServerRegion::Jp)
+            .unwrap()
+            .account_sync
+            .receive = false;
+        Arc::new(serving)
+    };
 
     let cases: &[(&str, &str, Option<&str>, &str)] = &[
         // Before any login: no last success, no switch, no gate.
@@ -742,7 +757,12 @@ async fn internal_success_bodies_are_exact() {
         ),
     ];
     for (method, path, body, name) in cases {
-        let (status, content_type, text) = call(&state, method, path, Some(TOKEN), *body).await;
+        let node = if *path == "/internal/accounts" {
+            &state
+        } else {
+            &serving
+        };
+        let (status, content_type, text) = call(node, method, path, Some(TOKEN), *body).await;
         assert_eq!(status, StatusCode::OK, "{method} {path}");
         assert_eq!(content_type.as_deref(), Some("application/json"), "{path}");
         assert_eq!(text, fixture(name), "{method} {path}");

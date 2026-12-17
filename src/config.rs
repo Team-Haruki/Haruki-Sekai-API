@@ -524,6 +524,15 @@ pub struct ServerConfig {
     pub prune_pending_path: String,
 }
 
+impl ServerConfig {
+    /// A standby region: its accounts are pushed here by the master
+    /// (`account_sync.receive`). It logs in only for its own router's local
+    /// fallback, never for a peer (`api::internal` refuses relays for it).
+    pub fn is_standby(&self) -> bool {
+        self.account_sync.receive
+    }
+}
+
 /// `pin_app_version_patch_to_zero` of `region` in `servers`; off when the
 /// region has no section.
 pub fn pins_app_version_patch_to_zero(
@@ -937,6 +946,45 @@ impl Config {
         found
     }
 
+    /// Peer entries that send game calls to a node this node pushes the
+    /// same region's accounts to (`account_sync.peers`): a standby refuses
+    /// them (`api::internal`), so a master must never forward to its
+    /// standby. Each is worth a startup warning. URLs are compared without
+    /// a trailing `/` and case-insensitively.
+    pub fn forwarding_to_standby(&self) -> Vec<String> {
+        fn normalize(url: &str) -> String {
+            url.trim().trim_end_matches('/').to_ascii_lowercase()
+        }
+        let mut found = Vec::new();
+        let mut regions: Vec<_> = self.servers.iter().collect();
+        regions.sort_by_key(|(r, _)| **r);
+        for (region, server) in regions {
+            let standbys: Vec<String> = server
+                .account_sync
+                .peers
+                .iter()
+                .map(|peer| normalize(&peer.url))
+                .filter(|url| !url.is_empty())
+                .collect();
+            let is_standby = |url: &str| standbys.contains(&normalize(url));
+            let region = region.as_str();
+            for (position, upstream) in server.upstreams.iter().enumerate() {
+                if is_standby(&upstream.url) {
+                    let name = if upstream.name.is_empty() {
+                        format!("upstream{}", position + 1)
+                    } else {
+                        upstream.name.clone()
+                    };
+                    found.push(format!("servers.{region}.upstreams '{name}'"));
+                }
+            }
+            if is_standby(&server.master_remote_source.url) {
+                found.push(format!("servers.{region}.master_remote_source"));
+            }
+        }
+        found
+    }
+
     /// Load the file `CONFIG_PATH` names (default `haruki-sekai-configs.yaml`
     /// in the working directory; `sekai_http::bootstrap::load_config`).
     pub fn load() -> anyhow::Result<Self> {
@@ -1266,5 +1314,49 @@ ingest:
         let config: Config =
             serde_yaml::from_str("backend: {internal_listen: ' 100.64.0.1:9990 '}").unwrap();
         assert_eq!(config.backend.internal_listen(), Some("100.64.0.1:9990"));
+    }
+
+    // A master whose router or remote-source producer points at the node it
+    // pushes the region's accounts to would only ever be refused there.
+    #[test]
+    fn flags_a_master_that_forwards_to_its_standby() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+backend: {}
+servers:
+  cn:
+    account_sync:
+      peers:
+        - url: "http://Standby:9999/"
+    upstreams:
+      - url: "http://other:9999"
+        name: other
+      - url: "http://standby:9999"
+    master_remote_source:
+      url: "http://standby:9999"
+  jp:
+    account_sync:
+      peers:
+        - url: "http://standby:9999"
+    upstreams:
+      - url: "http://master:9999"
+        name: master
+  kr:
+    account_sync:
+      receive: true
+    upstreams:
+      - url: "http://standby:9999"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.forwarding_to_standby(),
+            [
+                "servers.cn.upstreams 'upstream2'",
+                "servers.cn.master_remote_source",
+            ]
+        );
+        assert!(config.servers[&ServerRegion::Kr].is_standby());
+        assert!(!config.servers[&ServerRegion::Cn].is_standby());
     }
 }
