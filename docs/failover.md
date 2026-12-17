@@ -167,7 +167,12 @@ servers:
   keeps working for both until it is removed.
 - The standby needs the region's AES keys, version file and (Nuverse) schema bundle like
   any node that serves the region. App identity pushes must reach it too: add it to the
-  registry's `account_nodes`.
+  registry's `account_nodes`. A version file some other process keeps current on the
+  standby (an external sync timer) is applied when the standby re-reads it: on every 426
+  recovery, or at once through an app-identity push. Its data/asset versions move the
+  request headers only when they differ from the ones last applied, so versions a relogin
+  supplied are never taken back by a lagging file (`VersionState`, AGENTS.md "Version
+  Identity").
 
 Callers reach the standby only if they know its address. Each caller needs the standby's
 URL as a backup that is used when the master's address does not answer.
