@@ -8,7 +8,7 @@ use haruki_sekai_api::api::{create_internal_router, create_router};
 use haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore;
 use haruki_sekai_api::client::protocol;
 use haruki_sekai_api::client::{SekaiClient, VersionState};
-use haruki_sekai_api::config::{Config, ServerRegion};
+use haruki_sekai_api::config::{Config, Program, ServerRegion};
 use haruki_sekai_api::db;
 use haruki_sekai_api::error::AppError;
 use haruki_sekai_api::updater;
@@ -26,14 +26,14 @@ type ClientInitTask = tokio::task::JoinHandle<Result<(ServerRegion, Arc<SekaiCli
 async fn main() -> anyhow::Result<()> {
     // Config is loaded before logging init so backend.log_level can seed the
     // default filter (RUST_LOG still wins); config errors go to stderr directly.
-    let config = match Config::load() {
-        Ok(cfg) => cfg,
+    let file = match Config::load_file() {
+        Ok(file) => file,
         Err(e) => {
             eprintln!("Failed to load config: {}", e);
             std::process::exit(1);
         }
     };
-    sekai_http::logging::init(&config.backend.log_level);
+    sekai_http::logging::init(&file.config.backend.log_level);
     haruki_sekai_api::telemetry::install("haruki-sekai-api");
 
     info!(
@@ -41,17 +41,18 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     info!("Powered by Haruki Dev Team");
+    // Unknown keys, region roles and config problems (a master forwarding
+    // to its own standby among them); with strict_config a problem stops
+    // the start here, before any login.
+    if let Err(e) = file.startup_check(Program::Api) {
+        error!("{:#}", e);
+        std::process::exit(1);
+    }
+    let config = file.config;
     info!(
         "{}",
         haruki_sekai_api::api::internal::auth_summary(&config.backend)
     );
-    for entry in config.forwarding_to_standby() {
-        warn!(
-            "{} points at a node this node pushes the region's accounts to (account_sync.peers): \
-             a standby refuses game calls from peers, so this entry can only fail",
-            entry
-        );
-    }
     // Both listen addresses are checked and bound before anything logs in:
     // a value the node cannot listen on (a typo, a taken port, a tailnet IP
     // that is not up yet) must fail the start before the login round, or a

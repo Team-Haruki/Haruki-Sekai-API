@@ -1,6 +1,21 @@
+//! The YAML config every binary reads (`CONFIG_PATH`). Loading
+//! (`load`), secret indirection (`secrets`: `X_env` / `X_file` for every
+//! secret field), region roles (`roles`) and the startup checks
+//! (`validate`, `strict_config`) live in the submodules; see
+//! `docs/configuration.md`.
+
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+
+mod load;
+mod roles;
+mod secrets;
+mod validate;
+
+pub use load::ConfigFile;
+pub use roles::{MasterRole, RegionRoles, ServeRole};
+pub use validate::{ConfigProblem, Program};
 
 /// Re-exported from `sekai-core`, where every role shares it.
 pub use sekai_core::{ProtocolFamily, ServerRegion};
@@ -529,12 +544,31 @@ pub enum AccountProviderConfig {
 pub struct ExternalAccountProviderConfig {
     pub base_url: String,
     pub group: String,
+    /// Environment variable holding the provider's project token. Set this
+    /// or `token_file`, not both.
+    #[serde(default)]
     pub token_env: String,
+    /// File holding the project token (trailing line breaks dropped), as an
+    /// alternative to `token_env`.
+    #[serde(default)]
+    pub token_file: String,
     pub account_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
+    /// Declared serving role (`account`, `standby`, `router_only`, `none`).
+    /// Absent: inferred from `enabled`, `account_sync.receive`,
+    /// `account_provider` and `upstreams`, which still decide what the node
+    /// does; a declared role that disagrees with them is a config problem.
+    #[serde(default)]
+    pub serve: Option<ServeRole>,
+    /// Declared master role (`owner`, `syncer`, `remote_producer`, `none`).
+    /// Absent: inferred from `enable_master_updater`, `master_updater_cron`,
+    /// `master_sync.source_url` and `master_remote_source.url`, which still
+    /// decide; a declared role that disagrees is a config problem.
+    #[serde(default)]
+    pub master: Option<MasterRole>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -871,6 +905,8 @@ pub struct AllowShrinkConfig {
 pub struct IngestTargetConfig {
     /// Key of this target's state rows in its database; never reuse or rename.
     pub name: String,
+    /// The target database (or `dsn_env` / `dsn_file`); empty refuses to start.
+    #[serde(default)]
     pub dsn: String,
     #[serde(default = "default_ingest_regions")]
     pub regions: Vec<ServerRegion>,
@@ -976,7 +1012,9 @@ pub struct EgressRelayConfig {
     /// Listen address. Bind the node's private (VPN) address, never 0.0.0.0.
     pub listen: String,
     /// Shared secret. The account node carries it as the password of the
-    /// route URL: `http://relay:<token>@<listen>`.
+    /// route URL: `http://relay:<token>@<listen>`. Required (or `token_env` /
+    /// `token_file`); empty refuses to start.
+    #[serde(default)]
     pub token: String,
     /// Hosts a tunnel may target, i.e. the regions' game API hosts. An entry
     /// without a port means port 443.
@@ -986,6 +1024,11 @@ pub struct EgressRelayConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// Refuse to start when the startup checks (`Config::validate`) find a
+    /// problem. Off (default): every problem is logged as a warning and the
+    /// binary starts as before.
+    #[serde(default)]
+    pub strict_config: bool,
     #[serde(default)]
     pub proxy: String,
     #[serde(default)]
@@ -1101,12 +1144,6 @@ impl Config {
             }
         }
         found
-    }
-
-    /// Load the file `CONFIG_PATH` names (default `haruki-sekai-configs.yaml`
-    /// in the working directory; `sekai_http::bootstrap::load_config`).
-    pub fn load() -> anyhow::Result<Self> {
-        sekai_http::bootstrap::load_config()
     }
 }
 

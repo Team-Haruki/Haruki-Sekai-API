@@ -75,6 +75,8 @@ reqwest.workspace = true
 sonic-rs.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
+# Lists config keys no struct field takes (a startup warning, `config::load`).
+serde_ignored = "0.1"
 indexmap.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true

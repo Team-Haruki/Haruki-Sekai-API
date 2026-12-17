@@ -1,0 +1,181 @@
+# Production-shaped config of the primary account node (haruki-sekai-api),
+# reconstructed from the 2026-12-17 production audit with placeholder values:
+# five regions with their own accounts (JP/EN local files, TW/KR/CN from the
+# external account provider), the master producer every minute on each, git
+# push and the in-sync ingest off, accounts pushed to the standby, owners'
+# webhooks to the registry on the same host, egress failover routes on CN
+# only. The primary never forwards to the standby. Config::validate must find
+# no problem here (src/config/validate.rs tests).
+proxy: ""
+git:
+  enabled: false
+redis:
+  enabled: true
+  host: "127.0.0.1"
+  port: 6379
+  password: "redis-password"
+backend:
+  host: "0.0.0.0"
+  port: 9999
+  log_level: "info"
+  sekai_user_jwt_signing_key: "jwt-signing-key"
+  internal_token: "internal-token"
+database:
+  enabled: true
+  dsn: "postgres://sekai_api:password@127.0.0.1:5432/sekai_api"
+  max_connections: 25
+master_database:
+  enabled: false
+  dsn: ""
+asset_updater_servers:
+  - url: "http://100.64.0.6:12345/update_asset"
+    authorization: "asset-updater-token"
+    regions: [jp, en, cn]
+  - url: "http://100.64.0.1:12345/update_asset"
+    authorization: "asset-updater-token"
+    regions: [tw, kr]
+servers:
+  jp:
+    enabled: true
+    api_url: "https://jp.game.example"
+    require_cookies: true
+    headers:
+      Host: "jp.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    account_dir: "/data/accounts/jp"
+    master_dir: "/data/master/jp"
+    version_path: "/data/versions/jp.json"
+    enable_master_updater: true
+    master_updater_cron: "7 * * * * *"
+    account_sync:
+      peers:
+        - url: "http://100.64.0.4:9999"
+          token: "standby-token"
+          name: "standby"
+    master_sync:
+      notify:
+        - url: "http://127.0.0.1:9998"
+          token: "registry-token"
+  en:
+    enabled: true
+    api_url: "https://en.game.example"
+    headers:
+      Host: "en.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    account_dir: "/data/accounts/en"
+    master_dir: "/data/master/en"
+    version_path: "/data/versions/en.json"
+    enable_master_updater: true
+    master_updater_cron: "7 * * * * *"
+    account_sync:
+      peers:
+        - url: "http://100.64.0.4:9999"
+          token: "standby-token"
+          name: "standby"
+    master_sync:
+      notify:
+        - url: "http://127.0.0.1:9998"
+          token: "registry-token"
+  tw:
+    enabled: true
+    api_url: "https://tw.game.example"
+    headers:
+      Host: "tw.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    master_aes_key_hex: "0123456789abcdef0123456789abcdef"
+    master_aes_iv_hex: "fedcba9876543210fedcba9876543210"
+    account_dir: "/data/accounts/tw"
+    account_provider:
+      kind: external
+      base_url: "http://100.64.0.7:8088"
+      group: "sekai-api"
+      token_env: "NUVERSE_PROVIDER_PROJECT_TOKEN"
+      account_keys: ["tw-account-key"]
+    master_dir: "/data/master/tw"
+    version_path: "/data/versions/tw.json"
+    nuverse_master_data_url: "https://tw.cdn.example"
+    nuverse_schema_bundle_path: "Data/structures/6.4.0/nuverse_schema_bundle.json"
+    enable_master_updater: true
+    master_updater_cron: "7 * * * * *"
+    account_sync:
+      peers:
+        - url: "http://100.64.0.4:9999"
+          token: "standby-token"
+          name: "standby"
+    master_sync:
+      notify:
+        - url: "http://127.0.0.1:9998"
+          token: "registry-token"
+  kr:
+    enabled: true
+    api_url: "https://kr.game.example"
+    headers:
+      Host: "kr.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    master_aes_key_hex: "0123456789abcdef0123456789abcdef"
+    master_aes_iv_hex: "fedcba9876543210fedcba9876543210"
+    account_dir: "/data/accounts/kr"
+    account_provider:
+      kind: external
+      base_url: "http://100.64.0.7:8088"
+      group: "sekai-api"
+      token_env: "NUVERSE_PROVIDER_PROJECT_TOKEN"
+      account_keys: ["kr-account-key"]
+    master_dir: "/data/master/kr"
+    version_path: "/data/versions/kr.json"
+    nuverse_master_data_url: "https://kr.cdn.example"
+    nuverse_schema_bundle_path: "Data/structures/6.4.0/nuverse_schema_bundle.json"
+    enable_master_updater: true
+    master_updater_cron: "7 * * * * *"
+    account_sync:
+      peers:
+        - url: "http://100.64.0.4:9999"
+          token: "standby-token"
+          name: "standby"
+    master_sync:
+      notify:
+        - url: "http://127.0.0.1:9998"
+          token: "registry-token"
+  cn:
+    enabled: true
+    api_url: "https://cn.game.example"
+    headers:
+      Host: "cn.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    account_dir: "/data/accounts/cn"
+    account_provider:
+      kind: external
+      base_url: "http://100.64.0.7:8088"
+      group: "sekai-api"
+      token_env: "NUVERSE_PROVIDER_CN_PROJECT_TOKEN"
+      account_keys: ["cn-account-key"]
+    master_dir: "/data/master/cn"
+    version_path: "/data/versions/cn.json"
+    nuverse_master_data_url: "https://cn.cdn.example"
+    nuverse_schema_bundle_path: "Data/structures/6.4.0/nuverse_schema_bundle.json"
+    enable_master_updater: true
+    master_updater_cron: "7 * * * * *"
+    egress:
+      - name: "local"
+        url: ""
+      - name: "relay-sha"
+        url: "http://relay:relay-token@100.64.0.4:9996"
+      - name: "relay-szx"
+        url: "http://relay:relay-token@100.64.0.1:9996"
+      - name: "relay-hgh"
+        url: "http://relay:relay-token@100.64.0.2:9996"
+    egress_failback: auto
+    account_sync:
+      peers:
+        - url: "http://100.64.0.4:9999"
+          token: "standby-token"
+          name: "standby"
+    master_sync:
+      notify:
+        - url: "http://127.0.0.1:9998"
+          token: "registry-token"

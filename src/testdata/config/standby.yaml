@@ -1,0 +1,125 @@
+# Production-shaped config of the standby node (haruki-sekai-api),
+# reconstructed from the 2026-12-17 production audit with placeholder values:
+# every region holds the accounts the primary pushes (account_sync.receive),
+# serves from them only when the primary (its upstream, priority 0, ranked
+# above local_priority 10) cannot, runs no master producer and has no
+# master_sync (an external timer writes its version files). Config::validate
+# must find no problem here.
+redis:
+  enabled: true
+  host: "127.0.0.1"
+  port: 6379
+backend:
+  host: "0.0.0.0"
+  port: 9999
+  sekai_user_jwt_signing_key: "jwt-signing-key"
+  internal_token: "standby-token"
+database:
+  enabled: true
+  dsn: "postgres://sekai_api:password@100.64.0.9:5432/sekai_api"
+servers:
+  jp:
+    enabled: true
+    api_url: "https://jp.game.example"
+    require_cookies: true
+    headers:
+      Host: "jp.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    account_dir: "/runtime/accounts/jp"
+    version_path: "/runtime/versions/jp.json"
+    enable_master_updater: false
+    local_priority: 10
+    upstreams:
+      - url: "http://100.64.0.9:9999"
+        token: "internal-token"
+        priority: 0
+        name: "primary"
+    account_sync:
+      receive: true
+  en:
+    enabled: true
+    api_url: "https://en.game.example"
+    require_cookies: false
+    headers:
+      Host: "en.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    account_dir: "/runtime/accounts/en"
+    version_path: "/runtime/versions/en.json"
+    enable_master_updater: false
+    local_priority: 10
+    upstreams:
+      - url: "http://100.64.0.9:9999"
+        token: "internal-token"
+        priority: 0
+        name: "primary"
+    account_sync:
+      receive: true
+  tw:
+    enabled: true
+    api_url: "https://tw.game.example"
+    require_cookies: false
+    headers:
+      Host: "tw.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    master_aes_key_hex: "0123456789abcdef0123456789abcdef"
+    master_aes_iv_hex: "fedcba9876543210fedcba9876543210"
+    account_dir: "/runtime/accounts/tw"
+    version_path: "/runtime/versions/tw.json"
+    nuverse_master_data_url: "https://tw.cdn.example"
+    nuverse_schema_bundle_path: "/runtime/schema.json"
+    enable_master_updater: false
+    local_priority: 10
+    upstreams:
+      - url: "http://100.64.0.9:9999"
+        token: "internal-token"
+        priority: 0
+        name: "primary"
+    account_sync:
+      receive: true
+  kr:
+    enabled: true
+    api_url: "https://kr.game.example"
+    require_cookies: false
+    headers:
+      Host: "kr.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    master_aes_key_hex: "0123456789abcdef0123456789abcdef"
+    master_aes_iv_hex: "fedcba9876543210fedcba9876543210"
+    account_dir: "/runtime/accounts/kr"
+    version_path: "/runtime/versions/kr.json"
+    nuverse_master_data_url: "https://kr.cdn.example"
+    nuverse_schema_bundle_path: "/runtime/schema.json"
+    enable_master_updater: false
+    local_priority: 10
+    upstreams:
+      - url: "http://100.64.0.9:9999"
+        token: "internal-token"
+        priority: 0
+        name: "primary"
+    account_sync:
+      receive: true
+  cn:
+    enabled: true
+    api_url: "https://cn.game.example"
+    require_cookies: false
+    headers:
+      Host: "cn.game.example"
+    aes_key_hex: "00112233445566778899aabbccddeeff"
+    aes_iv_hex: "ffeeddccbbaa99887766554433221100"
+    account_dir: "/runtime/accounts/cn"
+    version_path: "/runtime/versions/cn.json"
+    nuverse_master_data_url: "https://cn.cdn.example"
+    nuverse_schema_bundle_path: "/runtime/schema.json"
+    enable_master_updater: false
+    local_priority: 10
+    upstreams:
+      - url: "http://100.64.0.9:9999"
+        token: "internal-token"
+        priority: 0
+        name: "primary"
+    account_sync:
+      receive: true

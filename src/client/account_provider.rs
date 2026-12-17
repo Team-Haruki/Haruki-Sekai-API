@@ -24,18 +24,53 @@ pub(super) struct AccountProvider {
     group: String,
 }
 
+/// The provider's project token: from the environment variable `token_env`
+/// names (as before `token_file` existed), else from `token_file`.
+fn project_token(
+    region: ServerRegion,
+    config: &ExternalAccountProviderConfig,
+) -> Result<String, AppError> {
+    let region = region.as_str().to_uppercase();
+    match (
+        config.token_env.is_empty(),
+        config.token_file.trim().is_empty(),
+    ) {
+        (false, false) => Err(AppError::Internal(format!(
+            "{region} Provider project token: set only one of token_env and token_file"
+        ))),
+        (false, true) => std::env::var(&config.token_env).map_err(|_| {
+            AppError::Internal(format!(
+                "{region} Provider project token environment variable {} is unavailable",
+                config.token_env
+            ))
+        }),
+        (true, false) => {
+            let path = config.token_file.trim();
+            let token = std::fs::read_to_string(path).map_err(|e| {
+                AppError::Internal(format!(
+                    "{region} Provider project token file {path} is unreadable: {e}"
+                ))
+            })?;
+            let token = token.trim_end_matches(['\n', '\r']);
+            if token.is_empty() {
+                return Err(AppError::Internal(format!(
+                    "{region} Provider project token file {path} is empty"
+                )));
+            }
+            Ok(token.to_string())
+        }
+        (true, true) => Err(AppError::Internal(format!(
+            "{region} Provider project token: set token_env or token_file"
+        ))),
+    }
+}
+
 impl AccountProvider {
     pub(super) fn new(
         region: ServerRegion,
         config: &ExternalAccountProviderConfig,
     ) -> Result<Self, AppError> {
-        let token = std::env::var(&config.token_env).map_err(|_| {
-            AppError::Internal(format!(
-                "{} Provider project token environment variable {} is unavailable",
-                region.as_str().to_uppercase(),
-                config.token_env
-            ))
-        })?;
+        let token = project_token(region, config)?;
         Self::with_token(region, config, &token)
     }
 
@@ -232,5 +267,66 @@ impl ProviderAccountState {
 
     pub(super) fn defer_login(&mut self) {
         self.retry_after = Some(Instant::now() + POLL_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(token_env: &str, token_file: &str) -> ExternalAccountProviderConfig {
+        ExternalAccountProviderConfig {
+            base_url: "http://provider.example".into(),
+            group: "sekai-api".into(),
+            token_env: token_env.into(),
+            token_file: token_file.into(),
+            account_keys: vec!["key".into()],
+        }
+    }
+
+    #[test]
+    fn the_project_token_comes_from_token_env_or_token_file() {
+        let region = ServerRegion::Cn;
+        let dir =
+            std::env::temp_dir().join(format!("haruki_provider_token_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, "file-token\n").unwrap();
+        let file = file.to_str().unwrap();
+        assert_eq!(
+            project_token(region, &provider("", file)).unwrap(),
+            "file-token"
+        );
+
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "\r\n").unwrap();
+        let error = project_token(region, &provider("", empty.to_str().unwrap()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is empty"), "{error}");
+        let error = project_token(region, &provider("", "/nonexistent/token"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is unreadable"), "{error}");
+        let error = project_token(region, &provider("HARUKI_TEST_UNSET_PROVIDER_TOKEN", file))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("set only one of token_env and token_file"),
+            "{error}"
+        );
+        let error = project_token(region, &provider("", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("set token_env or token_file"), "{error}");
+        // token_env alone keeps its old behaviour.
+        let error = project_token(region, &provider("HARUKI_TEST_UNSET_PROVIDER_TOKEN", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("environment variable HARUKI_TEST_UNSET_PROVIDER_TOKEN is unavailable"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

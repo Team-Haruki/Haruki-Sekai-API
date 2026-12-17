@@ -1,3 +1,14 @@
+# Startup checks (docs/configuration.md): every binary logs each config problem
+# (contradictory, unusable or silently ignored settings, e.g. a standby that also
+# runs the master producer, an invalid cron, a pg blob store without a DSN) as a
+# warning and starts as before. strict_config: true refuses to start instead.
+# Keys no setting reads (typos, removed keys) are always only warned about.
+strict_config: false
+
+# Secrets: every token, password, AES key, DSN and credential-carrying URL `X`
+# below may instead be given as `X_env: "<ENV VAR NAME>"` or `X_file: "<path>"`
+# (trailing line breaks dropped). Set only one of the three; an unset or empty
+# variable or an unreadable or empty file stops the start.
 proxy: ""
 jp_sekai_cookie_url: ""
 
@@ -21,7 +32,11 @@ backend:
   host: "0.0.0.0"
   port: 9999
   log_level: "INFO" # default filter for this crate's logs (console); RUST_LOG wins when set
-  sekai_user_jwt_signing_key: ""
+  # Signing key of the x-haruki-sekai-token JWTs. With `database` enabled this
+  # turns authentication on; with only one of the two the API runs open (a
+  # startup warning). Read here from the environment: export the variable, or
+  # write the key inline as sekai_user_jwt_signing_key: "...".
+  sekai_user_jwt_signing_key_env: "HARUKI_SEKAI_JWT_SIGNING_KEY"
   # Shared secret other Haruki nodes must present (Authorization: Bearer ...)
   # to call this node's /internal/* endpoints. Grants every capability (legacy).
   # With it and internal_tokens empty the endpoints are disabled entirely (404).
@@ -159,6 +174,12 @@ asset_updater_servers:
 
 servers:
   jp:
+    # Optional role declarations (docs/configuration.md). The settings below
+    # decide what the node does; a declared role is checked against them at
+    # startup (a mismatch is a config problem) and the startup log shows each
+    # region's roles, declared or inferred.
+    # serve: account   # account | standby | router_only | none
+    # master: owner    # owner | syncer | remote_producer | none
     enabled: false
     api_url: ""
     require_cookies: true
@@ -225,7 +246,7 @@ servers:
     #   kind: external
     #   base_url: "http://<provider-tailnet-host>:8088"
     #   group: "sekai-api"
-    #   token_env: "NUVERSE_PROVIDER_PROJECT_TOKEN"
+    #   token_env: "NUVERSE_PROVIDER_PROJECT_TOKEN" # or token_file: "/run/secrets/provider-token"
     #   account_keys: ["tw-account-key"]
     master_dir: ""
     version_path: ""
