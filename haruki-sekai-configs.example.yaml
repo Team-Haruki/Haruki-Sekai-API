@@ -102,8 +102,10 @@ auth:
     required_scopes: [] # every token must carry all of these (scp list or scope string)
     # A scope per region, {region} = jp/en/tw/kr/cn; empty: a token with the
     # required scopes may call every region. At least one of audience,
-    # required_scopes and region_scope_template must be set.
+    # required_scopes, region_scope_template and allowed_client_ids must be set.
     region_scope_template: "" # e.g. "sekai:{region}"
+    allowed_client_ids: [] # accepted client_id values; empty: any client of the issuer
+    # ID tokens are always refused (a token needs client_id and no nonce/at_hash/c_hash).
     # algorithms: ["RS256", "ES256"] # asymmetric only (RS*, PS*, ES256, ES384)
     # Last fetched key set, loaded at startup: a restart while the portal is
     # down keeps accepting tokens. "" disables the disk cache.

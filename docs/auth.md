@@ -11,7 +11,7 @@ The code is `src/auth.rs` and `src/auth/`; the config is resolved by `Config::au
 | Scheme | Header | Checked against | Switch |
 |---|---|---|---|
 | simple JWT | `x-haruki-sekai-token: <jwt>` | HS256 with `backend.sekai_user_jwt_signing_key`; `uid` / `credential` must match a `sekai_users` row granted the server in `sekai_user_servers` | `auth.simple_jwt.enabled` |
-| Hydra OAuth2 | `Authorization: Bearer <jwt>` | the issuer's signing keys (JWKS), locally; `iss`, `exp`, `nbf`, `aud`, scopes | `auth.hydra.enabled` |
+| Hydra OAuth2 | `Authorization: Bearer <jwt>` | the issuer's signing keys (JWKS), locally; `iss`, `exp`, `nbf`, `aud`, access token (never an ID token), client, scopes | `auth.hydra.enabled` |
 
 Each scheme is switched on its own. Both on, a request is checked by the scheme of the header it
 sends:
@@ -30,10 +30,11 @@ Refusals use the API's error body, `{"result":"failed","status":<code>,"message"
 |---|---|---|
 | 401 | `Missing token` | no header of an enabled scheme |
 | 401 | `Invalid token header` | the header is not text |
-| 401 | `Invalid token: <reason>` | bad signature, malformed, expired, wrong `iss` / `aud`, unknown key id, ... |
+| 401 | `Invalid token: <reason>` | bad signature, malformed, expired, wrong `iss` / `aud`, unknown key id, an ID token or no `client_id` (Hydra), ... |
 | 401 | `Invalid token payload`, `User not found`, `Invalid credential` | simple JWT, as before |
 | 403 | `Not authorized for this server` | simple JWT: no grant for the server; Hydra: no region scope |
 | 403 | `Insufficient scope` | Hydra: a required scope is missing |
+| 403 | `Client not allowed` | Hydra: `allowed_client_ids` is set and does not name the token's `client_id` |
 | 500 | `Database error` | simple JWT: the users database cannot answer (fail-closed) |
 | 503 | `Token signing keys unavailable` | Hydra: no signing key has ever been loaded (no fetch worked, no disk cache) |
 
@@ -62,6 +63,7 @@ auth:
     audience: ["sekai-api"]              # one must be in aud; empty: aud not checked
     required_scopes: ["sekai"]           # all of them, in scp (list) or scope (string)
     region_scope_template: "sekai:{region}"  # empty: every region
+    allowed_client_ids: []               # accepted client_id values; empty: any client
     algorithms: ["RS256", "ES256"]       # asymmetric only
     jwks_cache_path: "Data/auth/hydra_jwks.json"  # "": no disk cache
     jwks_refresh_secs: 300
@@ -89,7 +91,8 @@ listener is bound or account logs in (it must never quietly run the API open):
 - `simple_jwt.enabled: true` with an empty signing key, `database.enabled: false` or an empty
   `database.dsn`
 - `hydra.enabled: true` with an empty or non-http(s) `issuer` or `jwks_url`; none of `audience`,
-  `required_scopes` and `region_scope_template` (every token the issuer signs, for any client,
+  `required_scopes`,
+  `region_scope_template` and `allowed_client_ids` (every token the issuer signs, for any client,
   would pass); a `region_scope_template` without `{region}`; an empty or unknown `algorithms`
   entry (HMAC and `none` are never accepted); a zero interval or timeout
 
@@ -113,16 +116,32 @@ keeps its startup warnings (`Config problem: ...`, [configuration.md](configurat
 Hydra must issue JWT access tokens (`strategies.access_token: jwt`); opaque tokens would need an
 introspection call per request and are not supported. A token is accepted when:
 
-1. its header `alg` is in `algorithms` and its `kid` names a key in the issuer's JWKS (a key whose
+1. its header `typ`, when present, is an access token's: `JWT` (Hydra) or `at+jwt` (RFC 9068),
+   case-insensitive, with or without `application/`;
+2. its header `alg` is in `algorithms` and its `kid` names a key in the issuer's JWKS (a key whose
    JWK names an `alg` must be used with exactly that one);
-2. the signature verifies;
-3. `iss` equals `issuer`, `exp` is present and not past, `nbf` (if any) is not in the future (60 s
+3. the signature verifies;
+4. `iss` equals `issuer`, `exp` is present and not past, `nbf` (if any) is not in the future (60 s
    leeway each);
-4. with `audience` set, `aud` is present and names one of them;
-5. every `required_scopes` entry is in `scp` (Hydra's list) or `scope` (RFC 9068 string);
-6. with `region_scope_template`, the template with `{region}` replaced by the called region
-   (`jp`, `en`, `tw`, `kr`, `cn`) is among the scopes. Without it, a token that passes 1 to 5 may
+5. with `audience` set, `aud` is present and names one of them;
+6. it is an access token, not an OpenID Connect ID token (below): it has a non-empty `client_id`
+   and none of `nonce`, `at_hash`, `c_hash`;
+7. with `allowed_client_ids` set, its `client_id` is one of them (else `403 Client not allowed`);
+8. every `required_scopes` entry is in `scp` (Hydra's list) or `scope` (RFC 9068 string);
+9. with `region_scope_template`, the template with `{region}` replaced by the called region
+   (`jp`, `en`, `tw`, `kr`, `cn`) is among the scopes. Without it, a token that passes 1 to 8 may
    call every region.
+
+### ID tokens are never accepted
+
+The portal signs its OpenID Connect ID tokens with the same keys as its access tokens, and an ID
+token's `aud` is the client id. With `audience` set to a client id (or not checked) an ID token
+would otherwise pass. Rule 6 refuses it whatever `audience` and `issuer` say: Hydra's access
+tokens always carry `client_id` (an ID token names its client only in `aud`) and never `nonce`,
+`at_hash` or `c_hash`. The refusal is `401 Invalid token: an ID token is not an access token`
+(or `... no client_id (not an access token)`); a `typ` such as `id_token+jwt` is `401 Invalid
+token: token type "..." is not an access token`. `auth_time`, `acr` and `amr` are allowed (RFC
+9068 access tokens may carry them).
 
 ### Signing keys
 

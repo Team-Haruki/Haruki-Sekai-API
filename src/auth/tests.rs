@@ -124,6 +124,7 @@ fn settings(jwks_url: String) -> HydraSettings {
         audience: vec![AUDIENCE.to_string()],
         required_scopes: Vec::new(),
         region_scope_template: None,
+        allowed_client_ids: Vec::new(),
         algorithms: vec![Algorithm::RS256, Algorithm::ES256],
         jwks_cache_path: None,
         jwks_refresh_interval: Duration::from_secs(3600),
@@ -321,6 +322,149 @@ async fn required_and_region_scopes() {
         id(check(&hydra_any, &token(serde_json::json!([])), "jp").await),
         refused(StatusCode::FORBIDDEN, "Insufficient scope")
     );
+}
+
+/// The claims of an OpenID Connect ID token Hydra issues to `bot-client`
+/// alongside an access token: `aud` is the client id, no `client_id`, no
+/// scopes, `at_hash` / `nonce` / `auth_time` / `sid`.
+fn id_token_claims(changes: serde_json::Value) -> serde_json::Value {
+    let mut claims = serde_json::json!({
+        "iss": ISSUER,
+        "sub": "portal-user",
+        "aud": ["bot-client"],
+        "exp": now() + 600,
+        "iat": now(),
+        "auth_time": now(),
+        "rat": now(),
+        "at_hash": "q0XjzDYqoZ9Ifw8dP6bLGw",
+        "nonce": "n-0S6_WzA2Mj",
+        "sid": "3f5d1f3a-6a5b-4d7c-9a77-2a0c7d1e5f10",
+        "jti": "d3b0f1c4",
+    });
+    for (key, value) in changes.as_object().unwrap() {
+        if value.is_null() {
+            claims.as_object_mut().unwrap().remove(key);
+        } else {
+            claims[key] = value.clone();
+        }
+    }
+    claims
+}
+
+// An ID token is signed with the issuer's keys too. With the audience set
+// to a client id (or not checked) it would pass every other check, so it
+// is refused on its own shape, whatever audience and issuer are configured.
+#[tokio::test]
+async fn id_tokens_are_never_access_tokens() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let mut client_audience = settings(issuer.jwks_url());
+    client_audience.audience = vec!["bot-client".to_string()];
+    let mut no_audience = settings(issuer.jwks_url());
+    no_audience.audience = Vec::new();
+    no_audience.required_scopes = Vec::new();
+    let key = rsa_a();
+    for settings in [client_audience, no_audience] {
+        let hydra = hydra(settings).await;
+        // The access token of the same client passes.
+        let access = key.sign(&claims(serde_json::json!({"aud": ["bot-client"]})));
+        assert!(check(&hydra, &access, "jp").await.is_ok());
+        for (changes, message) in [
+            (
+                serde_json::json!({}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            (
+                serde_json::json!({"nonce": null}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            (
+                serde_json::json!({"nonce": null, "at_hash": null, "c_hash": "x"}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            // Even with the client's id copied in.
+            (
+                serde_json::json!({"client_id": "bot-client"}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            // Without the hash claims: no client_id is enough.
+            (
+                serde_json::json!({"nonce": null, "at_hash": null}),
+                "Invalid token: no client_id (not an access token)",
+            ),
+        ] {
+            let token = key.sign(&id_token_claims(changes.clone()));
+            assert_eq!(
+                id(check(&hydra, &token, "jp").await),
+                refused(StatusCode::UNAUTHORIZED, message),
+                "{changes}"
+            );
+        }
+        // An access token with an empty client_id is refused as well.
+        let token = key.sign(&claims(
+            serde_json::json!({"aud": ["bot-client"], "client_id": ""}),
+        ));
+        assert_eq!(
+            id(check(&hydra, &token, "jp").await),
+            refused(
+                StatusCode::UNAUTHORIZED,
+                "Invalid token: no client_id (not an access token)"
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_header_type_must_be_an_access_token_type() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let hydra = hydra(settings(issuer.jwks_url())).await;
+    let key = rsa_a();
+    let good = claims(serde_json::json!({}));
+    for typ in [
+        None,
+        Some("JWT"),
+        Some("jwt"),
+        Some("at+jwt"),
+        Some("AT+JWT"),
+        Some("application/at+jwt"),
+    ] {
+        assert!(
+            check(&hydra, &key.sign_typed(typ, &good), "jp")
+                .await
+                .is_ok(),
+            "{typ:?}"
+        );
+    }
+    for typ in ["id_token+jwt", "logout+jwt", "JOSE", "application/jwt+x"] {
+        assert_eq!(
+            id(check(&hydra, &key.sign_typed(Some(typ), &good), "jp").await),
+            refused(
+                StatusCode::UNAUTHORIZED,
+                &format!("Invalid token: token type {typ:?} is not an access token")
+            ),
+            "{typ}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn allowed_client_ids_are_enforced() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let mut allowed = settings(issuer.jwks_url());
+    allowed.allowed_client_ids = vec!["bot-client".to_string(), "cloud".to_string()];
+    let hydra = hydra(allowed).await;
+    let key = rsa_a();
+    for client in ["bot-client", "cloud"] {
+        let token = key.sign(&claims(serde_json::json!({"client_id": client})));
+        assert!(check(&hydra, &token, "jp").await.is_ok(), "{client}");
+    }
+    let other = key.sign(&claims(serde_json::json!({"client_id": "someone-else"})));
+    assert_eq!(
+        id(check(&hydra, &other, "jp").await),
+        refused(StatusCode::FORBIDDEN, "Client not allowed")
+    );
+    // Without the list any client of the issuer passes.
+    let open = self::hydra(settings(issuer.jwks_url())).await;
+    assert!(check(&open, &other, "jp").await.is_ok());
 }
 
 // --- The signing keys --------------------------------------------------------

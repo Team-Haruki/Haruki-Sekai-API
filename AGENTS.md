@@ -709,7 +709,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `api::middleware` router tests pin them); `exp` is checked only when present and non-null. The
   users database stays fail-closed (unreachable at startup: no start; later: 500)
 - Hydra: `iss` exact, `exp` required, `aud` required when `audience` is set, scopes from `scp`
-  or `scope`. JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
+  or `scope`. Never accept an OIDC ID token as an access token, whatever `audience` / `issuer`
+  say: a non-empty `client_id` is required, `nonce` / `at_hash` / `c_hash` refuse, a header
+  `typ` other than `JWT` / `at+jwt` refuses; `allowed_client_ids` (when set) is enforced (403). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
   at most once per `jwks_min_refresh_secs` (single flight); the disk cache is loaded before the
   first fetch and a failed startup fetch is never fatal. Only asymmetric algorithms
 - `AppState::auth` is built in `main` (`Auth::from_settings`); `AppState::jwt_secret` is kept for

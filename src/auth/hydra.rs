@@ -1,7 +1,9 @@
 //! Hydra OAuth2: `Authorization: Bearer <JWT access token>` validated
 //! locally against the issuer's signing keys ([`JwksStore`]): signature
 //! (RS/PS/ES, as configured), `iss`, `exp` (required), `nbf`, `aud` (when
-//! configured), the required scopes and the per-region scope.
+//! configured), that it is an access token and not an ID token
+//! ([`HydraClaims::id_token_reason`]), the allowed clients, the required
+//! scopes and the per-region scope.
 
 use std::sync::Arc;
 
@@ -29,6 +31,27 @@ struct HydraClaims {
     /// RFC 9068 `scope`: space-separated.
     #[serde(default)]
     scope: Option<ScopeClaim>,
+    /// OpenID Connect ID-token claims: an access token never has them.
+    #[serde(default)]
+    nonce: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    at_hash: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    c_hash: Option<serde::de::IgnoredAny>,
+}
+
+/// The header `typ` values of a JWT access token: Hydra's `JWT` and RFC
+/// 9068's `at+jwt` (compared case-insensitively, with or without the
+/// `application/` prefix). Absent is accepted too.
+const ACCESS_TOKEN_TYPES: [&str; 2] = ["jwt", "at+jwt"];
+
+/// Why a token header's `typ` is not an access token's, if it is not.
+fn token_type_reason(typ: Option<&str>) -> Option<String> {
+    let typ = typ?;
+    let lower = typ.to_ascii_lowercase();
+    let bare = lower.strip_prefix("application/").unwrap_or(&lower);
+    (!ACCESS_TOKEN_TYPES.contains(&bare))
+        .then(|| format!("token type {typ:?} is not an access token"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +71,21 @@ impl ScopeClaim {
 }
 
 impl HydraClaims {
+    /// Why this is not an access token, if it is not. An OpenID Connect ID
+    /// token is signed with the same keys and, when the audience equals a
+    /// client id, would pass every other check: it never carries
+    /// `client_id` (Hydra puts the client in `aud`) and may carry `nonce`,
+    /// `at_hash` or `c_hash`, which an access token never has.
+    fn id_token_reason(&self) -> Option<&'static str> {
+        if self.nonce.is_some() || self.at_hash.is_some() || self.c_hash.is_some() {
+            return Some("an ID token is not an access token");
+        }
+        if self.client_id.as_deref().is_none_or(str::is_empty) {
+            return Some("no client_id (not an access token)");
+        }
+        None
+    }
+
     fn has_scope(&self, wanted: &str) -> bool {
         [&self.scp, &self.scope]
             .into_iter()
@@ -108,6 +146,9 @@ impl HydraAuthenticator {
             auth_failure(StatusCode::UNAUTHORIZED, format!("Invalid token: {reason}"))
         };
         let header = decode_header(token).map_err(|e| invalid(e.to_string()))?;
+        if let Some(reason) = token_type_reason(header.typ.as_deref()) {
+            return Err(invalid(reason));
+        }
         if !self.settings.algorithms.contains(&header.alg) {
             return Err(invalid(format!("algorithm {:?} not accepted", header.alg)));
         }
@@ -150,6 +191,23 @@ impl HydraAuthenticator {
         let claims = decode::<HydraClaims>(token, &key.key, &validation)
             .map_err(|e| invalid(e.to_string()))?
             .claims;
+        if let Some(reason) = claims.id_token_reason() {
+            return Err(invalid(reason.to_string()));
+        }
+        let client_id = claims.client_id.as_deref().unwrap_or_default();
+        if !self.settings.allowed_client_ids.is_empty()
+            && !self
+                .settings
+                .allowed_client_ids
+                .iter()
+                .any(|allowed| allowed == client_id)
+        {
+            tracing::warn!(
+                "Hydra token of the client {} refused: not allowed",
+                client_id
+            );
+            return Err(auth_failure(StatusCode::FORBIDDEN, "Client not allowed"));
+        }
         if let Some(missing) = self
             .settings
             .required_scopes
