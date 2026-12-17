@@ -288,7 +288,14 @@ tools/
                              - schema_info_generated.json (table→column mapping)
                              - ent_schemas/generated/*.go (EntGo schemas with table name annotations)
   nuverse_schema_generator/ – C# (Mono.Cecil) tool that reads Assembly-CSharp.dll from an
-                             Il2Cpp DummyDll dump and emits Data/structures/nuverse_schema_bundle.json
+                             Il2Cpp DummyDll dump and writes a bundle set
+                             (Data/structures/<game-version>/nuverse_schema_bundle.json +
+                             manifest.json); every path is an argument; master-key collisions
+                             are decided only by master_key_decisions.json; unresolved refs
+                             are reported (--resolve-nested-refs fixes nested-type refs)
+  test_nuverse_bundles.py  – Checks the committed bundle sets (manifest digests, versions) and
+                             that master_key_decisions.json reproduces every committed
+                             bundle's collision winners
 docs/
   configuration.md         – Config loading, unknown keys, secret indirection, region roles,
                              startup checks and strict_config
