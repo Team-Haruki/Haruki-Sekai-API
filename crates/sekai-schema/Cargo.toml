@@ -1,0 +1,13 @@
+[package]
+name = "sekai-schema"
+version = "0.0.0"
+publish = false
+# Spelled out instead of inherited from the workspace: tools/schemagen, a
+# separate Cargo project, depends on this crate by path.
+edition = "2021"
+authors = ["Haruki Dev Team"]
+rust-version = "1.94"
+description = "Master table naming shared by the schema generator (tools/schemagen) and the ingest"
+
+# No dependencies: the generator builds it with its own lock file.
+[dependencies]

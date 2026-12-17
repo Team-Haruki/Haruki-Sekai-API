@@ -91,13 +91,10 @@ impl MasterSchema {
                 (col_map, table.unique_keys.clone().unwrap_or_default()),
             );
 
-            let no_underscores = table.name.replace("_", "");
-            file_to_table.insert(no_underscores.clone(), table.name.clone());
-            if table.name.ends_with('s') {
-                file_to_table.insert(
-                    table.name[..table.name.len() - 1].replace("_", ""),
-                    table.name.clone(), // Fallback rule handling Go pluralizations
-                );
+            // The plural rule shared with the generator (`sekai_schema::naming`):
+            // the name and, for a name ending in `s`, its singular.
+            for key in sekai_schema::naming::table_lookup_keys(&table.name) {
+                file_to_table.insert(key, table.name.clone());
             }
         }
 
@@ -108,30 +105,14 @@ impl MasterSchema {
         })
     }
 
+    /// Table a master file stem maps to: the stem (lowercase, no
+    /// underscores), else its plural forms `+s`, `+es`, `y`->`ies`
+    /// (`sekai_schema::naming::resolve_stem`, the generator's rule).
     pub fn resolve_table_name(&self, file_name_without_ext: &str) -> Option<String> {
-        let normalized = file_name_without_ext.to_lowercase().replace("_", "");
-
-        if let Some(tbl) = self.file_to_table.get(&normalized) {
-            return Some(tbl.clone());
-        }
-        let mut with_s = normalized.clone();
-        with_s.push('s');
-        if let Some(tbl) = self.file_to_table.get(&with_s) {
-            return Some(tbl.clone());
-        }
-        let mut with_es = normalized.clone();
-        with_es.push_str("es");
-        if let Some(tbl) = self.file_to_table.get(&with_es) {
-            return Some(tbl.clone());
-        }
-        // The generator pluralizes a singular `…y` alias to `…ies`
-        // (`streamingLiveCategory` -> `streaminglivecategories`).
-        if let Some(stem) = normalized.strip_suffix('y') {
-            if let Some(tbl) = self.file_to_table.get(&format!("{stem}ies")) {
-                return Some(tbl.clone());
-            }
-        }
-        None
+        sekai_schema::naming::resolve_stem(file_name_without_ext, |key| {
+            self.file_to_table.get(key).map(String::as_str)
+        })
+        .map(str::to_string)
     }
 
     /// Column -> type map and unique keys of `table`.
@@ -1721,6 +1702,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The stem resolution before the plural rule moved to `sekai_schema`
+    /// (verbatim, as the oracle): the shared rule gives the same table for
+    /// every real stem of every region, every table name, every singular a
+    /// table registers, and their underscore/case variants.
+    #[test]
+    fn shared_plural_rule_resolves_every_current_stem_as_before() {
+        struct Oracle(HashMap<String, String>);
+        impl Oracle {
+            #[allow(clippy::manual_strip)] // verbatim
+            fn new(tables: &[&str]) -> Self {
+                let mut file_to_table = HashMap::new();
+                for name in tables {
+                    let no_underscores = name.replace("_", "");
+                    file_to_table.insert(no_underscores.clone(), name.to_string());
+                    if name.ends_with('s') {
+                        file_to_table
+                            .insert(name[..name.len() - 1].replace("_", ""), name.to_string());
+                    }
+                }
+                Self(file_to_table)
+            }
+            fn resolve(&self, file_name_without_ext: &str) -> Option<String> {
+                let normalized = file_name_without_ext.to_lowercase().replace("_", "");
+                if let Some(tbl) = self.0.get(&normalized) {
+                    return Some(tbl.clone());
+                }
+                let mut with_s = normalized.clone();
+                with_s.push('s');
+                if let Some(tbl) = self.0.get(&with_s) {
+                    return Some(tbl.clone());
+                }
+                let mut with_es = normalized.clone();
+                with_es.push_str("es");
+                if let Some(tbl) = self.0.get(&with_es) {
+                    return Some(tbl.clone());
+                }
+                if let Some(stem) = normalized.strip_suffix('y') {
+                    if let Some(tbl) = self.0.get(&format!("{stem}ies")) {
+                        return Some(tbl.clone());
+                    }
+                }
+                None
+            }
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            files: std::collections::BTreeMap<String, String>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("testdata/master_file_stems.json")).unwrap();
+        let schema =
+            MasterSchema::parse(&std::fs::read_to_string("schema_info.json").unwrap()).unwrap();
+        let tables: Vec<&str> = schema.table_names().collect();
+        let oracle = Oracle::new(&tables);
+        let mut stems: Vec<String> = fixture.files.keys().cloned().collect();
+        for table in &tables {
+            stems.push(table.to_string());
+            stems.extend(table.strip_suffix('s').map(str::to_string));
+            stems.extend(table.strip_suffix("ies").map(|s| format!("{s}y")));
+            stems.extend(table.strip_suffix("es").map(str::to_string));
+        }
+        stems.extend(
+            [
+                "streamingLiveCategory",
+                "mysekaiStaminaRecovery",
+                "mysekaiColorfulPass",
+                "compactCostume3ds",
+                "characterProfiles",
+                "",
+                "s",
+                "y",
+            ]
+            .map(str::to_string),
+        );
+        let variants: Vec<String> = stems
+            .iter()
+            .flat_map(|s| {
+                [
+                    s.clone(),
+                    s.to_uppercase(),
+                    format!("_{s}"),
+                    s.replace('s', "s_"),
+                ]
+            })
+            .collect();
+        let mut mapped = 0;
+        for stem in &variants {
+            let expected = oracle.resolve(stem);
+            mapped += usize::from(expected.is_some());
+            assert_eq!(schema.resolve_table_name(stem), expected, "{stem:?}");
+        }
+        assert!(mapped > tables.len(), "only {mapped} stems mapped");
     }
 
     #[tokio::test]
