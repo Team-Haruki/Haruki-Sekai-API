@@ -1,0 +1,264 @@
+//! Authentication of the public API's callers (`docs/auth.md`).
+//!
+//! Two [`Authenticator`]s, each switched on its own (`auth` config section,
+//! resolved by `Config::auth_settings`):
+//!
+//! - [`SimpleJwtAuthenticator`]: `x-haruki-sekai-token`, HS256, per-server
+//!   grants in the users database, Redis cache (`simple_jwt`)
+//! - [`HydraAuthenticator`]: `Authorization: Bearer`, JWT access tokens of
+//!   an OAuth2 server checked against its JWKS (`hydra`, `jwks`)
+//!
+//! [`Auth`] picks the scheme by header and never tries a presented token
+//! against the other scheme. Both off is open mode: every authenticated
+//! route is public, deliberately (a loud startup warning and `/health`
+//! `auth.mode: "open"` say so).
+
+use std::sync::Arc;
+
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use futures::future::BoxFuture;
+use serde::Serialize;
+
+pub mod hydra;
+pub mod jwks;
+pub mod simple_jwt;
+#[cfg(test)]
+pub(crate) mod test_keys;
+#[cfg(test)]
+mod tests;
+
+pub use hydra::HydraAuthenticator;
+pub use simple_jwt::{Claims, SimpleJwtAuthenticator};
+
+/// A refused request: the status and the `message` of the error body.
+pub type AuthFailure = (StatusCode, String);
+
+pub(crate) fn auth_failure(status: StatusCode, message: impl Into<String>) -> AuthFailure {
+    (status, message.into())
+}
+
+/// The caller of an authenticated request (a request extension,
+/// `Option<AuthUser>`: `None` in open mode).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct AuthUser {
+    /// Simple JWT: the `uid`. Hydra: the token's `sub` (else `client_id`).
+    pub id: String,
+    /// Simple JWT: the `credential`. Empty for a Hydra token.
+    pub credential: String,
+}
+
+/// The two schemes and the header each one reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthScheme {
+    SimpleJwt,
+    Hydra,
+}
+
+impl AuthScheme {
+    pub fn header(self) -> &'static str {
+        match self {
+            AuthScheme::SimpleJwt => simple_jwt::HEADER,
+            AuthScheme::Hydra => "authorization",
+        }
+    }
+}
+
+/// One way of checking a presented token for a server.
+pub trait Authenticator: Send + Sync {
+    fn scheme(&self) -> AuthScheme;
+
+    /// Check `token` (the header value, without any `Bearer ` prefix) for
+    /// `server` (the lower-case path segment after `/api` or `/image`).
+    fn authenticate<'a>(
+        &'a self,
+        token: &'a str,
+        server: &'a str,
+    ) -> BoxFuture<'a, Result<AuthUser, AuthFailure>>;
+}
+
+/// The public API's authentication: the schemes that are on. The default
+/// (and [`Auth::open`]) is open mode.
+#[derive(Default)]
+pub struct Auth {
+    simple_jwt: Option<Arc<SimpleJwtAuthenticator>>,
+    hydra: Option<Arc<HydraAuthenticator>>,
+}
+
+impl Auth {
+    /// Open mode: no scheme, every authenticated route is public.
+    pub fn open() -> Self {
+        Self::default()
+    }
+
+    pub fn new(
+        simple_jwt: Option<SimpleJwtAuthenticator>,
+        hydra: Option<HydraAuthenticator>,
+    ) -> Self {
+        Self {
+            simple_jwt: simple_jwt.map(Arc::new),
+            hydra: hydra.map(Arc::new),
+        }
+    }
+
+    /// The API's authentication from its resolved settings: simple JWT on
+    /// the users database `db` (required when simple JWT is on, as
+    /// `db::connect_dependencies` guarantees: `database.enabled`), Hydra
+    /// with its keys loaded (`HydraAuthenticator::start`: disk cache, one
+    /// bounded fetch, scheduled refreshes).
+    pub async fn from_settings(
+        settings: &crate::config::AuthSettings,
+        db: Option<&sea_orm::DatabaseConnection>,
+        redis: &crate::db::RedisSlot,
+    ) -> anyhow::Result<Self> {
+        let simple_jwt = match &settings.simple_jwt {
+            Some(simple) => {
+                let db = db.ok_or_else(|| {
+                    anyhow::anyhow!("simple JWT is enabled but the users database is not connected")
+                })?;
+                Some(SimpleJwtAuthenticator::new(
+                    simple.signing_key.clone(),
+                    db.clone(),
+                    redis.clone(),
+                ))
+            }
+            None => None,
+        };
+        let hydra = match &settings.hydra {
+            Some(hydra) => {
+                let hydra = HydraAuthenticator::new(hydra.clone())
+                    .map_err(|e| anyhow::anyhow!("Hydra JWKS client: {e}"))?;
+                hydra.start().await;
+                Some(hydra)
+            }
+            None => None,
+        };
+        Ok(Self::new(simple_jwt, hydra))
+    }
+
+    /// Neither scheme is on.
+    pub fn is_open(&self) -> bool {
+        self.simple_jwt.is_none() && self.hydra.is_none()
+    }
+
+    pub fn hydra(&self) -> Option<&Arc<HydraAuthenticator>> {
+        self.hydra.as_ref()
+    }
+
+    /// Authenticate a request to `path`. `Ok(None)` in open mode (no
+    /// header is even read). Dispatch: `x-haruki-sekai-token` goes to simple
+    /// JWT when it is on, else `Authorization` to Hydra when it is on; a
+    /// header of a scheme that is off is ignored, so with no usable header
+    /// the answer is 401 `Missing token`. A token a scheme refuses is never
+    /// tried against the other.
+    pub async fn authorize(
+        &self,
+        headers: &HeaderMap,
+        path: &str,
+    ) -> Result<Option<AuthUser>, AuthFailure> {
+        if self.is_open() {
+            return Ok(None);
+        }
+        let (authenticator, token): (&dyn Authenticator, &str) = match (
+            &self.simple_jwt,
+            headers.get(simple_jwt::HEADER),
+            &self.hydra,
+            headers.get(AUTHORIZATION),
+        ) {
+            (Some(simple), Some(value), _, _) => (simple.as_ref(), header_text(value)?),
+            (_, _, Some(hydra), Some(value)) => (hydra.as_ref(), bearer_token(value)?),
+            _ => return Err(auth_failure(StatusCode::UNAUTHORIZED, "Missing token")),
+        };
+        tracing::debug!("Extracting server from path: {}", path);
+        let server = extract_server_from_path(path);
+        tracing::debug!("Extracted server: {}", server);
+        authenticator.authenticate(token, &server).await.map(Some)
+    }
+
+    /// The `/health` `auth` field: present in open mode and when Hydra is
+    /// on, absent otherwise (a simple-JWT-only node's `/health` is
+    /// unchanged).
+    pub fn health(&self) -> Option<AuthHealth> {
+        if self.is_open() {
+            return Some(AuthHealth {
+                mode: "open",
+                hydra: None,
+            });
+        }
+        let hydra = self.hydra.as_ref()?.status();
+        Some(AuthHealth {
+            mode: "enforced",
+            hydra: Some(HydraHealth {
+                keys: hydra.keys,
+                source: hydra.source.as_str(),
+                last_refresh_at: hydra.last_refresh_at,
+                last_failure_at: hydra.last_failure_at,
+            }),
+        })
+    }
+}
+
+fn header_text(value: &axum::http::HeaderValue) -> Result<&str, AuthFailure> {
+    value
+        .to_str()
+        .map_err(|_| auth_failure(StatusCode::UNAUTHORIZED, "Invalid token header"))
+}
+
+/// The token of an `Authorization: Bearer <token>` header (scheme name
+/// case-insensitive).
+fn bearer_token(value: &axum::http::HeaderValue) -> Result<&str, AuthFailure> {
+    let text = header_text(value)?.trim();
+    match text.split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => {
+            let token = token.trim();
+            if token.is_empty() {
+                Err(auth_failure(StatusCode::UNAUTHORIZED, "Missing token"))
+            } else {
+                Ok(token)
+            }
+        }
+        _ => Err(auth_failure(
+            StatusCode::UNAUTHORIZED,
+            "Unsupported authorization scheme",
+        )),
+    }
+}
+
+/// The server a request is for: the segment after `/api` or `/image`
+/// (else the first one), lower-cased.
+pub fn extract_server_from_path(path: &str) -> String {
+    let mut parts = path.split('/').filter(|s| !s.is_empty());
+    let first = match parts.next() {
+        Some(part) => part,
+        None => return String::new(),
+    };
+    let server = if first.eq_ignore_ascii_case("api") || first.eq_ignore_ascii_case("image") {
+        parts.next().unwrap_or_default()
+    } else {
+        first
+    };
+    server.to_ascii_lowercase()
+}
+
+/// `/health` `auth`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AuthHealth {
+    /// `open` (no scheme on: every route public) or `enforced`.
+    pub mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hydra: Option<HydraHealth>,
+}
+
+/// The Hydra signing keys in use.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HydraHealth {
+    pub keys: usize,
+    /// `none`, `disk` (the cache, no fetch has worked since the start) or
+    /// `remote`.
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_refresh_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_failure_at: Option<u64>,
+}

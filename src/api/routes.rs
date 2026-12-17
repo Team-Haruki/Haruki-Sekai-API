@@ -56,6 +56,11 @@ pub struct HealthResponse {
     /// while one is pending, which also makes `status` `degraded`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub dependencies: BTreeMap<&'static str, &'static str>,
+    /// Public API auth (`crate::auth::Auth::health`): `{"mode":"open"}` when
+    /// no scheme is on, the Hydra signing keys when Hydra is on; absent on a
+    /// simple-JWT-only node. Informational: it does not change `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<crate::auth::AuthHealth>,
 }
 
 pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<HealthResponse> {
@@ -117,6 +122,7 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
         regions,
         routers,
         dependencies,
+        auth: state.auth.health(),
     })
 }
 
@@ -339,6 +345,7 @@ mod tests {
             master_db_pending: Default::default(),
             redis: Default::default(),
             jwt_secret: None,
+            auth: Default::default(),
             coalescer: Arc::new(RequestCoalescer::default()),
         })
     }
@@ -410,7 +417,17 @@ mod tests {
     // meaning, a router-only region does not degrade the node.
     #[tokio::test]
     async fn health_lists_router_targets_without_changing_status() {
-        let Json(empty) = health_check(State(empty_state())).await;
+        // A node with simple JWT on (every production API node).
+        let mut simple = Arc::try_unwrap(empty_state()).ok().unwrap();
+        simple.auth = Arc::new(crate::auth::Auth::new(
+            Some(crate::auth::SimpleJwtAuthenticator::new(
+                "key".to_string(),
+                crate::test_support::auth_db().await,
+                Default::default(),
+            )),
+            None,
+        ));
+        let Json(empty) = health_check(State(Arc::new(simple))).await;
         let json = serde_json::to_value(&empty).unwrap();
         let keys: Vec<&str> = json
             .as_object()
@@ -423,6 +440,13 @@ mod tests {
             ["status", "version", "uptime_secs"],
             "no new keys when empty"
         );
+        // Open mode (no auth scheme) adds `auth` and nothing else; `status`
+        // keeps its meaning.
+        let Json(open) = health_check(State(empty_state())).await;
+        let json = serde_json::to_value(&open).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["auth"], serde_json::json!({"mode": "open"}));
+        assert_eq!(json.as_object().unwrap().len(), 4);
 
         let mut state = Arc::try_unwrap(empty_state()).ok().unwrap();
         let upstreams = [crate::config::UpstreamConfig {

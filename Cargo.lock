@@ -1517,6 +1517,7 @@ version = "6.35.0"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "bytes",

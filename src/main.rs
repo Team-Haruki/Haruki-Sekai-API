@@ -53,6 +53,33 @@ async fn main() -> anyhow::Result<()> {
         "{}",
         haruki_sekai_api::api::internal::auth_summary(&config.backend)
     );
+    // An auth scheme that is enabled but cannot work stops the start
+    // (strict_config or not), before any login: it must never quietly run
+    // the public API open.
+    let auth_settings = match config.auth_settings() {
+        Ok(settings) => settings,
+        Err(problems) => {
+            for problem in &problems {
+                error!("Auth config problem: {}", problem);
+            }
+            error!(
+                "{} auth config problem(s): haruki-sekai-api does not start (docs/auth.md)",
+                problems.len()
+            );
+            std::process::exit(1);
+        }
+    };
+    if auth_settings.is_open() {
+        warn!("==================================================================");
+        warn!("{}", auth_settings.describe());
+        warn!(
+            "Enable auth.simple_jwt (users database + backend.sekai_user_jwt_signing_key) or \
+             auth.hydra before exposing this node; /health reports auth.mode \"open\""
+        );
+        warn!("==================================================================");
+    } else {
+        info!("{}", auth_settings.describe());
+    }
     // Both listen addresses are checked and bound before anything logs in:
     // a value the node cannot listen on (a typo, a taken port, a tailnet IP
     // that is not up yet) must fail the start before the login round, or a
@@ -66,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
-    let state = match init_app_state(config).await {
+    let state = match init_app_state(config, &auth_settings).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
             error!("Failed to initialize application: {}", e);
@@ -134,7 +161,10 @@ fn reserve_listeners(config: &Config) -> anyhow::Result<(Reserved, Option<Reserv
     Ok((public, internal))
 }
 
-async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
+async fn init_app_state(
+    config: Config,
+    auth_settings: &haruki_sekai_api::config::AuthSettings,
+) -> anyhow::Result<AppState> {
     let jp_cookie_url = nonempty_string(&config.jp_sekai_cookie_url);
     let proxy_opt = nonempty_string(&config.proxy);
     let http_client = SekaiClient::build_http_client(proxy_opt.as_deref())?;
@@ -158,6 +188,8 @@ async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
         master_db_pending,
     } = db::connect_dependencies(&config).await?;
     let jwt_secret = nonempty_string(&config.backend.sekai_user_jwt_signing_key);
+    let auth =
+        haruki_sekai_api::auth::Auth::from_settings(auth_settings, db.as_ref(), &redis).await?;
     // One version identity per region: a served region's is its client's.
     let version_states: HashMap<_, _> = config
         .servers
@@ -187,6 +219,7 @@ async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
         master_db_pending,
         redis,
         jwt_secret,
+        auth: Arc::new(auth),
         coalescer: Arc::new(haruki_sekai_api::RequestCoalescer::default()),
     })
 }
