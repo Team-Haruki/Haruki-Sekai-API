@@ -2,7 +2,7 @@
 
 Haruki Sekai API restores Nuverse compact msgpack payloads with committed schema assets.
 
-Versioned asset sets live in `Data/structures/6.0.0/` and `Data/structures/6.4.0/`. Each contains the runtime bundle, both AVSC files, and a SHA-256 manifest. The root-level files remain unchanged as legacy 6.0.0 compatibility copies. The 6.4.0 set comes from CN iOS metadata and is also used by the verified TW deployment; KR stays on 6.0.0 until its rollout is validated.
+Versioned asset sets live in `Data/structures/6.0.0/` and `Data/structures/6.4.0/`. Each contains the runtime bundle, both AVSC files, and a SHA-256 manifest (`manifest.json`: `gameVersion`, `sourceRegion`, `provenance`, `sha256` per file). The root-level files remain unchanged as legacy 6.0.0 compatibility copies (no manifest). The 6.4.0 set comes from CN iOS metadata and is used by TW, KR and CN.
 
 Runtime files live in [`Data/structures`](../Data/structures):
 
@@ -10,11 +10,55 @@ Runtime files live in [`Data/structures`](../Data/structures):
 - `master.avsc`: generated `Sekai.Master*` schemas
 - `suite.avsc`: generated `Sekai.SuiteUser` and `Sekai.User*` schemas
 
-For CN/TW 6.4.0, point `nuverse_schema_bundle_path` at:
+## Choosing the bundle
+
+`servers.<region>.nuverse_schema_bundle_path` (TW/KR/CN) accepts a file or a directory.
+
+**A file** is loaded at startup and kept for the life of the process, exactly as before:
 
 ```yaml
 nuverse_schema_bundle_path: "Data/structures/6.4.0/nuverse_schema_bundle.json"
 ```
+
+Its version is the `gameVersion` of a `manifest.json` next to it whose
+`sha256["nuverse_schema_bundle.json"]` is the file's digest. Without one (the root copy, a
+renamed file such as `/runtime/schema.json`) the version is unknown: the bundle works as before,
+but staleness is not detected. Copy the set's `manifest.json` next to such a file to get it.
+
+**A directory** (or `nuverse_schema_bundles_dir`, which wins over the path when set) holds
+bundle sets, one per subdirectory, as `Data/structures/` does:
+
+```yaml
+nuverse_schema_bundles_dir: "Data/structures"
+```
+
+A subdirectory is a set when it has a `manifest.json` whose `gameVersion` has a numeric
+major.minor and a `nuverse_schema_bundle.json`; others are skipped with a warning. The set is
+chosen by the major.minor of the region's data version:
+
+1. the set of the same major.minor; with none, the newest older one (stale, see below)
+2. among sets of one major.minor: the one whose `sourceRegion` is the region, then the highest
+   `gameVersion`, then the last subdirectory name
+3. data version unknown: the app version; neither known: the newest set. Every set newer than
+   the data: the oldest one (logged)
+
+At startup the version comes from the version file (`dataVersion`, else `appVersion`). Later,
+API responses are restored with the set for the data version the region sends
+(`X-Data-Version`; a login moves it first), and a master update is decoded with the set for the
+data version it produces. When that version reaches another major.minor the directory is
+scanned again, so a set added to a mounted directory is found then; a set that fails to load
+keeps the current one (an error log, `haruki_sekai_nuverse_schema_reloads_total{result="failed"}`,
+retried after 60 s). A region whose bundle cannot be loaded at startup does not start, as before.
+
+**Stale bundles.** When the loaded bundle's `gameVersion` major.minor is below the data's, the
+region logs a warning and `haruki_sekai_nuverse_schema_stale{region}` is 1 (docs/metrics.md).
+Restoration goes on: records whose int keys moved are mislabelled (6.0→6.4 moved `MasterGacha`
+by 3 and `MasterBillingShopItem` by 1) and fields past the old schema are dropped. Add a set
+for the new version.
+
+**Unresolved refs.** A bundle that names a type it does not define is logged once when it is
+loaded; values of that type pass through unrestored. The committed bundles have six: refs to
+nested types written as `Outer/Inner` (for one, `mysekaiFixtures[].gridSize`).
 
 The bundle drives both:
 
@@ -71,8 +115,9 @@ together; leaving both empty uses the API cipher. Verify the CDN cipher separate
 during KR's upgrade, even if its API accepts the same identity as CN/TW.
 
 Keep region-specific bundles in separate directories when regions upgrade at
-different times. CN 6.4 assets are in `Data/structures/6.4.0/`; switching a region's
-`nuverse_schema_bundle_path` requires restarting the account service.
+different times (set `sourceRegion` so a region prefers its own). CN 6.4 assets are in
+`Data/structures/6.4.0/`. Changing a region's configured path or directory requires restarting
+the account service; with a directory, a version move picks the matching set without one.
 
 ## Updating Assets
 

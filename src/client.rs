@@ -8,6 +8,7 @@ pub(crate) mod housing;
 pub mod login_budget;
 pub mod nuverse_schema;
 pub mod protocol;
+pub mod schema_bundles;
 pub mod sekai_client;
 mod session;
 mod token_utils;
@@ -18,6 +19,7 @@ pub mod version_state;
 #[cfg(test)]
 pub(crate) use account::{AccountType, SekaiAccountCP};
 pub use context::RegionContext;
+pub use schema_bundles::RegionSchema;
 pub use sekai_client::{LoginResponse, RawTimeouts, SekaiClient};
 pub use session::{AccountSession, ApiGuard, LoginGuard};
 pub use version_state::{

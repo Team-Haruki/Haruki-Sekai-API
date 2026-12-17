@@ -260,14 +260,8 @@ fn build_region_context(
 fn load_schema(
     region: ServerRegion,
     server: &crate::config::ServerConfig,
-) -> Option<Option<Arc<crate::client::nuverse_schema::NuverseSchemaStore>>> {
-    if !crate::client::protocol::for_region(region).uses_schema_bundle()
-        || server.nuverse_schema_bundle_path.is_empty()
-    {
-        return Some(None);
-    }
-    SekaiClient::load_nuverse_schema_store(&server.nuverse_schema_bundle_path)
-        .map(|schema| Some(Arc::new(schema)))
+) -> Option<Option<Arc<crate::client::RegionSchema>>> {
+    crate::client::RegionSchema::open(region, server)
         .map_err(|e| {
             error!(
                 "{} Failed to load schema bundle: {}",

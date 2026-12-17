@@ -151,10 +151,13 @@ per region `lastCheckAt`, `lastResult`, `lastSuccessAt`, `lastError` (`step`, `k
 |---|---|---|---|
 | `haruki_sekai_nuverse_unmapped_master_keys_total` | counter | — | Distinct master tables seen without an entry in the schema bundle (passed through unrestored); counted once per key per process |
 | `haruki_sekai_nuverse_unmapped_array_positions_total` | counter | — | Non-null values in a record array at positions its schema has no field for (the array is longer than the schema, or has a gap): they are dropped |
+| `haruki_sekai_nuverse_schema_bundle_info` | gauge | `region`, `game_version` | 1 for the `gameVersion` of the schema bundle the region restores with now (`unknown`: a bundle file with no `manifest.json` next to it that describes it), 0 for the one it replaced in this process |
+| `haruki_sekai_nuverse_schema_stale` | gauge | `region` | 1 while the bundle's `gameVersion` major.minor is below the region's data version major.minor (records whose keys moved are mislabelled), 0 otherwise or when the bundle's version is unknown; set once a data version is seen |
+| `haruki_sekai_nuverse_schema_reloads_total` | counter | `region`, `result` | Reselections of a directory-mode region after its version moved to another major.minor: `switched` (another set loaded), `kept` (the loaded set is still the best), `failed` (the loaded set stays; retried after 60 s) |
 
-Both also log one warning per key (table or record schema) per process, naming it. Either
-rising means the schema bundle is behind the game: regenerate it
-(`docs/nuverse-schema-guide.md`).
+The two counters also log one warning per key (table or record schema) per process, naming
+it. Either rising, or `haruki_sekai_nuverse_schema_stale == 1`, means the schema bundle is
+behind the game: add a bundle set for the new version (`docs/nuverse-schema-guide.md`).
 
 ## Histogram buckets
 
@@ -176,3 +179,5 @@ rising means the schema bundle is behind the game: regenerate it
   `haruki_sekai_master_consecutive_failures >= 3`
 - `increase(haruki_sekai_asset_updater_calls_total{outcome=~"busy_gave_up|network_error|error_status"}[1h]) > 0`
 - `increase(haruki_sekai_nuverse_unmapped_array_positions_total[1h]) > 0`
+- `haruki_sekai_nuverse_schema_stale == 1`
+- `increase(haruki_sekai_nuverse_schema_reloads_total{result="failed"}[1h]) > 0`

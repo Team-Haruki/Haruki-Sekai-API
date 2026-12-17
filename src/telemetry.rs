@@ -80,6 +80,9 @@ pub mod names {
         "haruki_sekai_nuverse_unmapped_master_keys_total";
     pub const NUVERSE_UNMAPPED_POSITIONS: &str =
         "haruki_sekai_nuverse_unmapped_array_positions_total";
+    pub const NUVERSE_SCHEMA_BUNDLE: &str = "haruki_sekai_nuverse_schema_bundle_info";
+    pub const NUVERSE_SCHEMA_STALE: &str = "haruki_sekai_nuverse_schema_stale";
+    pub const NUVERSE_SCHEMA_RELOADS: &str = "haruki_sekai_nuverse_schema_reloads_total";
 }
 
 /// Buckets of request-scale histograms (game calls, lock waits).
@@ -613,6 +616,43 @@ pub fn nuverse_unmapped_positions(schema: Option<&str>, count: u64) {
              are dropped (update the schema bundle)"
         );
     }
+}
+
+static SCHEMA_BUNDLES: LazyLock<Mutex<HashMap<ServerRegion, String>>> =
+    LazyLock::new(Mutex::default);
+
+/// Info-style gauge: the `gameVersion` of the schema bundle a Nuverse region
+/// restores with (`unknown` without a manifest) carries 1, the one it
+/// replaced (in this process) drops to 0.
+pub fn nuverse_schema_bundle(region: ServerRegion, game_version: &str) {
+    let previous = SCHEMA_BUNDLES
+        .lock()
+        .insert(region, game_version.to_string());
+    if let Some(previous) = previous.filter(|p| p != game_version) {
+        gauge!(names::NUVERSE_SCHEMA_BUNDLE, "region" => region.as_str(), "game_version" => previous)
+            .set(0.0);
+    }
+    gauge!(
+        names::NUVERSE_SCHEMA_BUNDLE,
+        "region" => region.as_str(),
+        "game_version" => game_version.to_string()
+    )
+    .set(1.0);
+}
+
+/// 1 while a Nuverse region's schema bundle is older (major.minor) than the
+/// region's data version, 0 otherwise (also when either is unknown).
+pub fn nuverse_schema_stale(region: ServerRegion, stale: bool) {
+    gauge!(names::NUVERSE_SCHEMA_STALE, "region" => region.as_str())
+        .set(f64::from(u8::from(stale)));
+}
+
+/// A schema bundle reselection after the region's version moved to another
+/// major.minor: `switched` (another bundle loaded), `kept` (the loaded one is
+/// still the best), `failed` (the loaded one stays; retried later).
+pub fn nuverse_schema_reload(region: ServerRegion, result: &'static str) {
+    counter!(names::NUVERSE_SCHEMA_RELOADS, "region" => region.as_str(), "result" => result)
+        .increment(1);
 }
 
 #[cfg(test)]

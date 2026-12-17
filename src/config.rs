@@ -752,8 +752,18 @@ pub struct ServerConfig {
     pub api_url: String,
     #[serde(default)]
     pub nuverse_master_data_url: String,
+    /// TW/KR/CN: the schema bundle file restored with (fixed), or a
+    /// directory of versioned bundle sets to choose from by the region's
+    /// version (`client::schema_bundles`).
     #[serde(default = "default_nuverse_schema_bundle_path")]
     pub nuverse_schema_bundle_path: String,
+    /// TW/KR/CN: a directory of versioned bundle sets
+    /// (`<name>/manifest.json` + `nuverse_schema_bundle.json`, as
+    /// `Data/structures/`), chosen by the major.minor of the region's data
+    /// version and rechosen when it moves. Set: wins over
+    /// `nuverse_schema_bundle_path`. Empty (default): that path decides.
+    #[serde(default)]
+    pub nuverse_schema_bundles_dir: String,
     #[serde(default)]
     pub require_cookies: bool,
     #[serde(default)]

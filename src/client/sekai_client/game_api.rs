@@ -2,7 +2,6 @@
 //! as bytes, all through the recovery driver.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use reqwest::Response;
 use serde_json::Value as JsonValue;
@@ -49,12 +48,11 @@ impl SekaiClient {
         let (mut json_value, upstream_status) = RecoveryDriver::new(self, session, Decoded)
             .run(method, path, body, params)
             .await?;
-        if restore {
-            json_value = self.protocol().restore_api(
-                self.ctx.schema().map(Arc::as_ref),
-                path,
-                json_value,
-            )?;
+        if restore && self.protocol().uses_schema_bundle() {
+            let schema = self.ctx.schema_for(None).await;
+            json_value = self
+                .protocol()
+                .restore_api(schema.as_deref(), path, json_value)?;
         }
         Ok((json_value, upstream_status))
     }

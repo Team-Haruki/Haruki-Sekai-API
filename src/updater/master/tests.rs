@@ -1125,6 +1125,52 @@ async fn downloads_and_restores_nuverse_master() {
 }
 
 #[tokio::test]
+async fn a_nuverse_master_restores_with_the_bundle_of_its_own_data_version() {
+    use crate::test_support::{restored_field, write_schema_set};
+    let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+    let body = cryptor.pack(&serde_json::json!({"things": [[1]]})).unwrap();
+    let (url, server) = spawn_server(Reply {
+        status: 200,
+        content_type: "application/octet-stream",
+        body,
+    })
+    .await;
+    let root = temp_dir();
+    let sets = root.join("structures");
+    write_schema_set(&sets, "6.0.0", "6.0.0", "cn", "old");
+    write_schema_set(&sets, "6.4.0", "6.4.0", "cn", "new");
+    // The version file says 6.0.0.48: the region starts on the 6.0 set.
+    let config = test_config(&url, &root, |config| {
+        config.nuverse_schema_bundles_dir = sets.to_string_lossy().into_owned();
+    });
+    let schema = crate::client::RegionSchema::open(ServerRegion::Cn, &config).unwrap();
+    let client = Arc::new(
+        SekaiClient::new(
+            ServerRegion::Cn,
+            config,
+            None,
+            None,
+            SekaiClient::build_http_client(None).unwrap(),
+            schema,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(restored_field(&client.context().schema().unwrap()), "old");
+    let updater = local_updater(&client, Vec::new());
+    // The login announces 6.4 data: it is decoded with the 6.4 set.
+    let mut login = login_response();
+    login.cdn_version = 1;
+    login.data_version = "6.4.0.1".to_string();
+    updater.update_master_data(&NoSplits, &login).await.unwrap();
+    let things: serde_json::Value =
+        sonic_rs::from_slice(&std::fs::read(root.join("master/things.json")).unwrap()).unwrap();
+    assert_eq!(things, serde_json::json!([{"new": 1}]));
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn downloads_cp_splits_locally_and_through_remote_source() {
     let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
     let encrypted = cryptor

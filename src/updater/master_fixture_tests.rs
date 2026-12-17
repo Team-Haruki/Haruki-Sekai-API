@@ -132,8 +132,9 @@ async fn updater_for(case: &Case, region: ServerRegion, root: &Path) -> MasterUp
         } else {
             Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
         };
-        Some(Arc::new(
-            SekaiClient::load_nuverse_schema_store(&path.to_string_lossy()).unwrap(),
+        Some(crate::client::RegionSchema::fixed(
+            region,
+            Arc::new(SekaiClient::load_nuverse_schema_store(&path.to_string_lossy()).unwrap()),
         ))
     };
     let client = Arc::new(

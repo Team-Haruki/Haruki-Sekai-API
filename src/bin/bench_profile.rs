@@ -192,7 +192,7 @@ async fn build_client(region: ServerRegion, region_key: &str) -> anyhow::Result<
     );
     let http_client =
         SekaiClient::build_http_client(proxy.as_deref()).context("build http client")?;
-    let nuverse_store = load_nuverse_store(region, &server_config.nuverse_schema_bundle_path)?;
+    let nuverse_store = load_nuverse_store(region, &server_config)?;
     let client = SekaiClient::new(
         region,
         server_config,
@@ -215,17 +215,9 @@ async fn build_client(region: ServerRegion, region_key: &str) -> anyhow::Result<
 
 fn load_nuverse_store(
     region: ServerRegion,
-    path: &str,
-) -> anyhow::Result<
-    Option<std::sync::Arc<haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore>>,
-> {
-    if !haruki_sekai_api::client::protocol::for_region(region).uses_schema_bundle()
-        || path.is_empty()
-    {
-        return Ok(None);
-    }
-    SekaiClient::load_nuverse_schema_store(path)
-        .map(|store| Some(std::sync::Arc::new(store)))
+    server_config: &haruki_sekai_api::config::ServerConfig,
+) -> anyhow::Result<Option<std::sync::Arc<haruki_sekai_api::client::RegionSchema>>> {
+    haruki_sekai_api::client::RegionSchema::open(region, server_config)
         .context("load nuverse schema bundle")
 }
 
