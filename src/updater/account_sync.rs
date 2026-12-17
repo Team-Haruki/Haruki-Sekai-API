@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use crate::client::SekaiClient;
 use crate::config::{AccountProviderConfig, AccountSyncPeer, Config, ServerRegion};
 use crate::error::AppError;
-use crate::upstream::{AccountPushRequest, InternalApiResponse};
+use crate::upstream::AccountPushRequest;
 
 /// Re-push interval when every standby already has the current set.
 const RESYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -157,35 +157,19 @@ async fn push_one(
     peer: &AccountSyncPeer,
     request: &AccountPushRequest,
 ) -> Result<bool, AppError> {
-    let response = http
-        .post(format!(
-            "{}/internal/accounts",
-            peer.url.trim_end_matches('/')
-        ))
-        .bearer_auth(&peer.token)
-        .json(request)
-        .send()
+    use sekai_internal::CallError;
+    sekai_internal::InternalClient::new(http.clone(), &peer.url, &peer.token)
+        .push_accounts(request)
         .await
-        .map_err(|e| AppError::NetworkError(e.to_string()))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(AppError::NetworkError(format!("standby returned {status}")));
-    }
-    let envelope: InternalApiResponse = response
-        .json()
-        .await
-        .map_err(|e| AppError::NetworkError(format!("invalid envelope: {e}")))?;
-    if !envelope.ok {
-        return Err(AppError::from_kind(
-            envelope.kind.as_deref().unwrap_or(""),
-            envelope.status,
-            envelope.message.unwrap_or_default(),
-        ));
-    }
-    Ok(envelope
-        .data
-        .and_then(|data| data.get("changed").and_then(|changed| changed.as_bool()))
-        .unwrap_or(false))
+        .map_err(|e| match e {
+            CallError::Send(e) => AppError::NetworkError(e.to_string()),
+            CallError::Status { status, .. } => {
+                AppError::NetworkError(format!("standby returned {status}"))
+            }
+            CallError::Body(e) => AppError::NetworkError(format!("invalid envelope: {e}")),
+            CallError::Decode(e) => AppError::NetworkError(format!("invalid envelope: {e}")),
+            CallError::Remote(remote) => remote.into(),
+        })
 }
 
 #[cfg(test)]

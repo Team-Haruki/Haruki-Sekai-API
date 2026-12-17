@@ -34,11 +34,12 @@ const COMPONENT_MAIN: &str = "main";
 /// The crates of this workspace. Their events take `backend.log_level`, every
 /// other target `warn`. Code that moved from the app crate into a workspace
 /// crate therefore logs at the same default level as before.
-pub const WORKSPACE_TARGETS: [&str; 4] = [
+pub const WORKSPACE_TARGETS: [&str; 5] = [
     "haruki_sekai_api",
     "sekai_core",
     "sekai_crypto",
     "sekai_http",
+    "sekai_internal",
 ];
 
 /// The default filter directives for `level`: each workspace crate at
@@ -294,7 +295,7 @@ fn component_name(target: &str) -> &str {
     match parts.next() {
         // A module that moved out of the app crate keeps its component name
         // (`sekai_http::server` is `server`, as `haruki_sekai_api::server` was).
-        Some("sekai_core" | "sekai_crypto" | "sekai_http") => {
+        Some("sekai_core" | "sekai_crypto" | "sekai_http" | "sekai_internal") => {
             parts.next().unwrap_or(COMPONENT_MAIN)
         }
         Some("haruki_sekai_api") => match parts.next() {
@@ -432,7 +433,7 @@ mod tests {
     fn default_directives_cover_every_workspace_crate() {
         assert_eq!(
             default_directives("debug"),
-            "haruki_sekai_api=debug,sekai_core=debug,sekai_crypto=debug,sekai_http=debug,warn"
+            "haruki_sekai_api=debug,sekai_core=debug,sekai_crypto=debug,sekai_http=debug,sekai_internal=debug,warn"
         );
         let out = Buffer::default();
         let filter = tracing_subscriber::EnvFilter::new(default_directives("info"));

@@ -48,9 +48,9 @@ pub struct MasterManifest {
 }
 
 /// Body of the `master-updated` webhook (`POST /internal/master-updated`),
-/// as the API node reads it. The registry's fan-out adds fields; receivers
-/// must re-read `current` rather than trust them.
-#[derive(Debug, serde::Deserialize)]
+/// as the API node reads it and an owner sends it. The registry's fan-out
+/// adds fields; receivers must re-read `current` rather than trust them.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MasterUpdatedNotice {
     pub server: String,

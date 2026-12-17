@@ -98,7 +98,21 @@ pub fn install(binary: &'static str) -> PrometheusHandle {
 
 // The token-gated `GET /metrics` route and its token rule live in
 // `sekai_http::telemetry`; re-exported for the three serving binaries.
-pub use sekai_http::telemetry::{metrics_token, router, Refresh};
+pub use sekai_http::telemetry::{metrics_token, router, router_any, Refresh};
+
+/// The tokens `GET /metrics` accepts on a registry or ingest process: the
+/// `metrics` capability token and the legacy `backend.internal_token` when
+/// either is set, else the role's own admin token (`fallback`). With only
+/// `internal_token` configured this is exactly [`metrics_token`].
+pub fn metrics_tokens(backend: &crate::config::BackendConfig, fallback: &str) -> Vec<String> {
+    let auth = backend.internal_auth();
+    let accepted = auth.accepted(sekai_internal::Capability::Metrics);
+    if accepted.is_empty() {
+        vec![fallback.to_string()]
+    } else {
+        accepted.into_iter().map(str::to_string).collect()
+    }
+}
 
 fn unix_secs() -> f64 {
     std::time::SystemTime::now()
@@ -700,6 +714,39 @@ mod tests {
         assert!(token_matches("abc", "abc"));
         assert!(!token_matches("abc", "abd"));
         assert!(!token_matches("ab", "abc"));
+    }
+
+    // A registry or ingest started with the API's config file: the metrics
+    // capability token and the legacy token both work; with neither set the
+    // role's own admin token does (the old `metrics_token` rule).
+    #[test]
+    fn metrics_tokens_follow_the_capability_then_the_role_token() {
+        let backend =
+            |yaml: &str| -> crate::config::BackendConfig { serde_yaml::from_str(yaml).unwrap() };
+        assert_eq!(metrics_tokens(&backend("{}"), "admin"), ["admin"]);
+        assert_eq!(
+            metrics_tokens(&backend("internal_token: legacy"), "admin"),
+            ["legacy"]
+        );
+        assert_eq!(
+            metrics_tokens(
+                &backend("internal_token: legacy\ninternal_tokens: {metrics: scrape}"),
+                "admin"
+            ),
+            ["scrape", "legacy"]
+        );
+        assert_eq!(
+            metrics_tokens(
+                &backend("internal_tokens: {metrics: scrape, game_relay: relay}"),
+                "admin"
+            ),
+            ["scrape"]
+        );
+        // Another capability's token alone does not open /metrics.
+        assert_eq!(
+            metrics_tokens(&backend("internal_tokens: {game_relay: relay}"), "admin"),
+            ["admin"]
+        );
     }
 
     #[test]

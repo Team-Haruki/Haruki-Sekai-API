@@ -40,6 +40,10 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     info!("Powered by Haruki Dev Team");
+    info!(
+        "{}",
+        haruki_sekai_api::api::internal::auth_summary(&config.backend)
+    );
     let state = match init_app_state(config).await {
         Ok(s) => Arc::new(s),
         Err(e) => {

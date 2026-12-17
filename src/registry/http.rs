@@ -68,10 +68,8 @@ use sekai_core::version::AppInfo;
 type Shared = Arc<Registry>;
 
 pub fn router(registry: Shared) -> Router {
-    let metrics_token = crate::telemetry::metrics_token(
-        &registry.config.backend.internal_token,
-        &registry.config.registry.token,
-    );
+    let metrics_tokens =
+        crate::telemetry::metrics_tokens(&registry.config.backend, &registry.config.registry.token);
     Router::new()
         .route("/health", get(health))
         .route("/v1/master/{region}/current", get(current))
@@ -99,7 +97,7 @@ pub fn router(registry: Shared) -> Router {
         .layer(super::encoding::compression_layer())
         .layer(axum::middleware::from_fn(super::encoding::encoded_etags))
         .with_state(registry)
-        .merge(crate::telemetry::router(metrics_token, None))
+        .merge(crate::telemetry::router_any(metrics_tokens, None))
 }
 
 fn parse_region(region: &str) -> Result<ServerRegion, AppError> {
@@ -119,7 +117,7 @@ fn check_token(registry: &Registry, headers: &HeaderMap) -> Result<(), Box<Respo
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    if presented != Some(expected.as_str()) {
+    if !presented.is_some_and(|p| sekai_core::secret::token_matches(p, expected)) {
         return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
     }
     Ok(())

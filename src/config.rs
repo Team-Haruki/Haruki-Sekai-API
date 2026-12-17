@@ -31,10 +31,25 @@ pub struct BackendConfig {
     #[serde(default)]
     pub sekai_user_jwt_signing_key: String,
     /// Shared secret required (as `Authorization: Bearer <token>`) on this
-    /// node's `/internal/*` endpoints. Empty disables those endpoints entirely,
-    /// so a node never exposes internal forwarding unless explicitly configured.
+    /// node's `/internal/*` endpoints. Grants every capability (legacy: kept
+    /// valid while `internal_tokens` are rolled out). With it and
+    /// `internal_tokens` empty the endpoints are disabled entirely, so a node
+    /// never exposes internal forwarding unless explicitly configured.
     #[serde(default)]
     pub internal_token: String,
+    /// Optional per-capability tokens (`game_relay`, `account_push`,
+    /// `app_identity`, `master_read`, `master_notify`, `egress_admin`,
+    /// `metrics`; see `docs/internal-protocol.md`). Each grants only its
+    /// capability, in addition to `internal_token`.
+    #[serde(default)]
+    pub internal_tokens: sekai_internal::CapabilityTokens,
+}
+
+impl BackendConfig {
+    /// The tokens this node accepts on `/internal/*` and `/metrics`.
+    pub fn internal_auth(&self) -> sekai_internal::InternalAuth {
+        sekai_internal::InternalAuth::new(&self.internal_token, &self.internal_tokens)
+    }
 }
 
 fn default_host() -> String {

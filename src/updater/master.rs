@@ -13,9 +13,7 @@ use crate::client::helper::{
 use crate::client::{AccountSession, LoginResponse, SekaiClient};
 use crate::config::{AssetUpdaterInfo, GitConfig, MasterRemoteSourceConfig, ServerRegion};
 use crate::error::AppError;
-use crate::upstream::{
-    GameStreamRequest, InternalApiResponse, LoginProbeRequest, LoginProbeResponse,
-};
+use crate::upstream::GameStreamRequest;
 
 const ASSET_UPDATER_CONFLICT_RETRY_DELAY_SECS: u64 = 60;
 const ASSET_UPDATER_MAX_CONFLICT_RETRIES: u8 = 10;
@@ -331,9 +329,7 @@ pub struct RemoteProbe {
 /// memory-heavy step (decrypt, decode, unpack, ingest) runs on this node.
 pub struct RemoteMasterSource {
     region: ServerRegion,
-    base_url: String,
-    token: String,
-    http: reqwest::Client,
+    client: sekai_internal::InternalClient,
 }
 
 impl RemoteMasterSource {
@@ -344,9 +340,7 @@ impl RemoteMasterSource {
     ) -> Self {
         Self {
             region,
-            base_url: config.url.trim_end_matches('/').to_string(),
-            token: config.token.clone(),
-            http,
+            client: sekai_internal::InternalClient::new(http, &config.url, &config.token),
         }
     }
 
@@ -354,33 +348,21 @@ impl RemoteMasterSource {
     /// LoginResponse (session token intentionally absent) plus the app
     /// identity that login used.
     async fn probe(&self) -> Result<RemoteProbe, AppError> {
-        let resp = self
-            .http
-            .post(format!("{}/internal/login-probe", self.base_url))
-            .bearer_auth(&self.token)
-            .json(&LoginProbeRequest {
-                server: self.region.as_str().to_string(),
-            })
-            .send()
+        use sekai_internal::CallError;
+        let probe = self
+            .client
+            .login_probe(self.region.as_str())
             .await
-            .map_err(|e| AppError::NetworkError(format!("login probe: {}", e)))?;
-        if !resp.status().is_success() {
-            return Err(AppError::NetworkError(format!(
-                "login probe returned {}",
-                resp.status()
-            )));
-        }
-        let probe: LoginProbeResponse = resp
-            .json()
-            .await
-            .map_err(|e| AppError::NetworkError(format!("login probe: {}", e)))?;
-        if !probe.ok {
-            return Err(AppError::from_kind(
-                probe.kind.as_deref().unwrap_or(""),
-                None,
-                probe.message.unwrap_or_default(),
-            ));
-        }
+            .map_err(|e| match e {
+                CallError::Send(e) | CallError::Body(e) => {
+                    AppError::NetworkError(format!("login probe: {}", e))
+                }
+                CallError::Status { status, .. } => {
+                    AppError::NetworkError(format!("login probe returned {}", status))
+                }
+                CallError::Decode(e) => AppError::NetworkError(format!("login probe: {}", e)),
+                CallError::Remote(remote) => remote.into(),
+            })?;
         Ok(RemoteProbe {
             login: LoginResponse {
                 session_token: String::new(),
@@ -403,50 +385,29 @@ impl RemoteMasterSource {
     /// split: the relay forwards chunks and this side writes them to disk for
     /// the table-at-a-time decode. Returns the byte count.
     async fn fetch_split_to_file(&self, api_path: &str, dest: &Path) -> Result<u64, AppError> {
-        let resp = self
-            .http
-            .post(format!("{}/internal/game-stream", self.base_url))
-            .bearer_auth(&self.token)
-            .json(&GameStreamRequest {
+        use sekai_internal::CallError;
+        let stream = self
+            .client
+            .game_stream(&GameStreamRequest {
                 server: self.region.as_str().to_string(),
                 path: api_path.to_string(),
             })
-            .send()
             .await
-            .map_err(|e| AppError::NetworkError(format!("game stream: {}", e)))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(AppError::NetworkError(format!(
-                "game stream returned {}",
-                status
-            )));
-        }
-        let is_json = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/json"));
-        if is_json {
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| AppError::NetworkError(format!("game stream: {}", e)))?;
-            let envelope: InternalApiResponse = serde_json::from_slice(&bytes)
-                .map_err(|e| AppError::NetworkError(format!("game stream envelope: {}", e)))?;
-            return Err(AppError::from_kind(
-                envelope.kind.as_deref().unwrap_or(""),
-                envelope.status,
-                envelope.message.unwrap_or_default(),
-            ));
-        }
+            .map_err(|e| match e {
+                CallError::Send(e) | CallError::Body(e) => {
+                    AppError::NetworkError(format!("game stream: {}", e))
+                }
+                CallError::Status { status, .. } => {
+                    AppError::NetworkError(format!("game stream returned {}", status))
+                }
+                CallError::Decode(e) => {
+                    AppError::NetworkError(format!("game stream envelope: {}", e))
+                }
+                CallError::Remote(remote) => remote.into(),
+            })?;
         // The relay forwards the game status out of band; anything but 200 is
         // not a master split and must not be decoded as one.
-        let game_status = resp
-            .headers()
-            .get("x-haruki-game-status")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(200);
+        let game_status = stream.game_status;
         if game_status != 200 {
             return Err(AppError::Unknown {
                 status: game_status,
@@ -457,7 +418,7 @@ impl RemoteMasterSource {
             });
         }
         // The bulk client's read timeout already catches a stalled relay.
-        stream_response_to_file(resp, dest, None).await
+        stream_response_to_file(stream.response, dest, None).await
     }
 }
 
@@ -1475,27 +1436,23 @@ pub(crate) async fn notify_sync_peers(
     if peers.is_empty() {
         return;
     }
-    let payload = serde_json::json!({
-        "server": region.as_str(),
-        "dataVersion": data_version,
-    });
+    let notice = sekai_internal::MasterUpdatedNotice {
+        server: region.as_str().to_string(),
+        data_version: data_version.to_string(),
+    };
     for peer in peers {
-        let endpoint = format!("{}/internal/master-updated", peer.url.trim_end_matches('/'));
-        let mut req = http.post(&endpoint).json(&payload);
-        if !peer.token.is_empty() {
-            req = req.bearer_auth(&peer.token);
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => info!(
+        let client = sekai_internal::InternalClient::new(http.clone(), &peer.url, &peer.token);
+        match client.master_updated(&notice).await {
+            Ok(()) => info!(
                 "{} Notified sync peer {}",
                 region.as_str().to_uppercase(),
                 peer.url
             ),
-            Ok(resp) => warn!(
+            Err(sekai_internal::CallError::Status { status, .. }) => warn!(
                 "{} Sync peer {} returned {}",
                 region.as_str().to_uppercase(),
                 peer.url,
-                resp.status()
+                status
             ),
             Err(e) => warn!(
                 "{} Failed to notify sync peer {}: {}",
@@ -1674,6 +1631,7 @@ mod tests {
     use serde_json::Value as JsonValue;
 
     use super::*;
+    use crate::upstream::{InternalApiResponse, LoginProbeResponse};
 
     const KEY: &str = "00112233445566778899aabbccddeeff";
     const IV: &str = "ffeeddccbbaa99887766554433221100";

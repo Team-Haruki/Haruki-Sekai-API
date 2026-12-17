@@ -14,6 +14,7 @@ use tower_http::compression::{CompressionLayer, DefaultPredicate};
 use tower_http::trace::TraceLayer;
 
 use crate::AppState as MainAppState;
+use sekai_internal::{paths, Capability};
 
 use super::apis;
 use super::image;
@@ -208,44 +209,66 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
             auth_middleware,
         ));
 
-    // Node-to-node endpoints; guarded inside the handlers by
-    // backend.internal_token (404 when unconfigured), not by user auth.
+    // Node-to-node endpoints, each group behind the capability it needs
+    // (`sekai_internal::paths::ENDPOINTS`). The check is a route layer, so
+    // it runs before a handler extracts its body; a capability without a
+    // token answers 404, like an unknown route.
+    let internal_auth = Arc::new(state.config.backend.internal_auth());
+    let require =
+        |capability| sekai_internal::RequireCapability::new(internal_auth.clone(), capability);
     let internal_routes = Router::new()
-        .route("/internal/sekai-api", post(internal::post_sekai_api))
-        .route("/internal/sekai-image", post(internal::post_sekai_image))
-        .route("/internal/login-probe", post(internal::post_login_probe))
-        .route("/internal/game-stream", post(internal::post_game_stream))
-        .route("/internal/app-identity", post(internal::post_app_identity))
-        .route("/internal/accounts", post(internal::post_accounts))
-        .route(
-            "/internal/egress",
-            get(internal::get_egress).put(internal::put_egress),
+        .merge(
+            Router::new()
+                .route(paths::SEKAI_API, post(internal::post_sekai_api))
+                .route(paths::SEKAI_IMAGE, post(internal::post_sekai_image))
+                .route(paths::LOGIN_PROBE, post(internal::post_login_probe))
+                .route(paths::GAME_STREAM, post(internal::post_game_stream))
+                .route_layer(require(Capability::GameRelay)),
         )
-        .route(
-            "/internal/master/{server}/version",
-            get(internal::get_master_version),
+        .merge(
+            Router::new()
+                .route(paths::ACCOUNTS, post(internal::post_accounts))
+                .route_layer(require(Capability::AccountPush)),
         )
-        .route(
-            "/internal/master/{server}/bundle",
-            get(internal::get_master_bundle),
+        .merge(
+            Router::new()
+                .route(paths::APP_IDENTITY, post(internal::post_app_identity))
+                .route_layer(require(Capability::AppIdentity)),
         )
-        .route(
-            "/internal/master/{server}/manifest",
-            get(internal::get_master_manifest),
+        .merge(
+            Router::new()
+                .route(paths::MASTER_VERSION, get(internal::get_master_version))
+                .route(paths::MASTER_BUNDLE, get(internal::get_master_bundle))
+                .route(paths::MASTER_MANIFEST, get(internal::get_master_manifest))
+                .route_layer(require(Capability::MasterRead)),
         )
-        .route(
-            "/internal/master-updated",
-            post(internal::post_master_updated),
+        .merge(
+            Router::new()
+                .route(paths::MASTER_UPDATED, post(internal::post_master_updated))
+                .route_layer(require(Capability::MasterNotify)),
+        )
+        .merge(
+            Router::new()
+                .route(
+                    paths::EGRESS,
+                    get(internal::get_egress).put(internal::put_egress),
+                )
+                .route_layer(require(Capability::EgressAdmin)),
         );
 
-    // Prometheus scrape endpoint, gated by backend.internal_token like the
-    // internal routes (404 when unset).
+    // Prometheus scrape endpoint, gated like the internal routes: the
+    // `metrics` capability token or the legacy internal token (404 when
+    // neither is set).
     let metrics_refresh: crate::telemetry::Refresh = {
         let state = state.clone();
         Arc::new(move || refresh_metrics(&state))
     };
-    let metrics_routes = crate::telemetry::router(
-        state.config.backend.internal_token.clone(),
+    let metrics_routes = crate::telemetry::router_any(
+        internal_auth
+            .accepted(Capability::Metrics)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         Some(metrics_refresh),
     );
 

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tracing::{info, warn};
 
@@ -31,157 +31,12 @@ const BREAKER_FAILURE_THRESHOLD: u32 = 3;
 /// How long an open breaker sidelines its target before it is probed again.
 const BREAKER_OPEN_COOLDOWN_MS: u64 = 30_000;
 
-/// Request envelope for a peer node's `/internal/sekai-api` endpoint.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct InternalApiRequest {
-    pub server: String,
-    /// "GET" or "POST".
-    pub method: String,
-    /// Game API path with the `{userId}` placeholder intact; the executing
-    /// node substitutes its own account exactly as for a local call.
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<HashMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<JsonValue>,
-}
-
-/// Response envelope from `/internal/sekai-api`. Always carried on HTTP 200
-/// when the node itself functioned; any non-200 transport status is therefore
-/// unambiguously a node-level fault and triggers failover.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct InternalApiResponse {
-    pub ok: bool,
-    /// Game-server HTTP status (ok == true).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<u16>,
-    /// Game response body (ok == true).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<JsonValue>,
-    /// `AppError::kind()` tag (ok == false).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-/// Request for a peer node's `POST /internal/login-probe`: run a login with the
-/// executing node's own accounts and report the version metadata it yields.
-/// Credentials and session tokens never leave the account node.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LoginProbeRequest {
-    pub server: String,
-}
-
-/// Version metadata from a peer's login, mirroring the fields of a
-/// LoginResponse that master production needs.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoginProbeResponse {
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub data_version: String,
-    #[serde(default)]
-    pub asset_version: String,
-    #[serde(default)]
-    pub asset_hash: String,
-    #[serde(default)]
-    pub cdn_version: i32,
-    #[serde(default)]
-    pub suite_master_split_path: Vec<String>,
-    /// The app identity the account node actually logged in with. The
-    /// account node owns these (its version file is what the game accepted),
-    /// so a master producer borrowing its accounts records them instead of
-    /// its own possibly stale copy.
-    #[serde(default)]
-    pub app_version: String,
-    #[serde(default)]
-    pub app_hash: String,
-}
-
-/// Body of `POST /internal/app-identity`: the appVersion/appHash a region's
-/// accounts must use from now on. Empty fields are left untouched.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppIdentityRequest {
-    pub server: String,
-    #[serde(default)]
-    pub app_version: String,
-    #[serde(default)]
-    pub app_hash: String,
-}
-
-/// Body of `POST /internal/accounts`: the master's complete account set for
-/// one region, as the raw JSON objects of its account files. Carries
-/// credentials, so it is only ever sent to configured standby peers over the
-/// private network and never logged.
-#[derive(Serialize, Deserialize)]
-pub struct AccountPushRequest {
-    pub server: String,
-    pub accounts: Vec<JsonValue>,
-    /// Set with an empty `accounts` when the master's account directory is
-    /// confirmed empty: the standby drops its stored set. An empty set
-    /// without it is refused.
-    #[serde(default)]
-    pub clear: bool,
-}
-
-/// Request for a peer node's `POST /internal/game-stream`: execute an
-/// authenticated game GET and relay the response body back untouched (still
-/// encrypted) as an octet stream. The relay node's memory cost is O(chunk);
-/// the caller owns decryption and decoding.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GameStreamRequest {
-    pub server: String,
-    pub path: String,
-}
-
-/// Image fetch kinds proxied through the router. Mirrors the SekaiClient image
-/// methods; CP kinds combine `param1/param2` into one path, Nuverse takes
-/// (user_id, index).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageKind {
-    CpMysekai,
-    CpProfileCardThumbnail,
-    CpMusicScore,
-    CpHousingThumbnail,
-    NuverseHousingThumbnail,
-    NuverseMysekai,
-}
-
-impl ImageKind {
-    /// Whether the image's whole path is content hashes, so a copy fetched
-    /// once cannot go stale: only the custom music score (two hashes). The
-    /// thumbnails are keyed by a user hash and an object id (housing,
-    /// profile card) that may survive an edit of the object.
-    pub fn content_addressed(&self) -> bool {
-        matches!(self, ImageKind::CpMusicScore)
-    }
-
-    /// Content type of a successful fetch. Never `application/json`, which is
-    /// what lets the internal endpoint disambiguate bytes from an error
-    /// envelope on the same 200 status.
-    pub fn content_type(&self) -> &'static str {
-        match self {
-            ImageKind::CpMusicScore => "application/octet-stream",
-            _ => "image/png",
-        }
-    }
-}
-
-/// Request envelope for a peer node's `POST /internal/sekai-image` endpoint.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct InternalImageRequest {
-    pub server: String,
-    pub kind: ImageKind,
-    pub param1: String,
-    pub param2: String,
-}
+// The `/internal` DTOs live in `sekai-internal` (the node protocol crate);
+// re-exported at their old paths.
+pub use sekai_internal::{
+    AccountPushRequest, AppIdentityRequest, GameStreamRequest, ImageKind, InternalApiRequest,
+    InternalApiResponse, InternalImageRequest, LoginProbeRequest, LoginProbeResponse,
+};
 
 /// Execute an image fetch on a local client. Shared by the local router target
 /// and the internal endpoint so both combine parameters identically.
@@ -301,93 +156,43 @@ impl CircuitBreaker {
 /// A remote Haruki Sekai API node serving one region.
 struct RemoteUpstream {
     name: String,
-    /// Base URL of the peer node (no trailing slash).
-    base_url: String,
-    token: String,
-    http: reqwest::Client,
+    client: sekai_internal::InternalClient,
 }
 
 impl RemoteUpstream {
-    async fn call(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), AppError> {
-        let resp = self
-            .http
-            .post(format!("{}/internal/sekai-api", self.base_url))
-            .bearer_auth(&self.token)
-            .json(req)
-            .send()
-            .await
-            .map_err(|e| AppError::NetworkError(format!("upstream {}: {}", self.name, e)))?;
-        let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::NetworkError(format!("upstream {}: {}", self.name, e)))?;
-        if !status.is_success() {
-            let body = String::from_utf8_lossy(&bytes);
-            let body = body.chars().take(200).collect::<String>();
-            return Err(AppError::NetworkError(format!(
+    /// The error a failed call surfaces as: the peer's own error for an
+    /// error envelope, otherwise a network error naming the upstream (a
+    /// target fault, so the router fails over).
+    fn error(&self, e: sekai_internal::CallError) -> AppError {
+        use sekai_internal::CallError;
+        match e {
+            CallError::Send(e) | CallError::Body(e) => {
+                AppError::NetworkError(format!("upstream {}: {}", self.name, e))
+            }
+            CallError::Status { status, body } => AppError::NetworkError(format!(
                 "upstream {} returned {}: {}",
-                self.name, status, body
-            )));
+                self.name,
+                status,
+                body.unwrap_or_default()
+            )),
+            CallError::Decode(e) => {
+                AppError::NetworkError(format!("upstream {}: invalid envelope: {}", self.name, e))
+            }
+            CallError::Remote(remote) => remote.into(),
         }
-        // serde_json (preserve_order) keeps game response key order intact.
-        let envelope: InternalApiResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            AppError::NetworkError(format!("upstream {}: invalid envelope: {}", self.name, e))
-        })?;
-        if envelope.ok {
-            Ok((
-                envelope.data.unwrap_or(JsonValue::Null),
-                envelope.status.unwrap_or(200),
-            ))
-        } else {
-            Err(AppError::from_kind(
-                envelope.kind.as_deref().unwrap_or(""),
-                envelope.status,
-                envelope.message.unwrap_or_default(),
-            ))
-        }
+    }
+
+    async fn call(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), AppError> {
+        self.client.sekai_api(req).await.map_err(|e| self.error(e))
     }
 
     /// Fetch an image through the peer. Success is raw bytes with an image
     /// content type; an `application/json` body on 200 is an error envelope.
     async fn call_image(&self, req: &InternalImageRequest) -> Result<Vec<u8>, AppError> {
-        let resp = self
-            .http
-            .post(format!("{}/internal/sekai-image", self.base_url))
-            .bearer_auth(&self.token)
-            .json(req)
-            .send()
+        self.client
+            .sekai_image(req)
             .await
-            .map_err(|e| AppError::NetworkError(format!("upstream {}: {}", self.name, e)))?;
-        let status = resp.status();
-        let is_json = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/json"));
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::NetworkError(format!("upstream {}: {}", self.name, e)))?;
-        if !status.is_success() {
-            let body = String::from_utf8_lossy(&bytes);
-            let body = body.chars().take(200).collect::<String>();
-            return Err(AppError::NetworkError(format!(
-                "upstream {} returned {}: {}",
-                self.name, status, body
-            )));
-        }
-        if is_json {
-            let envelope: InternalApiResponse = serde_json::from_slice(&bytes).map_err(|e| {
-                AppError::NetworkError(format!("upstream {}: invalid envelope: {}", self.name, e))
-            })?;
-            return Err(AppError::from_kind(
-                envelope.kind.as_deref().unwrap_or(""),
-                envelope.status,
-                envelope.message.unwrap_or_default(),
-            ));
-        }
-        Ok(bytes.to_vec())
+            .map_err(|e| self.error(e))
     }
 }
 
@@ -513,9 +318,11 @@ impl RegionRouter {
                     } else {
                         up.name.clone()
                     },
-                    base_url: up.url.trim_end_matches('/').to_string(),
-                    token: up.token.clone(),
-                    http: internal_http.clone(),
+                    client: sekai_internal::InternalClient::new(
+                        internal_http.clone(),
+                        &up.url,
+                        &up.token,
+                    ),
                 }),
                 breaker: CircuitBreaker::new(),
             });
@@ -793,9 +600,11 @@ mod tests {
     fn upstream(url: String) -> RemoteUpstream {
         RemoteUpstream {
             name: "mock".to_string(),
-            base_url: url,
-            token: "secret".to_string(),
-            http: build_internal_http_client().unwrap(),
+            client: sekai_internal::InternalClient::new(
+                build_internal_http_client().unwrap(),
+                &url,
+                "secret",
+            ),
         }
     }
 
@@ -1144,6 +953,29 @@ mod tests {
                 .await,
             Err(AppError::NetworkError(_))
         ));
+        // The wording is what callers of the public API see in `message`.
+        for (status, body, expected) in [
+            (
+                502,
+                b"down".to_vec(),
+                "Network error: upstream mock returned 502 Bad Gateway: down",
+            ),
+            (
+                200,
+                b"not-json".to_vec(),
+                "Network error: upstream mock: invalid envelope: expected ident at line 1 column 2",
+            ),
+        ] {
+            let (url, server) = spawn_mock(MockReply {
+                status,
+                content_type: "application/json",
+                body,
+            })
+            .await;
+            let error = upstream(url).call(&api_request()).await.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            server.abort();
+        }
     }
 
     #[tokio::test]

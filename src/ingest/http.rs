@@ -6,7 +6,8 @@
 //!   (same token): allow those tables of that version to shrink past `min_ratio`
 //!
 //! - `GET /metrics`                                   Prometheus; bearer
-//!   `backend.internal_token`, else `ingest.webhook_token` (see [`router_with_metrics`])
+//!   `backend.internal_tokens.metrics` or `backend.internal_token`, else
+//!   `ingest.webhook_token` (see [`router_with_metrics_tokens`])
 //!
 //! With an empty `webhook_token` both POST endpoints answer 404.
 
@@ -34,9 +35,15 @@ pub fn router(ingester: Shared) -> Router {
     router_with_metrics(ingester, token)
 }
 
-/// The ingest surface with `/metrics` gated by `metrics_token` (the binary
-/// passes `backend.internal_token`, else `ingest.webhook_token`).
+/// The ingest surface with `/metrics` gated by `metrics_token`.
 pub fn router_with_metrics(ingester: Shared, metrics_token: String) -> Router {
+    router_with_metrics_tokens(ingester, vec![metrics_token])
+}
+
+/// The ingest surface with `/metrics` accepting any of `metrics_tokens` (the
+/// binary passes [`crate::telemetry::metrics_tokens`]: the `metrics`
+/// capability token and `backend.internal_token`, else `ingest.webhook_token`).
+pub fn router_with_metrics_tokens(ingester: Shared, metrics_tokens: Vec<String>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/internal/master-updated", post(master_updated))
@@ -45,7 +52,7 @@ pub fn router_with_metrics(ingester: Shared, metrics_token: String) -> Router {
             post(allow_shrink),
         )
         .with_state(ingester)
-        .merge(crate::telemetry::router(metrics_token, None))
+        .merge(crate::telemetry::router_any(metrics_tokens, None))
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -65,22 +72,10 @@ fn check_token(ingester: &Ingester, headers: &HeaderMap) -> Result<(), Box<Respo
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    if !presented.is_some_and(|p| token_matches(p, expected)) {
+    if !presented.is_some_and(|p| sekai_core::secret::token_matches(p, expected)) {
         return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
     }
     Ok(())
-}
-
-/// Constant-time comparison: both sides are hashed first, so neither the
-/// content nor the length of the token leaks through timing.
-fn token_matches(presented: &str, expected: &str) -> bool {
-    use sha2::Digest as _;
-    let a = sha2::Sha256::digest(presented.as_bytes());
-    let b = sha2::Sha256::digest(expected.as_bytes());
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
 }
 
 async fn health(State(ingester): State<Shared>) -> Response {

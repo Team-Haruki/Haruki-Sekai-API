@@ -70,30 +70,43 @@ pub type Refresh = Arc<dyn Fn() + Send + Sync>;
 /// `Authorization: Bearer <token>` matches (constant time). Renders the
 /// installed recorder; an empty body when none is installed.
 pub fn router(token: String, refresh: Option<Refresh>) -> Router {
-    let token: Arc<str> = Arc::from(token);
+    router_any(vec![token], refresh)
+}
+
+/// [`router`] accepting any of `tokens` (a capability token and the legacy
+/// one). Empty entries are ignored; none left means 404.
+pub fn router_any(tokens: Vec<String>, refresh: Option<Refresh>) -> Router {
+    let tokens: Arc<[String]> = tokens.into_iter().filter(|t| !t.is_empty()).collect();
     Router::new().route(
         "/metrics",
         get(move |headers: HeaderMap| {
-            let token = token.clone();
+            let tokens = tokens.clone();
             let refresh = refresh.clone();
-            async move { render(&token, refresh.as_deref(), &headers) }
+            async move { render(&tokens, refresh.as_deref(), &headers) }
         }),
     )
 }
 
 fn render(
-    token: &str,
+    tokens: &[String],
     refresh: Option<&(dyn Fn() + Send + Sync)>,
     headers: &HeaderMap,
 ) -> Response {
-    if token.is_empty() {
+    if tokens.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    if !presented.is_some_and(|p| token_matches(p, token)) {
+    let authorized = presented.is_some_and(|p| {
+        // Every token is compared (no early exit), so timing does not tell
+        // which one matched.
+        tokens
+            .iter()
+            .fold(false, |hit, token| token_matches(p, token) | hit)
+    });
+    if !authorized {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Some(refresh) = refresh {
@@ -117,17 +130,8 @@ fn render(
         .into_response()
 }
 
-/// Constant-time comparison: both sides are hashed first, so neither the
-/// content nor the length of the token leaks through timing.
-pub fn token_matches(presented: &str, expected: &str) -> bool {
-    use sha2::Digest as _;
-    let a = sha2::Sha256::digest(presented.as_bytes());
-    let b = sha2::Sha256::digest(expected.as_bytes());
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
+/// Constant-time token comparison ([`sekai_core::secret::token_matches`]).
+pub use sekai_core::secret::token_matches;
 
 #[cfg(test)]
 mod tests {
@@ -192,6 +196,22 @@ mod tests {
             body.contains("sekai_http_test_seconds_bucket{le=\"2\"} 1"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn metrics_route_accepts_any_configured_token() {
+        let app = router_any(
+            vec![String::new(), "cap".to_string(), "legacy".to_string()],
+            None,
+        );
+        for auth in ["Bearer cap", "Bearer legacy"] {
+            assert_eq!(get(app.clone(), Some(auth)).await.0, StatusCode::OK);
+        }
+        for auth in [None, Some("Bearer "), Some("Bearer other")] {
+            assert_eq!(get(app.clone(), auth).await.0, StatusCode::UNAUTHORIZED);
+        }
+        let none = router_any(vec![String::new()], None);
+        assert_eq!(get(none, Some("Bearer ")).await.0, StatusCode::NOT_FOUND);
     }
 
     #[test]
