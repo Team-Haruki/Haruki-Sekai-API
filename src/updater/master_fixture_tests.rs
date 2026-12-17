@@ -136,25 +136,26 @@ async fn updater_for(case: &Case, region: ServerRegion, root: &Path) -> MasterUp
             SekaiClient::load_nuverse_schema_store(&path.to_string_lossy()).unwrap(),
         ))
     };
-    let client = SekaiClient::new(
-        region,
-        config,
-        None,
-        None,
-        SekaiClient::build_http_client(None).unwrap(),
-        schema,
-    )
-    .await
-    .unwrap();
+    let client = Arc::new(
+        SekaiClient::new(
+            region,
+            config,
+            None,
+            None,
+            SekaiClient::build_http_client(None).unwrap(),
+            schema,
+        )
+        .await
+        .unwrap(),
+    );
     MasterUpdater::new(
-        region,
-        Arc::new(client),
+        client.context().clone(),
+        Box::new(super::LocalAccounts::new(client)),
         None,
         None,
         Vec::new(),
         None,
         crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
-        None,
     )
 }
 

@@ -169,7 +169,12 @@ src/
     scheduler.rs           – Cron jobs: cookie refresh, master update (local or
                              remote-account), master sync poll; warns that the old
                              app-hash polling settings are ignored
-    master.rs              – MasterUpdater: version check, download, git push, DB ingest
+    master.rs              – MasterUpdater: version check, download, git push, DB ingest;
+                             takes a RegionContext and a VersionSource, never a client
+    master_source.rs       – VersionSource / PayloadSource: where the producer's version
+                             check and CP master splits come from (LocalAccounts +
+                             SessionSplits on this node's accounts, RemoteMasterSource on a
+                             peer's)
     master_fixture_tests.rs – Byte-equality harness of the decoder on private real
                              payloads (`HARUKI_MASTER_FIXTURES_DIR`, docs/master-fixtures.md)
     account_sync.rs        – Master-side account push to standby nodes
@@ -405,7 +410,7 @@ A region's version identity is the version file (`servers.<region>.version_path`
 last applied from it and the identity request headers (`X-App-Version`, `X-App-Hash`,
 `X-Data-Version`, `X-Asset-Version`). One `VersionState` per region and node owns all three
 (`AppState::version_states`; a served region's is its client's, a remote-account producer's
-headless client shares the region's, a registry or peer-only region has a standalone one).
+`RegionContext` shares the region's, a registry or peer-only region has a standalone one).
 Nothing else writes the file or the identity headers. Rules:
 
 - Every writer calls `VersionState::apply(VersionEvent)`: persist (under the region's version
@@ -433,6 +438,7 @@ Nothing else writes the file or the identity headers. Rules:
   construction and is replaced by the first apply). Read them with `identity_headers()` /
   `wire_header(name)`, the applied state with `version()`
 - A state belongs to one client (`SekaiClient::with_version_state`; a second attach fails).
+  A `RegionContext` built without a client (the remote-account producer) attaches nothing.
   Never hold its lock outside `VersionState`
 - File formats are unchanged; `VersionHelper` is a standalone reader kept for library users
 
@@ -622,7 +628,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - Remote-account master production: a node with `master_remote_source.url` runs
   the region's master pipeline locally but borrows a peer's accounts for the
   login probe and (CP) the encrypted master-split fetch, relayed as untouched
-  bytes via `/internal/game-stream`
+  bytes via `/internal/game-stream`. It builds no `SekaiClient` for the region: the
+  producer runs on a `RegionContext` (settings, cipher, schema, the default HTTP client
+  for the Nuverse CDN, the region's shared `VersionState`) and the `RemoteMasterSource`
+  as its `VersionSource`/`PayloadSource`; a local producer uses `LocalAccounts`
+  (`probe_login`, then the splits on the same session through `SessionSplits`)
 - App identity is not polled on a node: it arrives via `POST /internal/app-identity`
   (`src/api/internal.rs`; sekai-apphash, or the registry's `PUT /v1/app`), which writes
   unconditionally, reloads the login headers and, on a change, notifies the region's

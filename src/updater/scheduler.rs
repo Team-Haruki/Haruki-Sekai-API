@@ -5,9 +5,9 @@ use sea_orm::DatabaseConnection;
 use tokio_cron_scheduler::{Job, JobScheduler, JobSchedulerError};
 use tracing::{error, info, warn};
 
-use super::master::{MasterUpdater, RemoteMasterSource};
+use super::master::{LocalAccounts, MasterUpdater, RemoteMasterSource};
 use super::sync::MasterSyncer;
-use crate::client::{SekaiClient, VersionState};
+use crate::client::{RegionContext, SekaiClient, VersionState};
 use crate::config::{Config, ServerRegion};
 
 /// UTC, every 8 h at half past (01:30, 09:30, 17:30). The previous `0 0 */20 * * *`
@@ -112,14 +112,13 @@ async fn schedule_local_master_updates(
         }
         let cron = server.master_updater_cron.clone();
         let updater = Arc::new(MasterUpdater::new(
-            *region,
-            client.clone(),
+            client.context().clone(),
+            Box::new(LocalAccounts::new(client.clone())),
             config.git.enabled.then_some(&config.git),
             proxy.clone(),
             config.asset_updater_servers.clone(),
             db.clone(),
             config.master_database.ingest_concurrency,
-            None,
         ));
         info!(
             "{} Master updater scheduled: {}",
@@ -148,8 +147,8 @@ async fn schedule_remote_master_updates(
             continue;
         }
         let version_state = version_state(version_states, *region, server);
-        let Some(client) =
-            build_headless_client(*region, server, proxy, &mut shared_http, version_state).await
+        let Some(ctx) =
+            build_region_context(*region, server, proxy, &mut shared_http, version_state)
         else {
             continue;
         };
@@ -164,14 +163,13 @@ async fn schedule_remote_master_updates(
             cron
         );
         let updater = Arc::new(MasterUpdater::new(
-            *region,
-            client,
+            ctx,
+            Box::new(remote),
             config.git.enabled.then_some(&config.git),
             proxy.clone(),
             config.asset_updater_servers.clone(),
             db.clone(),
             config.master_database.ingest_concurrency,
-            Some(remote),
         ));
         let job = Job::new_async(cron.as_str(), move |_uuid, _lock| {
             let updater = updater.clone();
@@ -192,20 +190,24 @@ fn remote_master_enabled(
         && !clients.contains_key(&region)
 }
 
-async fn build_headless_client(
+/// The region of a remote-account producer, which has no client on this
+/// node: its settings, cipher and schema, the node's default HTTP client (for
+/// the Nuverse CDN) and the region's shared version state. No accounts, no
+/// egress routes, no login gate: the peer logs in.
+fn build_region_context(
     region: ServerRegion,
     server: &crate::config::ServerConfig,
     proxy: &Option<String>,
     shared_http: &mut Option<reqwest::Client>,
     version_state: Arc<VersionState>,
-) -> Option<Arc<SekaiClient>> {
+) -> Option<Arc<RegionContext>> {
     let http = match shared_http.clone() {
         Some(http) => http,
         None => {
             let http = SekaiClient::build_http_client(proxy.as_deref())
                 .map_err(|e| {
                     error!(
-                        "{} Failed to build headless http client: {}",
+                        "{} Failed to build the producer's http client: {}",
                         region.as_str().to_uppercase(),
                         e
                     );
@@ -215,29 +217,20 @@ async fn build_headless_client(
             http
         }
     };
-    let schema = load_headless_schema(region, server)?;
-    SekaiClient::with_version_state(
-        region,
-        server.clone(),
-        proxy.clone(),
-        None,
-        http,
-        schema,
-        version_state,
-    )
-    .await
-    .map(Arc::new)
-    .map_err(|e| {
-        error!(
-            "{} Failed to build headless client: {}",
-            region.as_str().to_uppercase(),
-            e
-        );
-    })
-    .ok()
+    let schema = load_schema(region, server)?;
+    RegionContext::new(region, server.clone(), http, schema, version_state)
+        .map(Arc::new)
+        .map_err(|e| {
+            error!(
+                "{} Failed to set up the remote-account producer: {}",
+                region.as_str().to_uppercase(),
+                e
+            );
+        })
+        .ok()
 }
 
-fn load_headless_schema(
+fn load_schema(
     region: ServerRegion,
     server: &crate::config::ServerConfig,
 ) -> Option<Option<Arc<crate::client::nuverse_schema::NuverseSchemaStore>>> {
@@ -366,11 +359,9 @@ mod tests {
             token: "token".to_string(),
         };
         assert!(remote_master_enabled(ServerRegion::Jp, &server, &clients));
-        assert!(load_headless_schema(ServerRegion::Jp, &server)
-            .unwrap()
-            .is_none());
+        assert!(load_schema(ServerRegion::Jp, &server).unwrap().is_none());
         server.nuverse_schema_bundle_path = "/missing/schema".to_string();
-        assert!(load_headless_schema(ServerRegion::Cn, &server).is_none());
+        assert!(load_schema(ServerRegion::Cn, &server).is_none());
         assert!(build_remote_source(ServerRegion::Jp, &server.master_remote_source).is_some());
 
         let states = HashMap::from([(
@@ -388,11 +379,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // A remote-account producer has no served client for its region, so its
-    // headless client must write through the region's shared version state
-    // (the one `/internal/app-identity` uses), not a private one.
+    // A remote-account producer has no served client for its region, so it
+    // writes through the region's shared version state (the one
+    // `/internal/app-identity` uses), not a private one. It builds no client:
+    // the state's client slot (its login gate) stays free.
     #[tokio::test]
-    async fn a_headless_client_uses_the_regions_version_state() {
+    async fn a_remote_producer_uses_the_regions_version_state_without_a_client() {
         let root =
             std::env::temp_dir().join(format!("haruki_scheduler_vs_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -403,20 +395,33 @@ mod tests {
         )]);
         let state = version_state(&states, ServerRegion::Cn, &server);
         let mut http = None;
-        let client = build_headless_client(ServerRegion::Cn, &server, &None, &mut http, state)
-            .await
-            .unwrap();
+        let ctx = build_region_context(ServerRegion::Cn, &server, &None, &mut http, state).unwrap();
         assert!(Arc::ptr_eq(
-            client.version_state(),
+            ctx.version_state(),
             states.get(&ServerRegion::Cn).unwrap()
         ));
-        // A state belongs to one client.
+        assert_eq!(ctx.region(), ServerRegion::Cn);
+        assert!(http.is_some(), "the http client is shared across regions");
         let state = version_state(&states, ServerRegion::Cn, &server);
         assert!(
-            build_headless_client(ServerRegion::Cn, &server, &None, &mut http, state)
-                .await
-                .is_none()
+            SekaiClient::with_version_state(
+                ServerRegion::Cn,
+                server.clone(),
+                None,
+                None,
+                http.clone().unwrap(),
+                None,
+                state,
+            )
+            .await
+            .is_ok(),
+            "the producer left the state unattached"
         );
+        // An invalid cipher still keeps the producer from being scheduled.
+        let mut broken = server.clone();
+        broken.aes_key_hex = "zz".to_string();
+        let state = version_state(&states, ServerRegion::Cn, &broken);
+        assert!(build_region_context(ServerRegion::Cn, &broken, &None, &mut http, state).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
