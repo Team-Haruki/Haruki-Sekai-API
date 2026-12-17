@@ -504,6 +504,15 @@ impl RegionRouter {
             .collect()
     }
 
+    /// End every breaker's cooldown now (the next request is the
+    /// half-open probe), as if `BREAKER_OPEN_COOLDOWN_MS` had passed.
+    #[cfg(test)]
+    pub(crate) fn expire_breakers_for_test(&self) {
+        for target in &self.targets {
+            target.breaker.open_until_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Refresh the breaker gauges (cooldowns expire without an event).
     pub fn publish_metrics(&self) {
         for target in &self.targets {

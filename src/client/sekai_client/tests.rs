@@ -30,6 +30,7 @@ use serde_json::Value as JsonValue;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
+mod cluster;
 mod protocol_wire;
 
 const KEY: &str = "00112233445566778899aabbccddeeff";

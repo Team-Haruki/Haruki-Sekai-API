@@ -126,6 +126,9 @@ src/
     sekai_client/tests.rs  – The client's stub-server tests
     sekai_client/tests/protocol_wire.rs – Golden request transcripts of a CP and a Nuverse
                              client (method, path, headers, body digest per request)
+    sekai_client/tests/cluster.rs – Fault injection across a primary and a standby node
+                             (restart, partition, ping-pong, relogin storm, identity and IP-ban
+                             gates), judged by login counts
     sekai_client/recovery.rs – RecoveryDriver<M>: the one recovery state machine for
                              decoded and raw game calls (ResponseMode Decoded / Raw),
                              classify_status (the one game status table), relogin /

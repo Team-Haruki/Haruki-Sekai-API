@@ -1,0 +1,570 @@
+//! Fault injection across a primary and a standby node: real clients, the
+//! primary's `/internal/sekai-api` handler and the standby's region router,
+//! against stand-in game servers. Pass criteria are login counts, not only
+//! eventual success: the login rate is what an egress IP is refused for.
+//!
+//! - a primary restart while the standby serves: the standby's half-open
+//!   probe hands the traffic back without the primary logging in again;
+//! - the ping-pong of the two nodes displacing each other's sessions is
+//!   ended by the login budgets;
+//! - a relogin storm on one node is cut off by its budget;
+//! - a primary gated for a stale identity keeps the standby out (it would
+//!   fail alike and displace the primary's sessions);
+//! - a primary gated with its IP refused still fails over to the standby.
+
+use std::sync::atomic::AtomicBool;
+
+use axum::response::IntoResponse;
+
+use super::*;
+use crate::client::egress::GateReason;
+use crate::config::LoginRateConfig;
+use crate::telemetry::{names, testing};
+use crate::upstream::{build_internal_http_client, InternalApiRequest, RegionRouter};
+
+/// A game that keeps one valid session per account, as the real one does:
+/// a login issues a new token and invalidates the account's previous one,
+/// so two nodes logging the same account in displace each other. Logins are
+/// counted per node (the `X-Node` header each node's config sends).
+#[derive(Clone)]
+struct DisplacingGame {
+    url: String,
+    current: Arc<Mutex<HashMap<String, String>>>,
+    logins: Arc<Mutex<HashMap<String, usize>>>,
+    issued: Arc<AtomicUsize>,
+    /// After every answered call the account is logged in "elsewhere".
+    displace_after_call: Arc<AtomicBool>,
+}
+
+impl DisplacingGame {
+    async fn spawn() -> Self {
+        let mut game = Self {
+            url: String::new(),
+            current: Arc::default(),
+            logins: Arc::default(),
+            issued: Arc::default(),
+            displace_after_call: Arc::default(),
+        };
+        let answering = game.clone();
+        let app = Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let game = answering.clone();
+                async move { game.answer(uri.path(), &headers) }
+            },
+        );
+        game.url = spawn_app(app).await.0;
+        game
+    }
+
+    fn answer(&self, path: &str, headers: &axum::http::HeaderMap) -> AxumResponse<Body> {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        let user = path
+            .strip_prefix("/api/user/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or_default()
+            .to_string();
+        if path.ends_with("/auth") {
+            let node = header("x-node").unwrap_or_default();
+            *self.logins.lock().entry(node).or_default() += 1;
+            let token = format!("{user}-{}", self.issued.fetch_add(1, Ordering::SeqCst));
+            self.current.lock().insert(user, token.clone());
+            return scripted(200, json!({ "sessionToken": token }));
+        }
+        let valid = header("x-session-token").is_some_and(|sent| {
+            self.current.lock().get(&user).map(String::as_str) == Some(sent.as_str())
+        });
+        if !valid {
+            return scripted(403, json!({}));
+        }
+        if self.displace_after_call.load(Ordering::SeqCst) {
+            self.current.lock().insert(user.clone(), "elsewhere".into());
+        }
+        scripted(200, json!({ "result": "ok", "user": user }))
+    }
+
+    fn logins_of(&self, node: &str) -> usize {
+        self.logins.lock().get(node).copied().unwrap_or(0)
+    }
+}
+
+fn budget(burst: u32) -> LoginRateConfig {
+    // Practically no refill within a test.
+    LoginRateConfig {
+        burst,
+        per_minute: 0.001,
+    }
+}
+
+/// A primary (file accounts `users` in `root`) on `game_url`, initialised:
+/// its startup logins are done. Calling it again on the same `root` is a
+/// restart of the same node.
+async fn primary(
+    root: &Path,
+    game_url: &str,
+    users: &[&str],
+    login_rate: LoginRateConfig,
+) -> Arc<SekaiClient> {
+    let mut config = config(game_url, root);
+    config
+        .headers
+        .insert("X-Node".to_string(), "primary".to_string());
+    config.login_rate = login_rate;
+    write_accounts(root, users);
+    let client = SekaiClient::new(
+        ServerRegion::En,
+        config,
+        None,
+        None,
+        SekaiClient::build_http_client(None).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    client.init().await.unwrap();
+    Arc::new(client)
+}
+
+/// A standby holding the pushed `users` (logged out) on `game_url`.
+async fn standby(
+    game_url: &str,
+    users: &[&str],
+    login_rate: LoginRateConfig,
+) -> (Arc<SekaiClient>, std::path::PathBuf) {
+    let root = temp_dir("cluster_standby");
+    let mut config = config(game_url, &root);
+    config
+        .headers
+        .insert("X-Node".to_string(), "standby".to_string());
+    config.account_sync.receive = true;
+    config.login_rate = login_rate;
+    let client = SekaiClient::new(
+        ServerRegion::En,
+        config,
+        None,
+        None,
+        SekaiClient::build_http_client(None).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    client.init().await.unwrap();
+    let pushed: Vec<JsonValue> = users
+        .iter()
+        .map(|user| json!({"userId": user, "deviceId": "d", "credential": "c"}))
+        .collect();
+    client.import_accounts(&pushed, false).await.unwrap();
+    (Arc::new(client), root)
+}
+
+/// The primary node's `/internal/sekai-api` (the real handler) on the
+/// client in its slot; an empty slot answers 502, as a node that is down
+/// behind a proxy (a target fault, like a refused connection).
+struct PrimaryNode {
+    url: String,
+    slot: Arc<RwLock<Option<Arc<SekaiClient>>>>,
+}
+
+impl PrimaryNode {
+    async fn spawn(client: Arc<SekaiClient>) -> Self {
+        let slot = Arc::new(RwLock::new(Some(client)));
+        let serving = slot.clone();
+        let app = Router::new().route(
+            sekai_internal::paths::SEKAI_API,
+            axum::routing::post(move |axum::Json(req): axum::Json<InternalApiRequest>| {
+                let client = serving.read().clone();
+                async move {
+                    let Some(client) = client else {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    };
+                    let mut state = crate::test_support::app_state("backend: {}");
+                    state.clients.insert(ServerRegion::En, client);
+                    crate::api::internal::post_sekai_api(
+                        axum::extract::State(Arc::new(state)),
+                        axum::Json(req),
+                    )
+                    .await
+                }
+            }),
+        );
+        Self {
+            url: spawn_app(app).await.0,
+            slot,
+        }
+    }
+
+    fn down(&self) {
+        *self.slot.write() = None;
+    }
+
+    fn up(&self, client: Arc<SekaiClient>) {
+        *self.slot.write() = Some(client);
+    }
+}
+
+/// What `client`'s node answers a peer relaying a profile call: the error
+/// envelope's kind and its `x-haruki-gate` header.
+async fn relayed_error(client: &Arc<SekaiClient>) -> (String, Option<String>) {
+    let mut state = crate::test_support::app_state("backend: {}");
+    state.clients.insert(ServerRegion::En, client.clone());
+    let response = crate::api::internal::post_sekai_api(
+        axum::extract::State(Arc::new(state)),
+        axum::Json(InternalApiRequest {
+            server: "en".to_string(),
+            method: "GET".to_string(),
+            path: PROFILE.to_string(),
+            params: None,
+            body: None,
+        }),
+    )
+    .await;
+    let gate = response
+        .headers()
+        .get(sekai_internal::GATE_HEADER)
+        .map(|value| value.to_str().unwrap().to_string());
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let envelope: JsonValue = serde_json::from_slice(&body).unwrap();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    (envelope["kind"].as_str().unwrap().to_string(), gate)
+}
+
+/// The standby's own router: the master first (priority 0), its local
+/// client as the fallback (10), as in production.
+fn standby_router(standby: &Arc<SekaiClient>, master_url: &str) -> RegionRouter {
+    RegionRouter::new(
+        ServerRegion::En,
+        Some((standby.clone(), 10)),
+        &[crate::config::UpstreamConfig {
+            url: master_url.to_string(),
+            token: "t".to_string(),
+            priority: 0,
+            name: "master".to_string(),
+        }],
+        build_internal_http_client().unwrap(),
+    )
+    .unwrap()
+}
+
+// The primary restarts (about 10 s in production) while the standby's
+// router keeps calling: the master target fails, its breaker opens and the
+// standby serves, logging the accounts in (which displaces the primary's
+// sessions). The restarted primary logs every account in at startup, which
+// it must anyway (sessions live in memory). Once the breaker's cooldown is
+// over the standby's half-open probe reaches the primary, which serves it
+// from those startup sessions: no relogin anywhere, and the standby's
+// sessions stay unused from then on.
+#[tokio::test]
+async fn a_restarted_primary_takes_the_standby_traffic_back_without_logging_in_again() {
+    let game = DisplacingGame::spawn().await;
+    let root = temp_dir("cluster_primary");
+    let users = ["10", "11"];
+    let first = primary(&root, &game.url, &users, LoginRateConfig::default()).await;
+    let node = PrimaryNode::spawn(first).await;
+    let (standby, standby_root) = standby(&game.url, &users, LoginRateConfig::default()).await;
+    let router = standby_router(&standby, &node.url);
+    for _ in 0..2 {
+        router.get_game_api(PROFILE, None).await.unwrap();
+    }
+    assert_eq!(
+        (game.logins_of("primary"), game.logins_of("standby")),
+        (2, 0)
+    );
+
+    // Down: the standby serves, logging each account in on first use.
+    node.down();
+    for _ in 0..4 {
+        let (value, _) = router.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!(value["result"], "ok");
+    }
+    assert_eq!(router.status()[0].breaker, "open");
+    assert_eq!(game.logins_of("standby"), 2);
+
+    // Restarted: the startup logins, then the half-open probe.
+    let restarted = primary(&root, &game.url, &users, LoginRateConfig::default()).await;
+    assert_eq!(game.logins_of("primary"), 4);
+    node.up(restarted);
+    router.expire_breakers_for_test();
+    for _ in 0..6 {
+        let (value, _) = router.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!(value["result"], "ok");
+    }
+    let master = &router.status()[0];
+    assert_eq!((master.breaker, master.consecutive_failures), ("closed", 0));
+    assert_eq!(
+        (game.logins_of("primary"), game.logins_of("standby")),
+        (4, 2),
+        "the primary served from its startup sessions; the standby stayed out"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(standby_root).unwrap();
+}
+
+// The standby cannot reach a primary that keeps running (a partition, not a
+// restart): the standby's first-use login displaces one of the primary's
+// sessions. When the primary is reachable again it logs in only that
+// account, once, on its next use: no mass relogin.
+#[tokio::test]
+async fn a_primary_back_from_a_partition_logs_in_only_the_displaced_account() {
+    let game = DisplacingGame::spawn().await;
+    let root = temp_dir("cluster_primary");
+    let users = ["10", "11", "12"];
+    let client = primary(&root, &game.url, &users, LoginRateConfig::default()).await;
+    let node = PrimaryNode::spawn(client.clone()).await;
+    let (standby, standby_root) = standby(&game.url, &users, LoginRateConfig::default()).await;
+    let router = standby_router(&standby, &node.url);
+    assert_eq!(game.logins_of("primary"), 3);
+
+    node.down();
+    router.get_game_api(PROFILE, None).await.unwrap();
+    assert_eq!(game.logins_of("standby"), 1);
+
+    node.up(client);
+    for _ in 0..6 {
+        router.get_game_api(PROFILE, None).await.unwrap();
+    }
+    assert_eq!(
+        (game.logins_of("primary"), game.logins_of("standby")),
+        (4, 1),
+        "one relogin: the displaced account's"
+    );
+    assert_eq!(router.status()[0].consecutive_failures, 0);
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(standby_root).unwrap();
+}
+
+// While the standby's breaker on the restarted primary is still open, both
+// nodes serve the same account: the standby for its callers, the primary for
+// its own (Cloud and the trackers call it directly). Each call finds its
+// session displaced by the other node's last relogin, so every call logs in
+// again: the ping-pong. The budgets end it: once the standby's is spent its
+// relogin fails fast, the router hands the call to the primary (last resort
+// behind an open breaker), whose session is valid, and the breaker closes.
+// From then on only the primary serves and nobody logs in.
+#[tokio::test]
+async fn the_login_budgets_end_a_displacement_ping_pong() {
+    let capture = testing::capture();
+    let game = DisplacingGame::spawn().await;
+    let root = temp_dir("cluster_primary");
+    let users = ["10"];
+    let first = primary(&root, &game.url, &users, budget(2)).await;
+    let node = PrimaryNode::spawn(first).await;
+    let (standby, standby_root) = standby(&game.url, &users, budget(3)).await;
+    let router = standby_router(&standby, &node.url);
+
+    node.down();
+    for _ in 0..3 {
+        router.get_game_api(PROFILE, None).await.unwrap();
+    }
+    assert_eq!(router.status()[0].breaker, "open");
+    assert_eq!(game.logins_of("standby"), 1, "first use: one of 3 spent");
+
+    let restarted = primary(&root, &game.url, &users, budget(2)).await;
+    node.up(restarted.clone());
+    assert_eq!(game.logins_of("primary"), 2, "two startups");
+    for round in 0..12 {
+        let (via_standby, _) = router.get_game_api(PROFILE, None).await.unwrap();
+        let (direct, _) = restarted.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!(
+            (&via_standby["result"], &direct["result"]),
+            (&json!("ok"), &json!("ok")),
+            "round {round}"
+        );
+    }
+    // The standby's 2 remaining relogins and the primary's 2, then quiet.
+    assert_eq!(
+        (game.logins_of("primary"), game.logins_of("standby")),
+        (4, 3)
+    );
+    let master = &router.status()[0];
+    assert_eq!((master.breaker, master.consecutive_failures), ("closed", 0));
+    assert_eq!(
+        capture.counter(
+            names::LOGIN_THROTTLED,
+            &[("region", "en"), ("kind", "relogin")]
+        ),
+        1,
+        "the one relogin the standby's budget refused"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(standby_root).unwrap();
+}
+
+// The 2026-11-12 shape on one node: every call needs a new login (here:
+// another node takes the session after each call), and each relogin works,
+// so neither the gate nor futility ever trips. Without a budget that is one
+// login per request. With it the burst goes out, then relogins fail fast
+// and nothing more reaches the game; an account load is never refused.
+#[tokio::test]
+async fn a_relogin_storm_is_cut_off_by_the_login_budget() {
+    let capture = testing::capture();
+    let game = DisplacingGame::spawn().await;
+    let root = temp_dir("cluster_storm");
+    // An account load is not rationed: three logins with a budget of one.
+    let loaded = primary(&root, &game.url, &["10", "11", "12"], budget(1)).await;
+    assert_eq!(game.logins_of("primary"), 3);
+    drop(loaded);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let root = temp_dir("cluster_storm");
+    let client = primary(&root, &game.url, &["10"], budget(3)).await;
+    assert_eq!(game.logins_of("primary"), 4);
+    game.displace_after_call.store(true, Ordering::SeqCst);
+    let mut served = 0;
+    for _ in 0..10 {
+        match client.get_game_api(PROFILE, None).await {
+            Ok(_) => served += 1,
+            Err(error) => assert!(matches!(error, AppError::SessionError), "{error}"),
+        }
+    }
+    // The first call on the startup session, then 3 relogins, then none.
+    assert_eq!(served, 4);
+    assert_eq!(game.logins_of("primary"), 4 + 3);
+    assert!(!client.egress.is_gated(), "the gate never saw a failure");
+    let en = ("region", "en");
+    assert_eq!(
+        capture.counter(names::LOGIN_THROTTLED, &[en, ("kind", "relogin")]),
+        6
+    );
+    // Relayed for a peer, the failure carries no gate verdict: the gate is
+    // open, so a standby fails over as it always did.
+    let client = Arc::new(client);
+    assert_eq!(
+        relayed_error(&client).await,
+        ("session_error".to_string(), None)
+    );
+
+    // The version check is rationed by the same budget.
+    assert!(matches!(
+        client.probe_login(&client.get_session().unwrap()).await,
+        Err(AppError::SessionError)
+    ));
+    assert_eq!(
+        capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "throttled")]),
+        1
+    );
+    assert_eq!(game.logins_of("primary"), 7, "nothing reached the game");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// The primary's egress failover found the game refusing the accounts
+// through its other route as well (a stale app identity looks the same
+// from every IP) and closed its gate. It tells the standby `identity`, and
+// the standby does not log in: it would be refused alike, and its logins
+// would displace the primary's sessions. Once the identity is fixed the
+// primary serves again; the standby never logged in.
+#[tokio::test]
+async fn a_primary_gated_for_a_stale_identity_keeps_the_standby_out() {
+    let capture = testing::capture();
+    let route_a = spawn_route(426, 200).await;
+    let route_b = spawn_route(426, 200).await;
+    let (primary, root) =
+        make_egress_client(&[("primary", &route_a.url), ("standby", &route_b.url)]).await;
+    write_accounts(&root, &["10", "11"]);
+    primary.init().await.unwrap();
+    assert_eq!(primary.gate_reason(), Some(GateReason::Identity));
+    assert_eq!(primary.egress_status().gate_reason, Some("identity"));
+    let primary = Arc::new(primary);
+    assert_eq!(
+        relayed_error(&primary).await,
+        ("session_error".to_string(), Some("identity".to_string()))
+    );
+    let node = PrimaryNode::spawn(primary.clone()).await;
+    let standby_game = spawn_route(200, 200).await;
+    let (standby, standby_root) =
+        standby(&standby_game.url, &["10", "11"], LoginRateConfig::default()).await;
+    let router = standby_router(&standby, &node.url);
+    let logins = (route_a.logins(), route_b.logins());
+
+    for _ in 0..4 {
+        assert!(router.get_game_api(PROFILE, None).await.is_err());
+    }
+    assert_eq!(standby_game.logins(), 0, "the standby stayed out");
+    assert_eq!(
+        (route_a.logins(), route_b.logins()),
+        logins,
+        "and the gated primary sent nothing"
+    );
+    assert_eq!(router.status()[0].consecutive_failures, 0);
+    assert_eq!(
+        capture.counter(
+            names::ROUTER_REQUESTS,
+            &[
+                ("region", "en"),
+                ("target", "master"),
+                ("outcome", "identity_gate")
+            ]
+        ),
+        4
+    );
+
+    // A new identity reopens the gate: the primary serves again.
+    route_a.set_login_status(200);
+    std::fs::write(
+        root.join("version.json"),
+        r#"{"appVersion":"6.1.0","appHash":"hash","dataVersion":"data","assetVersion":"asset"}"#,
+    )
+    .unwrap();
+    primary.refresh_version().await.unwrap();
+    assert_eq!(primary.gate_reason(), None);
+    router.get_game_api(PROFILE, None).await.unwrap();
+    assert_eq!(standby_game.logins(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(standby_root).unwrap();
+}
+
+// The primary's own IP is refused (no other route to compare with): its
+// gate closes with `route`, and the standby covers exactly as before the
+// verdict existed. This is the standby's job for regions without egress
+// relays.
+#[tokio::test]
+async fn a_primary_gated_with_its_ip_refused_still_fails_over_to_the_standby() {
+    let primary_game = spawn_route(403, 200).await;
+    let (primary, root) = make_client(ServerRegion::En, &primary_game.url).await;
+    write_accounts(&root, &["10", "11"]);
+    primary.reload_accounts().await.unwrap();
+    assert_eq!(primary.gate_reason(), Some(GateReason::Route));
+    let primary = Arc::new(primary);
+    assert_eq!(
+        relayed_error(&primary).await,
+        ("session_error".to_string(), Some("route".to_string()))
+    );
+    let node = PrimaryNode::spawn(primary).await;
+    let standby_game = spawn_route(200, 200).await;
+    let (standby, standby_root) =
+        standby(&standby_game.url, &["10", "11"], LoginRateConfig::default()).await;
+    let router = standby_router(&standby, &node.url);
+
+    let (value, _) = router.get_game_api(PROFILE, None).await.unwrap();
+    assert_eq!(value["result"], "ok");
+    assert_eq!(standby_game.logins(), 1, "the standby logged in to serve");
+    assert_eq!(primary_game.logins(), 2, "the gated primary sent nothing");
+    assert_eq!(router.status()[0].consecutive_failures, 1);
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(standby_root).unwrap();
+}
+
+// The differential probe found no other route that reached the game (the
+// relay is down): that is no evidence about the identity, so the gate
+// tells peers `route` and a standby node still covers.
+#[tokio::test]
+async fn a_standby_route_that_never_reached_the_game_is_no_evidence() {
+    let blocked = spawn_route(403, 200).await;
+    let dead_relay = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let (client, root) =
+        make_egress_client(&[("primary", &blocked.url), ("relay", &dead_relay)]).await;
+    write_accounts(&root, &["10", "11"]);
+    client.reload_accounts().await.unwrap();
+    assert!(client.egress.is_gated());
+    assert_eq!(client.egress.active_name(), "primary");
+    assert_eq!(client.gate_reason(), Some(GateReason::Route));
+    std::fs::remove_dir_all(root).unwrap();
+}

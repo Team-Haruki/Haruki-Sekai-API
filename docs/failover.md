@@ -229,6 +229,33 @@ servers:
   supplied are never taken back by a lagging file (`VersionState`, AGENTS.md "Version
   Identity").
 
+### Master restart and session displacement
+
+A master restart (about 10 s) while the standby's router keeps calling plays out like this:
+
+1. The master target fails (connection refused); after 3 failures its breaker opens for
+   30 s and the standby serves, logging in each account it uses (first use, rationed by its
+   login budget). Each such login displaces the master's session for that account.
+2. The restarted master logs every account in at startup (sessions live in memory only),
+   which displaces the standby's sessions.
+3. Until the breaker's cooldown ends, the standby keeps serving its callers locally while
+   the master serves its own (direct) callers on the same accounts: each finds its session
+   displaced by the other's last login and logs in again (ping-pong). Both login budgets
+   bound this: once the standby's is spent, its relogin fails fast and its router hands the
+   call to the master (the last resort behind an open breaker), whose session is valid; the
+   breaker closes and the standby's sessions go unused. Futility can close the master's
+   gate meanwhile if a relogin is displaced before its retry; any working call reopens it.
+4. After the cooldown the next call is the half-open probe. The master serves it from its
+   startup sessions: no relogin, and from then on the standby does not log in.
+
+When the master did not restart but was unreachable from the standby (a partition), it
+logs in again only the accounts the standby displaced, once each, on their next use.
+
+What remains: a restart always logs every account in on the master, and up to 30 s of
+standby serving can each cost one relogin per account in use on both nodes, within the
+budgets. The fault-injection tests in `src/client/sekai_client/tests/cluster.rs` pin these
+counts.
+
 Callers reach the standby only if they know its address. Each caller needs the standby's
 URL as a backup that is used when the master's address does not answer.
 
