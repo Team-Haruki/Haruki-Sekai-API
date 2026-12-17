@@ -19,7 +19,7 @@ Migrate before upgrading to it.
 | `run_ingest` | running the binary | `run_ingest` | `master_ingest` with `ingest.source: local` |
 | Registry file state | `registry.state_dsn` empty | `master_registry` | `state_dsn`: PostgreSQL, or SQLite on a single node |
 | Registry fs blob store | `registry.blob_store: fs` (the default) | `master_registry` | `registry.blob_store: pg` (in the state database, PostgreSQL or SQLite) |
-| Producer git push | `git.enabled: true` on an API node whose region runs the master producer | `haruki-sekai-api` | `master_registry` pulls the region and pushes |
+| Producer git push | `git.enabled: true` on an API node whose region runs the master producer or the syncer | `haruki-sekai-api` | `master_registry` pulls the region and pushes |
 
 Why: none of these paths runs in the project's own deployment any more, and each
 one duplicates a maintained path. Fixes made on the maintained path have not
@@ -159,9 +159,11 @@ and `AGENTS.md`, "Master Registry" (state).
 
 ## Producer git push
 
-**What.** With `git.enabled` on an API node, the master producer commits and
-pushes its master directory after every new version, inside its publish
-pipeline.
+**What.** With `git.enabled` on an API node, the master producer (an `owner` or
+`remote_producer` region) commits and pushes its master directory after every
+new version, inside its publish pipeline. A `syncer` region (one that pulls the
+owner's bundle with `master_sync.source_url`) runs the same pipeline and pushes
+the same way, so it is deprecated with it.
 
 **Replacement.** `master_registry` owns git: it pulls the region from the
 producing node, writes it into its own worktree, commits (signed if you
@@ -180,6 +182,9 @@ servers:
       source_url: "http://<api-node>:9999"
       source_token: "<the API node's internal_tokens.master_read or internal_token>"
 ```
+
+For a `syncer` region, `source_url` may also be the owner the API node syncs
+from.
 
 On the API node set `git.enabled: false` and add the registry to
 `servers.<region>.master_sync.notify` (url `http://<registry>:9998`, token = the
@@ -201,8 +206,9 @@ release-notes language; the Chinese text is for the announcement channel).
 - Registry state in JSON files (empty `registry.state_dsn`) and the `fs` blob
   store: use a state database with `blob_store: pg`. A SQLite file works for a
   single node.
-- Git push from the master producer (`git.enabled` on an API node that produces
-  master data): let `master_registry` pull the region and push.
+- Git push from an API node (`git.enabled` on an API node whose region produces
+  master data or syncs it from the owner): let `master_registry` pull the region
+  and push.
 
 Each of these still works as before and logs one startup warning with a link to
 the migration guide (`docs/deprecations.md`); `strict_config` does not refuse
@@ -227,8 +233,8 @@ them.
   单节点部署不再需要 registry。
 - registry 状态存 JSON 文件（`registry.state_dsn` 为空）和 `fs` 内容存储：请改用状态
   数据库并设置 `blob_store: pg`。单节点可以用一个 SQLite 文件。
-- master producer 的 git 推送（产出 master 数据的 API 节点上 `git.enabled`）：请让
-  `master_registry` 拉取该区服并推送。
+- API 节点的 git 推送（产出 master 数据或从 owner 同步 master 数据的 API 节点上
+  `git.enabled`）：请让 `master_registry` 拉取该区服并推送。
 
 以上功能目前行为不变，启动时各打印一次警告并附迁移说明链接（`docs/deprecations.md`）；
 `strict_config` 不会因此拒绝启动。

@@ -4,7 +4,7 @@
 # warning and starts as before. strict_config: true refuses to start instead.
 # Keys no setting reads (typos, removed keys) are always only warned about.
 # Deprecated features (docs/deprecations.md: the in-sync ingest, run_ingest, the
-# registry's file state and fs blob store, git push from the master producer)
+# registry's file state and fs blob store, git push from an API node's producer or syncer)
 # still work; each logs one startup warning, which strict_config does not refuse.
 strict_config: false
 
@@ -17,8 +17,8 @@ strict_config: false
 proxy: ""
 jp_sekai_cookie_url: ""
 
-git: # master_registry pushes; on an API node that runs the master producer, git push is
-  # deprecated (docs/deprecations.md#producer-git-push)
+git: # master_registry pushes; on an API node whose region runs the master producer or the
+  # syncer, git push is deprecated (docs/deprecations.md#producer-git-push)
   enabled: false
   username: ""
   email: "@users.noreply.github.com"

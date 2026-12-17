@@ -29,7 +29,8 @@ pub enum Deprecated {
     /// `registry.blob_store: fs`: master file content served from the
     /// master directories.
     RegistryFsBlobStore,
-    /// `git.enabled` on an API node that runs a master producer.
+    /// `git.enabled` on an API node whose publish pipeline pushes: a region
+    /// runs a master producer or the master syncer.
     ProducerGitPush,
 }
 
@@ -66,8 +67,8 @@ impl Deprecated {
                  (content kept in the state database, PostgreSQL or SQLite)"
             }
             Deprecated::ProducerGitPush => {
-                "git push from the master producer is deprecated; let master_registry push \
-                 (it pulls this node's master data and owns git)"
+                "git push from the master producer or syncer of an API node is deprecated; let \
+                 master_registry push (it pulls this node's master data and owns git)"
             }
         }
     }
@@ -109,13 +110,14 @@ impl Config {
                 if self.master_database.enabled {
                     found.push(Deprecated::InSyncIngest);
                 }
-                let produces = self.servers.values().any(|server| {
+                // Every region whose publish pipeline runs the git stage.
+                let publishes = self.servers.values().any(|server| {
                     matches!(
                         server.inferred_master(),
-                        MasterRole::Owner | MasterRole::RemoteProducer
+                        MasterRole::Owner | MasterRole::RemoteProducer | MasterRole::Syncer
                     )
                 });
-                if self.git.enabled && produces {
+                if self.git.enabled && publishes {
                     found.push(Deprecated::ProducerGitPush);
                 }
             }
@@ -194,11 +196,11 @@ mod tests {
         assert_eq!(found(text, Program::Relay), Vec::new());
     }
 
-    /// Git on an API node is the producer's push only when a region runs a
-    /// producer (local or remote-account); the registry's push is not
-    /// deprecated.
+    /// Git on an API node is the publish pipeline's push only when a region
+    /// runs a producer (local or remote-account) or the syncer; the
+    /// registry's push is not deprecated.
     #[test]
-    fn producer_git_push_needs_git_and_a_producer() {
+    fn producer_git_push_needs_git_and_a_publishing_region() {
         let owner = "backend: {}\ngit: {enabled: true}\nservers: {jp: {enabled: true, \
                      enable_master_updater: true, master_updater_cron: '7 * * * * *'}}\n";
         assert_eq!(
@@ -214,7 +216,13 @@ mod tests {
         );
         let syncer = "backend: {}\ngit: {enabled: true}\nservers: {jp: {enabled: true, \
                       master_sync: {source_url: 'http://10.0.0.1:9999'}}}\n";
-        assert_eq!(found(syncer, Program::Api), Vec::new());
+        assert_eq!(
+            found(syncer, Program::Api),
+            vec![Deprecated::ProducerGitPush]
+        );
+        // A region that neither produces nor syncs pushes nothing.
+        let serving = "backend: {}\ngit: {enabled: true}\nservers: {jp: {enabled: true}}\n";
+        assert_eq!(found(serving, Program::Api), Vec::new());
         let no_git = owner.replace("git: {enabled: true}", "git: {enabled: false}");
         assert_eq!(found(&no_git, Program::Api), Vec::new());
         // The registry owns git: never reported there.

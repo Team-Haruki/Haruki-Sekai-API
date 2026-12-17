@@ -45,7 +45,7 @@ URLs to the relative path before using this endpoint.
 
 ## Deprecations
 
-The in-sync ingest (`master_database`), `run_ingest`, the registry's JSON-file state and `fs` blob store, and git push from the master producer still work but are removed in the next major version. [docs/deprecations.md](docs/deprecations.md) explains how to migrate.
+The in-sync ingest (`master_database`), `run_ingest`, the registry's JSON-file state and `fs` blob store, and git push from an API node's master producer or syncer still work but are removed in the next major version. [docs/deprecations.md](docs/deprecations.md) explains how to migrate.
 
 ## Nuverse Schema
 

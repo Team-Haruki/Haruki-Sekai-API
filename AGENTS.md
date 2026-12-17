@@ -298,7 +298,7 @@ docs/
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
   deprecations.md          – Deprecated features (in-sync ingest, run_ingest, registry file
-                             state and fs blobs, producer git push): why, how to migrate,
+                             state and fs blobs, API-node git push): why, how to migrate,
                              release-notes draft (English and Chinese)
   migrations/              – Hand-written, idempotent DDL for ingest targets that run with
                              `create_tables: false`; apply before shipping a schema_info.json
@@ -947,7 +947,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
 Paths no production node uses are deprecated for one major version, then removed; never delete
 one before that (external users build against the lib and run the binaries). Deprecated now: the
 in-sync ingest (`master_database.enabled`, API and registry), `run_ingest`, registry file state
-(`state_dsn` empty) and the fs blob store, git push on an API node that runs a master producer.
+(`state_dsn` empty) and the fs blob store, git push on an API node whose region runs a master
+producer or the syncer.
 Rules:
 
 - A deprecated feature keeps working unchanged. Its binary logs it once at startup

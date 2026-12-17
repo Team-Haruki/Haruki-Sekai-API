@@ -176,7 +176,7 @@ Deprecated: <setting>: <what replaces it> (removed in the next major version; mi
 
 | Binary | Deprecated when |
 |---|---|
-| `haruki-sekai-api` | `master_database.enabled` (in-sync ingest); `git.enabled` while a region runs the master producer (`owner` or `remote_producer`) |
+| `haruki-sekai-api` | `master_database.enabled` (in-sync ingest); `git.enabled` while a region runs the master producer or the syncer (`owner`, `remote_producer` or `syncer`) |
 | `master_registry` | `master_database.enabled`; `registry.state_dsn` empty (file state); `registry.blob_store: fs` |
 | `run_ingest` | always (the binary itself) |
 
