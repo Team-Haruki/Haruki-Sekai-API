@@ -61,6 +61,9 @@ src/
   lib.rs                   – Public modules, AppState struct, RequestCoalescer alias
   config.rs                – YAML config structs with serde defaults (docs/configuration.md)
   config/
+    auth.rs                – Config::auth_settings: the `auth` section resolved (simple JWT
+                             derived from the legacy fields when not switched; enabled but
+                             unusable = startup error), AuthSettings / HydraSettings
     load.rs                – Config::load / load_file(Program) / from_yaml: the typed parse,
                              the keys no setting reads (ConfigFile::unknown_keys, via
                              serde_ignored, plus the external account_provider's own)
@@ -71,6 +74,17 @@ src/
                              fields (what the API runs), declared `serve` / `master`
     validate.rs            – Config::validate(Program) (every problem, with its path),
                              ConfigFile::startup_check (logs; strict_config fails the start)
+  auth.rs                  – Public API auth (docs/auth.md): Authenticator trait, Auth
+                             (header dispatch, open mode, /health `auth`), AuthUser
+  auth/
+    simple_jwt.rs          – SimpleJwtAuthenticator: x-haruki-sekai-token, HS256, users DB
+                             grants, Redis cache, exp only when present
+    hydra.rs               – HydraAuthenticator: Authorization: Bearer JWT access tokens (iss,
+                             exp, nbf, aud, required scopes, per-region scope)
+    jwks.rs                – JwksStore: the issuer's signing keys (timeout, scheduled and
+                             unknown-kid refresh, rate limit, single flight, disk cache)
+    test_keys.rs           – Test-only RSA / EC keys generated in-process, their JWKS
+    tests.rs               – Dispatch, Hydra validation and JWKS tests (local fake issuer)
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
   image_cache.rs           – Single-flight (+ 60 s memory for content-hashed paths) for the public image routes
   utils.rs                 – retry_async(), CachedResource<T>
@@ -100,7 +114,8 @@ src/
                              internal routes + /metrics unless `backend.internal_listen`),
                              `create_internal_router` (internal routes + /metrics only)
     apis.rs                – Handler functions (profile, system, ranking proxies)
-    middleware.rs           – JWT auth middleware with Redis caching
+    middleware.rs           – Auth layer of the authenticated routes: `AppState::auth`
+                             (`crate::auth::Auth`), refusals as the API error body
     image.rs               – Image/blob proxies (MySekai, housing/profile-card
                              thumbnails, custom music score) via RegionRouter; the public
                              (no-auth) routes go through `RegionRouter::get_public_image`
@@ -244,6 +259,8 @@ tools/
 docs/
   configuration.md         – Config loading, unknown keys, secret indirection, region roles,
                              startup checks and strict_config
+  auth.md                  – Public API auth: simple JWT and Hydra, dispatch, open mode,
+                             legacy derivation, startup errors, signing keys, rollout
   nuverse-schema-guide.md  – Nuverse schema assets: layout, field naming, update workflow
   metrics.md               – Every Prometheus metric, its labels, access and suggested alerts
   internal-protocol.md     – /internal conventions, endpoint→capability table, tokens and
@@ -266,6 +283,9 @@ src/testdata/wire/         – Exact wire bytes of every /internal DTO and notic
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
 tests/module_boundaries.rs – Fails when src/registry or src/ingest imports crate::api or
                              crate::client
+tests/startup_auth.rs      – Runs the API binary per auth setup: an unusable scheme stops it
+                             before any login; open mode, legacy simple JWT and Hydra (local
+                             fake issuer) answer as configured
 tests/startup_listeners.rs – Runs the API binary with an unusable internal_listen: it must
                              exit before any login (a counting fake game server sees nothing)
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
@@ -607,6 +627,29 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `needs_login_on` is true when that is not the current epoch, which covers a login that
   was still in flight when the region switched
 - `/health` also lists an enabled region whose client failed to initialise (0 sessions)
+
+### Public API Auth (`auth.rs`, `docs/auth.md`)
+- Two `Authenticator`s, each switched on its own (`auth.simple_jwt`, `auth.hydra`):
+  `SimpleJwtAuthenticator` (`x-haruki-sekai-token`) and `HydraAuthenticator` (`Authorization:
+  Bearer`, JWT access tokens checked locally against the JWKS). `Auth::authorize` picks the
+  scheme by header (simple first when both headers are sent); a token a scheme refuses is never
+  tried against the other, and a header of a scheme that is off is ignored (`Missing token`)
+- Both off is open mode, on purpose (never "fix" it to fail closed), but loud: a startup banner
+  and `/health` `"auth":{"mode":"open"}`. `/health` `auth` is absent on a simple-JWT-only node
+  (production): keep it that way, and never let it change `status`
+- Legacy derivation: while `auth.simple_jwt.enabled` is absent, simple JWT is on exactly when
+  `database.enabled` and the signing key are set (as before the section existed). An enabled
+  scheme that cannot work is a startup error in `main` (`Config::auth_settings`), before any
+  login, `strict_config` or not; only the derived case stays a `validate` warning
+- Simple JWT keeps its messages, statuses, Redis key and 300 s TTL byte for byte (the
+  `api::middleware` router tests pin them); `exp` is checked only when present and non-null. The
+  users database stays fail-closed (unreachable at startup: no start; later: 500)
+- Hydra: `iss` exact, `exp` required, `aud` required when `audience` is set, scopes from `scp`
+  or `scope`. JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
+  at most once per `jwks_min_refresh_secs` (single flight); the disk cache is loaded before the
+  first fetch and a failed startup fetch is never fatal. Only asymmetric algorithms
+- `AppState::auth` is built in `main` (`Auth::from_settings`); `AppState::jwt_secret` is kept for
+  library users only. A test `AppState` defaults to open mode
 
 ### Metrics (`telemetry.rs`, `docs/metrics.md`)
 - `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` (over
@@ -1043,7 +1086,9 @@ from `schema_info.json`). At startup (`db::connect_dependencies`) Redis and the 
 may be down: Redis starts as an empty `RedisSlot` (caches skipped, as if disabled) filled by a
 background reconnect, the master pool connects lazily with a background ping
 (`PendingConnection`). The users database must stay fail-closed: with `database.enabled` an
-unreachable one stops the server, because `db: None` is open mode. `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
+unreachable one stops the server (simple JWT without its database would be open mode). The
+`auth` section (`docs/auth.md`) switches simple JWT and Hydra; without it simple JWT is derived
+from `database.enabled` and the signing key. `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
 `app_hash_updater_cron` are deprecated and ignored (a startup warning names them).
 
 Loading and checks (`src/config/`, `docs/configuration.md`):
