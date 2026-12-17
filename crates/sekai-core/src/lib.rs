@@ -12,4 +12,4 @@ pub mod tables;
 pub mod version;
 
 pub use error::{CoreError, ErrorKind};
-pub use region::ServerRegion;
+pub use region::{ProtocolFamily, ServerRegion};

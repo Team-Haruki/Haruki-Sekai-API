@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 
 /// Re-exported from `sekai-core`, where every role shares it.
-pub use sekai_core::ServerRegion;
+pub use sekai_core::{ProtocolFamily, ServerRegion};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RedisConfig {
