@@ -90,8 +90,9 @@ listener is bound or account logs in (it must never quietly run the API open):
 
 - `simple_jwt.enabled: true` with an empty signing key, `database.enabled: false` or an empty
   `database.dsn`
-- `hydra.enabled: true` with an empty or non-http(s) `issuer` or `jwks_url`; none of `audience`,
-  `required_scopes`,
+- `hydra.enabled: true` with an empty or non-http(s) `issuer`; a `jwks_url` that is set but is
+  not an http(s) URL (an empty `jwks_url` is not an error: it defaults to the issuer without its
+  trailing `/` plus `/.well-known/jwks.json`); none of `audience`, `required_scopes`,
   `region_scope_template` and `allowed_client_ids` (every token the issuer signs, for any client,
   would pass); a `region_scope_template` without `{region}`; an empty or unknown `algorithms`
   entry (HMAC and `none` are never accepted); a zero interval or timeout
