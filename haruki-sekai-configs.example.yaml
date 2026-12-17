@@ -393,8 +393,13 @@ servers:
     # fails at once instead of reaching the game. Startup, account-set
     # reloads and the every-minute version check are never refused.
     # burst: 0 (default) is twice the region's account count, at least 10;
-    # per_minute: 0 turns it off (logged at startup); a negative or
-    # non-finite per_minute is a config error.
+    # per_minute: 0 turns it off (logged at startup; it then never refuses
+    # a login, whatever burst says); a negative or non-finite per_minute is
+    # a config error.
+    # Recommended for the first deploy of a release that introduces the
+    # budget: write `login_rate: {per_minute: 0}` under every region, watch
+    # login rates for a week, then remove it to switch the budget on
+    # (docs/failover.md, "Login budget").
     # login_rate:
     #   burst: 0
     #   per_minute: 6

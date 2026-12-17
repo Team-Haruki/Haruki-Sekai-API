@@ -471,6 +471,38 @@ async fn a_relogin_storm_is_cut_off_by_the_login_budget() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+// The first-deploy switch `login_rate: {per_minute: 0}` turns the budget
+// off: it never throttles, not after a burst either (a set `burst` does not
+// make it "burst, then never refill"). The same storm as above sends every
+// relogin.
+#[tokio::test]
+async fn per_minute_zero_turns_the_login_budget_off() {
+    let capture = testing::capture();
+    let game = DisplacingGame::spawn().await;
+    for yaml in [
+        "login_rate: {per_minute: 0}",
+        "login_rate: {burst: 1, per_minute: 0}",
+    ] {
+        let off: crate::config::ServerConfig = serde_yaml::from_str(yaml).unwrap();
+        let root = temp_dir("cluster_budget_off");
+        let client = primary(&root, &game.url, &["10"], off.login_rate).await;
+        assert!(!client.login_budget.is_enabled(), "{yaml}");
+        let before = game.logins_of("primary");
+        game.displace_after_call.store(true, Ordering::SeqCst);
+        for _ in 0..20 {
+            client.get_game_api(PROFILE, None).await.unwrap();
+        }
+        game.displace_after_call.store(false, Ordering::SeqCst);
+        // The first call used the startup login; each one after it relogged.
+        assert_eq!(game.logins_of("primary"), before + 19, "{yaml}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(
+        capture.counter(names::LOGIN_THROTTLED, &[("region", "en")]),
+        0
+    );
+}
+
 // The primary's egress failover found the game refusing the accounts
 // through its other route as well (a stale app identity looks the same
 // from every IP) and closed its gate. It tells the standby `identity`, and

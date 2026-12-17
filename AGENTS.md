@@ -627,7 +627,8 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   refuses with; any other error fails over at the peer as before
 - Relogins are rationed by the region's `LoginBudget` (`servers.<region>.login_rate`, on by
   default: burst 2 × accounts (at least 10), 6 per minute; `per_minute: 0` turns it off with a
-  startup warning, a negative or non-finite value fails config loading). `login_locked(api, LoginCause)`:
+  startup warning and then never refuses, whatever `burst` says, which makes it the
+  documented first-deploy switch in `docs/failover.md`; a negative or non-finite value fails config loading). `login_locked(api, LoginCause)`:
   `Relogin` (recoveries, logins before first use, the Provider first use) takes a token after
   the gate check and, with none left, fails with `SessionError` without sending or judging
   anything; `Load` (`login`: startup, reloads, witnesses) is never refused. Version checks
