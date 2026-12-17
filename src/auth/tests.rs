@@ -881,6 +881,34 @@ async fn every_combination_of_schemes_dispatches_by_header() {
     );
 }
 
+// A library user that fills `AppState::auth` with a default, or builds an
+// `Auth` with no scheme, must never get open mode by accident: only
+// `Auth::open()` (or a config with both schemes off) is open.
+#[tokio::test]
+async fn an_auth_without_a_scheme_refuses_unless_asked_to_be_open() {
+    let good_simple = simple_token(SIMPLE_KEY);
+    let missing = refused(StatusCode::UNAUTHORIZED, "Missing token");
+    for (name, auth) in [
+        ("Auth::default()", Auth::default()),
+        ("Auth::new(None, None)", Auth::new(None, None)),
+        ("Auth::deny_all()", Auth::deny_all()),
+        (
+            "Arc::<Auth>::default()",
+            Arc::try_unwrap(Arc::<Auth>::default()).ok().unwrap(),
+        ),
+    ] {
+        assert!(!auth.is_open(), "{name}");
+        assert_eq!(authorize(&auth, None, None).await, missing, "{name}");
+        assert_eq!(
+            authorize(&auth, Some(&good_simple), Some("Bearer garbage")).await,
+            missing,
+            "{name}"
+        );
+        assert_eq!(auth.health(), None, "{name}: no /health field");
+    }
+    assert!(Auth::open().is_open());
+}
+
 #[tokio::test]
 async fn the_server_comes_from_the_path() {
     let issuer = issuer_with(&[rsa_a()]).await;

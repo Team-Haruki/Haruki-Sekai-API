@@ -9,9 +9,12 @@
 //!   an OAuth2 server checked against its JWKS (`hydra`, `jwks`)
 //!
 //! [`Auth`] picks the scheme by header and never tries a presented token
-//! against the other scheme. Both off is open mode: every authenticated
-//! route is public, deliberately (a loud startup warning and `/health`
-//! `auth.mode: "open"` say so).
+//! against the other scheme. A config with both off is open mode: every
+//! authenticated route is public, deliberately (a loud startup warning and
+//! `/health` `auth.mode: "open"` say so). Open mode is only ever explicit
+//! ([`Auth::open`], or [`Auth::from_settings`] on such a config): an
+//! [`Auth`] built any other way with no scheme (`Auth::default()`,
+//! `Auth::new(None, None)`) refuses every request.
 
 use std::sync::Arc;
 
@@ -77,20 +80,47 @@ pub trait Authenticator: Send + Sync {
     ) -> BoxFuture<'a, Result<AuthUser, AuthFailure>>;
 }
 
-/// The public API's authentication: the schemes that are on. The default
-/// (and [`Auth::open`]) is open mode.
-#[derive(Default)]
+/// The public API's authentication: the schemes that are on, or open mode.
+/// The default refuses every request (`401 Missing token`): open mode is
+/// only ever asked for ([`Auth::open`]).
 pub struct Auth {
     simple_jwt: Option<Arc<SimpleJwtAuthenticator>>,
     hydra: Option<Arc<HydraAuthenticator>>,
+    /// Open mode, asked for explicitly: no token is read.
+    open: bool,
+}
+
+impl Default for Auth {
+    /// No scheme and not open: every request is refused. A library user
+    /// that fills `AppState::auth` with a default never runs open by
+    /// accident.
+    fn default() -> Self {
+        Self::deny_all()
+    }
 }
 
 impl Auth {
     /// Open mode: no scheme, every authenticated route is public.
     pub fn open() -> Self {
-        Self::default()
+        Self {
+            simple_jwt: None,
+            hydra: None,
+            open: true,
+        }
     }
 
+    /// No scheme and not open: every authenticated request is refused with
+    /// `401 Missing token`.
+    pub fn deny_all() -> Self {
+        Self {
+            simple_jwt: None,
+            hydra: None,
+            open: false,
+        }
+    }
+
+    /// The given schemes. With neither this refuses every request (it is
+    /// never open mode: use [`Auth::open`] for that).
     pub fn new(
         simple_jwt: Option<SimpleJwtAuthenticator>,
         hydra: Option<HydraAuthenticator>,
@@ -98,6 +128,7 @@ impl Auth {
         Self {
             simple_jwt: simple_jwt.map(Arc::new),
             hydra: hydra.map(Arc::new),
+            open: false,
         }
     }
 
@@ -105,12 +136,16 @@ impl Auth {
     /// the users database `db` (required when simple JWT is on, as
     /// `db::connect_dependencies` guarantees: `database.enabled`), Hydra
     /// with its keys loaded (`HydraAuthenticator::start`: disk cache, one
-    /// bounded fetch, scheduled refreshes).
+    /// bounded fetch, scheduled refreshes). Settings with both schemes off
+    /// are open mode (the config asked for it; `main` logs the banner).
     pub async fn from_settings(
         settings: &crate::config::AuthSettings,
         db: Option<&sea_orm::DatabaseConnection>,
         redis: &crate::db::RedisSlot,
     ) -> anyhow::Result<Self> {
+        if settings.is_open() {
+            return Ok(Self::open());
+        }
         let simple_jwt = match &settings.simple_jwt {
             Some(simple) => {
                 let db = db.ok_or_else(|| {
@@ -136,9 +171,10 @@ impl Auth {
         Ok(Self::new(simple_jwt, hydra))
     }
 
-    /// Neither scheme is on.
+    /// Open mode: every authenticated route is public. False for an
+    /// [`Auth`] that refuses everything (no scheme, not open).
     pub fn is_open(&self) -> bool {
-        self.simple_jwt.is_none() && self.hydra.is_none()
+        self.open
     }
 
     pub fn hydra(&self) -> Option<&Arc<HydraAuthenticator>> {
@@ -146,7 +182,8 @@ impl Auth {
     }
 
     /// Authenticate a request to `path`. `Ok(None)` in open mode (no
-    /// header is even read). Dispatch: `x-haruki-sekai-token` goes to simple
+    /// header is even read); with no scheme and not open, `401 Missing
+    /// token` whatever is sent. Dispatch: `x-haruki-sekai-token` goes to simple
     /// JWT when it is on, else `Authorization` to Hydra when it is on; a
     /// header of a scheme that is off is ignored, so with no usable header
     /// the answer is 401 `Missing token`. A token a scheme refuses is never
@@ -177,7 +214,7 @@ impl Auth {
 
     /// The `/health` `auth` field: present in open mode and when Hydra is
     /// on, absent otherwise (a simple-JWT-only node's `/health` is
-    /// unchanged).
+    /// unchanged; so is a deny-all one's).
     pub fn health(&self) -> Option<AuthHealth> {
         if self.is_open() {
             return Some(AuthHealth {

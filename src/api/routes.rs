@@ -377,7 +377,7 @@ mod tests {
             master_db_pending: Default::default(),
             redis: Default::default(),
             jwt_secret: None,
-            auth: Default::default(),
+            auth: Arc::new(crate::auth::Auth::open()),
             coalescer: Arc::new(RequestCoalescer::default()),
         })
     }

@@ -69,7 +69,9 @@ pub struct AppState {
     /// users; the API authenticates with `auth`.
     pub jwt_secret: Option<String>,
     /// The public API's authentication (`crate::auth`): the schemes that are
-    /// on. The default is open mode.
+    /// on. The default (`Auth::default()`) refuses every request; open mode
+    /// is only `Auth::open()` (`main` builds it from the config with
+    /// `Auth::from_settings`).
     pub auth: Arc<crate::auth::Auth>,
     pub coalescer: Arc<RequestCoalescer>,
 }

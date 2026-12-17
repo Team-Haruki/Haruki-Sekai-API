@@ -228,6 +228,26 @@ mod tests {
             }
         }
 
+        // An `AppState` whose `auth` is a default (as a library user may
+        // write) refuses every authenticated route: never open mode.
+        #[tokio::test]
+        async fn a_default_auth_refuses_every_authenticated_route() {
+            let (mut state, hits) = state(Some(users_db(&["jp"]).await), Some(SECRET)).await;
+            state.auth = Default::default();
+            let state = Arc::new(state);
+            for (method, path) in AUTHED {
+                for token in [None, Some(user_token())] {
+                    let (status, body) = call(&state, method, path, token.as_deref()).await;
+                    assert_eq!(
+                        (status, body),
+                        (StatusCode::UNAUTHORIZED, failed(401, "Missing token")),
+                        "{method} {path}"
+                    );
+                }
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reached the game");
+        }
+
         #[tokio::test]
         async fn a_valid_token_with_a_grant_reaches_the_handler() {
             let (state, hits) = state(Some(users_db(&["jp"]).await), Some(SECRET)).await;

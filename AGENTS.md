@@ -698,8 +698,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   Bearer`, JWT access tokens checked locally against the JWKS). `Auth::authorize` picks the
   scheme by header (simple first when both headers are sent); a token a scheme refuses is never
   tried against the other, and a header of a scheme that is off is ignored (`Missing token`)
-- Both off is open mode, on purpose (never "fix" it to fail closed), but loud: a startup banner
-  and `/health` `"auth":{"mode":"open"}`. `/health` `auth` is absent on a simple-JWT-only node
+- A config with both off is open mode, on purpose (never "fix" it to fail closed), but loud: a
+  startup banner and `/health` `"auth":{"mode":"open"}`. Open mode is explicit only
+  (`Auth::open()`, or `Auth::from_settings` on such a config): `Auth::default()` and
+  `Auth::new(None, None)` refuse everything (401 `Missing token`), so a library `AppState` with a
+  default `auth` is never open. `/health` `auth` is absent on a simple-JWT-only node
   (production): keep it that way, and never let it change `status`
 - Legacy derivation: while `auth.simple_jwt.enabled` is absent, simple JWT is on exactly when
   `database.enabled` and the signing key are set (as before the section existed). An enabled
@@ -716,7 +719,7 @@ See `docs/failover.md` for the three roles and their config. Rules:
   startup and scheduled fetches never consume it, or a rotated key is refused until it reopens); the disk cache is loaded before the
   first fetch and a failed startup fetch is never fatal. Only asymmetric algorithms
 - `AppState::auth` is built in `main` (`Auth::from_settings`); `AppState::jwt_secret` is kept for
-  library users only. A test `AppState` defaults to open mode
+  library users only. Test `AppState`s ask for open mode explicitly (`Auth::open()`)
 
 ### Metrics (`telemetry.rs`, `docs/metrics.md`)
 - `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` (over
@@ -1117,7 +1120,7 @@ Rules:
   what the game servers see, and say so in the commit
 - Router-level behaviour (auth, `/internal` gating) is tested through
   `create_router(state).oneshot(...)`; `test_support` has a fake Redis, a fake peer node and a
-  bare `AppState`
+  bare `AppState` (open mode, explicitly)
 - Master decoder changes: run the byte-equality harness on the private fixtures
   (`docs/master-fixtures.md`) before shipping
 - Return type: `anyhow::Result<()>` for tests with fallible operations

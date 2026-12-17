@@ -50,6 +50,11 @@ instead (`"auth":{"mode":"enforced","hydra":{"keys":2,"source":"remote","lastRef
 plus `lastFailureAt` while the last fetch failed). A node with only simple JWT has no `auth`
 field: its `/health` is unchanged. The field never changes `status`.
 
+Open mode only ever comes from the configuration (both schemes off, `Auth::from_settings`) or an
+explicit `Auth::open()`. For code that embeds the API as a library, `Auth::default()` (and so
+`AppState { auth: Default::default(), .. }`) and `Auth::new(None, None)` refuse every
+authenticated request with `401 Missing token` and add no `/health` field.
+
 ## Configuration
 
 ```yaml
