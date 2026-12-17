@@ -62,6 +62,7 @@ pub mod names {
     pub const MASTER_RUN_DURATION: &str = "haruki_sekai_master_run_duration_seconds";
     pub const MASTER_DATA_VERSION: &str = "haruki_sekai_master_data_version_info";
     pub const MASTER_DOWNLOAD_BYTES: &str = "haruki_sekai_master_download_bytes_total";
+    pub const ASSET_UPDATER_CALLS: &str = "haruki_sekai_asset_updater_calls_total";
 
     pub const REGISTRY_PUBLISHES: &str = "haruki_sekai_registry_publishes_total";
     pub const REGISTRY_LAST_PUBLISH: &str = "haruki_sekai_registry_last_publish_timestamp_seconds";
@@ -498,6 +499,15 @@ fn set_data_version(
 
 pub fn master_download_bytes(region: ServerRegion, bytes: u64) {
     counter!(names::MASTER_DOWNLOAD_BYTES, "region" => region.as_str()).increment(bytes);
+}
+
+/// One asset-updater notification outcome: `ok`, `error_status`,
+/// `disabled` (409 "is disabled"), `busy_gave_up` (409 after every retry),
+/// `network_error`, `already_running` (the same version's calls were still
+/// running), `superseded` (a newer version stopped them).
+pub fn asset_updater_call(region: ServerRegion, outcome: &'static str) {
+    counter!(names::ASSET_UPDATER_CALLS, "region" => region.as_str(), "outcome" => outcome)
+        .increment(1);
 }
 
 // ---- registry ------------------------------------------------------------

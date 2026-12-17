@@ -4,7 +4,7 @@
 //!
 //! - `versions`: what a check calls for (master, assets, version file)
 //! - `backoff`: per-version failure backoff
-//! - `asset_updater`: the asset-updater calls
+//! - `asset_updater`: the asset-updater notification (in the background)
 //! - `download`: payload download and streaming decode (`DECODE_GATE`)
 //! - `notify`: the `master-updated` webhook to pulling nodes
 
@@ -58,8 +58,8 @@ pub struct MasterUpdater {
     /// ([`LocalAccounts`]) or a peer's ([`RemoteMasterSource`]: login probe
     /// + relayed split bytes).
     versions: Box<dyn VersionSource>,
-    /// `asset_updater_servers`.
-    asset_updaters: AssetUpdaterNotifier,
+    /// `asset_updater_servers`, called in the background.
+    asset_updaters: Arc<AssetUpdaterNotifier>,
     update_lock: tokio::sync::Mutex<()>,
     /// Everything after the download: prune, ingest, version, git, notify.
     publisher: MasterPublisher,
@@ -111,7 +111,11 @@ impl MasterUpdater {
 
         Self {
             region,
-            asset_updaters: AssetUpdaterNotifier::new(region, asset_updater_servers, http_client),
+            asset_updaters: Arc::new(AssetUpdaterNotifier::new(
+                region,
+                asset_updater_servers,
+                http_client,
+            )),
             ctx,
             versions,
             update_lock: tokio::sync::Mutex::new(()),
@@ -197,8 +201,8 @@ impl MasterUpdater {
         result
     }
 
-    /// Everything after the version check: asset updaters, download and
-    /// decode, then the publish pipeline.
+    /// Everything after the version check: asset updaters (in the
+    /// background), download and decode, then the publish pipeline.
     async fn produce(
         &self,
         check: &VersionCheck<'_>,
@@ -210,14 +214,12 @@ impl MasterUpdater {
         let remote_app = check.remote_app.as_ref();
         if need_asset_update {
             let app_version = self.login_app_version(remote_app);
-            self.asset_updaters
-                .call_all(&AssetUpdaterPayload::new(
-                    self.region,
-                    &login_response.asset_version,
-                    &login_response.asset_hash,
-                    &app_version,
-                ))
-                .await;
+            self.asset_updaters.notify(AssetUpdaterPayload::new(
+                self.region,
+                &login_response.asset_version,
+                &login_response.asset_hash,
+                &app_version,
+            ));
         }
         let retry_ingest = !need_master_update && self.publisher.ingest_failed();
         if retry_ingest {

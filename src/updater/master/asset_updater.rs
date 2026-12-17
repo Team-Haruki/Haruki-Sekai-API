@@ -1,6 +1,13 @@
 //! Asset-updater notification: on an asset version change the producer
 //! tells every `asset_updater_servers` entry that accepts the region.
+//!
+//! The calls run in the background ([`AssetUpdaterNotifier::notify`]), so a
+//! slow or busy updater (a 409 "job running" is retried every 60 s, up to
+//! ten times) never holds back the master download and publish. A call for
+//! the asset version already being notified is not started twice; a newer
+//! one replaces the calls of the older.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -49,11 +56,18 @@ impl AssetUpdaterPayload {
     }
 }
 
+/// The calls currently running in the background, and what they announce.
+struct Running {
+    payload: AssetUpdaterPayload,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// The asset updaters of one region's producer.
 pub(super) struct AssetUpdaterNotifier {
     region: ServerRegion,
     servers: Vec<AssetUpdaterInfo>,
     http: reqwest::Client,
+    running: parking_lot::Mutex<Option<Running>>,
 }
 
 impl AssetUpdaterNotifier {
@@ -66,6 +80,7 @@ impl AssetUpdaterNotifier {
             region,
             servers,
             http,
+            running: parking_lot::Mutex::new(None),
         }
     }
 
@@ -74,6 +89,38 @@ impl AssetUpdaterNotifier {
             .iter()
             .filter(|info| info.accepts(self.region))
             .collect()
+    }
+
+    /// Start the calls for `payload` in the background and return at once.
+    /// Calls for the same payload still running are left to finish (nothing
+    /// new is started); calls for another payload are stopped first, since
+    /// a newer asset version supersedes them.
+    pub(super) fn notify(self: &Arc<Self>, payload: AssetUpdaterPayload) {
+        if self.targets().is_empty() {
+            return;
+        }
+        let region = self.region.as_str().to_uppercase();
+        let mut running = self.running.lock();
+        if let Some(previous) = running.as_ref().filter(|r| !r.task.is_finished()) {
+            if previous.payload == payload {
+                info!(
+                    "{} Asset updater calls for assetVersion {} are still running; not starting them again",
+                    region, payload.asset_version
+                );
+                crate::telemetry::asset_updater_call(self.region, "already_running");
+                return;
+            }
+            info!(
+                "{} Asset updater calls for assetVersion {} superseded by {}",
+                region, previous.payload.asset_version, payload.asset_version
+            );
+            previous.task.abort();
+            crate::telemetry::asset_updater_call(self.region, "superseded");
+        }
+        let this = self.clone();
+        let task_payload = payload.clone();
+        let task = tokio::spawn(async move { this.call_all(&task_payload).await });
+        *running = Some(Running { payload, task });
     }
 
     /// Call every accepting updater with `payload`, concurrently, until each
@@ -100,8 +147,19 @@ impl AssetUpdaterNotifier {
         );
     }
 
-    /// One updater, 409 retries included.
     async fn call(&self, info: &AssetUpdaterInfo, payload: &AssetUpdaterPayload) {
+        let outcome = self.call_outcome(info, payload).await;
+        crate::telemetry::asset_updater_call(self.region, outcome);
+    }
+
+    /// One updater, 409 retries included. Returns the outcome for the
+    /// metrics: `ok`, `error_status`, `disabled`, `busy_gave_up`,
+    /// `network_error`.
+    async fn call_outcome(
+        &self,
+        info: &AssetUpdaterInfo,
+        payload: &AssetUpdaterPayload,
+    ) -> &'static str {
         let endpoint = &info.url;
         let region = self.region.as_str().to_uppercase();
         let mut conflict_retries = 0u8;
@@ -124,7 +182,7 @@ impl AssetUpdaterNotifier {
                         "{} Asset updater call to {} failed: {}",
                         region, endpoint, e
                     );
-                    return;
+                    return "network_error";
                 }
             };
             if resp.status().as_u16() == 409 {
@@ -137,14 +195,14 @@ impl AssetUpdaterNotifier {
                         endpoint,
                         body.chars().take(200).collect::<String>()
                     );
-                    return;
+                    return "disabled";
                 }
                 if conflict_retries >= ASSET_UPDATER_MAX_CONFLICT_RETRIES {
                     warn!(
                         "{} Asset updater call to {} kept returning 409; giving up after {} retries",
                         region, endpoint, ASSET_UPDATER_MAX_CONFLICT_RETRIES
                     );
-                    return;
+                    return "busy_gave_up";
                 }
                 conflict_retries += 1;
                 warn!(
@@ -166,8 +224,18 @@ impl AssetUpdaterNotifier {
                     endpoint,
                     resp.status()
                 );
+                return "error_status";
             }
-            return;
+            return "ok";
         }
+    }
+
+    /// Whether background calls are still running.
+    #[cfg(test)]
+    pub(super) fn is_running(&self) -> bool {
+        self.running
+            .lock()
+            .as_ref()
+            .is_some_and(|r| !r.task.is_finished())
     }
 }

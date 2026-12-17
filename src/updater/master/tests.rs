@@ -1718,6 +1718,91 @@ async fn check_update_returns_cleanly_without_session_or_version_file() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The probe of a Nuverse version newer than `version_info` (cdnVersion 160,
+/// a new assetVersion): a check calls the asset updaters and produces it.
+fn nuverse_probe() -> Vec<u8> {
+    serde_json::to_vec(&LoginProbeResponse {
+        ok: true,
+        kind: None,
+        message: None,
+        data_version: "6.0.0.49".to_string(),
+        asset_version: "6.0.0.2".to_string(),
+        asset_hash: "new-asset".to_string(),
+        cdn_version: 160,
+        suite_master_split_path: Vec::new(),
+        app_version: String::new(),
+        app_hash: String::new(),
+    })
+    .unwrap()
+}
+
+/// A busy asset updater (409 "job running", retried every 60 s) no longer
+/// holds back the master: the check publishes while the calls go on in the
+/// background, and the next check does not start them again.
+#[tokio::test]
+async fn asset_updater_calls_do_not_block_the_publish() {
+    let (busy, hits, busy_task) =
+        spawn_counting_server(409, r#"{"error":"job already running"}"#).await;
+    let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+    let (url, server) = spawn_update_server(UpdateReply {
+        probe: nuverse_probe(),
+        master: cryptor
+            .pack(&serde_json::json!({"cards": [{"id": 1}]}))
+            .unwrap(),
+    })
+    .await;
+    let root = temp_dir();
+    let updater = remote_updater_with(
+        ServerRegion::Cn,
+        &url,
+        &root,
+        vec![AssetUpdaterInfo {
+            url: busy,
+            authorization: String::new(),
+            regions: Vec::new(),
+        }],
+    );
+    tokio::time::timeout(Duration::from_secs(10), updater.check_update())
+        .await
+        .expect("the check does not wait for the asset updater");
+    let persisted: VersionInfo =
+        sonic_rs::from_slice(&std::fs::read(root.join("version.json")).unwrap()).unwrap();
+    assert_eq!(persisted.cdn_version, 160, "published");
+    assert!(root.join("master/cards.json").exists());
+    // The call was made (in the background) and is waiting out its 409.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "asset updater called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(updater.asset_updaters.is_running());
+    // The same version's calls are not started twice.
+    updater.asset_updaters.notify(AssetUpdaterPayload::new(
+        ServerRegion::Cn,
+        "6.0.0.2",
+        "new-asset",
+        // The account node reported no appVersion.
+        "",
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A newer version replaces them.
+    updater.asset_updaters.notify(AssetUpdaterPayload::new(
+        ServerRegion::Cn,
+        "6.0.0.3",
+        "newer-asset",
+        "6.0.2",
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hits.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(std::time::Instant::now() < deadline, "newer version called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    busy_task.abort();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Report §3.5 through the producer: an update re-run at the same version
 /// (an ingest retry, a save that failed) is not the second dump of the
 /// two-dump rule; the next version is.
