@@ -70,8 +70,9 @@ futures.workspace = true
 tar.workspace = true
 zstd = "0.14"
 axum.workspace = true
-tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "compression-zstd"] }
-reqwest.workspace = true
+tower-http = { version = "0.7", features = ["trace", "compression-gzip", "compression-zstd"] }
+# `stream`: streamed response bodies (`Response::bytes_stream`).
+reqwest = { workspace = true, features = ["stream"] }
 sonic-rs.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
@@ -81,9 +82,6 @@ indexmap.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true
 rmp = "0.8"
-cipher.workspace = true
-aes.workspace = true
-cbc.workspace = true
 hex.workspace = true
 sha2.workspace = true
 base64.workspace = true
@@ -102,8 +100,6 @@ regex = "1"
 chrono.workspace = true
 num_enum = "0.7"
 notify = "9.0.0-rc.4"
-figment = { version = "0.10", features = ["yaml", "env"] }
-opendal = { version = "0.59", default-features = false, features = ["reqwest-rustls-tls", "executors-tokio", "services-fs", "services-s3", "services-oss", "services-cos", "services-gcs", "services-azblob", "services-obs"] }
 
 # Global allocator for every binary (see `main`): musl's malloc doubles the
 # cost of the allocation-heavy msgpack -> JSON decode on the Alpine image.
@@ -122,6 +118,11 @@ metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 
 [dev-dependencies]
+# The master_stream tests encrypt their fixtures (the code itself decrypts
+# through sekai-crypto).
+cipher.workspace = true
+aes.workspace = true
+cbc.workspace = true
 # Parses the scheduler's cron expressions the way tokio-cron-scheduler does.
 croner = "3"
 # Generates the RSA / EC keys the Hydra auth tests sign tokens with (already
