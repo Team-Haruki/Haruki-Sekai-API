@@ -151,7 +151,11 @@ token: token type "..." is not an access token`. `auth_time`, `acr` and `amr` ar
   `jwks_min_refresh_secs` while no key is loaded.
 - A token whose `kid` is unknown triggers one fetch (key rotation), at most once per
   `jwks_min_refresh_secs`; concurrent requests share it. A forged key id on every request
-  therefore costs one fetch per interval, not one per request.
+  therefore costs one fetch per interval, not one per request. Only these fetches count against
+  the interval: the startup and scheduled fetches do not, so a token signed with a key the portal
+  has just rotated in is accepted at once, even right after a scheduled fetch. A fetch that was
+  already running when such a token arrived (it may predate the rotation) is waited for, then the
+  token fetches on its own if the interval allows.
 - Only RSA and EC keys with a `kid` that are not marked `use: enc` are used. A fetch that fails, or
   returns no usable key, keeps the keys in use; a fetch that works replaces them (a key the issuer
   retired stops validating).

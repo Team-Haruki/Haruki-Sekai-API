@@ -2,6 +2,11 @@
 //! schedule and when a token names an unknown key id (rate-limited,
 //! single-flight), and kept on disk so a restart while the issuer is down
 //! still validates tokens. A failed fetch never drops the keys in use.
+//!
+//! The rate limit covers only the fetches unknown key ids trigger: the
+//! startup and scheduled fetches never use up its window, so a token with
+//! a key the issuer just rotated in triggers a fetch even right after a
+//! scheduled one.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -68,7 +73,10 @@ pub struct JwksStatus {
 /// When fetches happened (guarded by the single-flight lock).
 #[derive(Default)]
 struct FetchLog {
-    last_attempt: Option<Instant>,
+    /// The start of the last fetch an unknown key id triggered
+    /// ([`JwksStore::refresh_if_due`]); the startup and scheduled fetches
+    /// leave it alone.
+    last_on_demand: Option<Instant>,
     /// The body last written to disk, to skip rewriting the same keys.
     persisted: Option<Vec<u8>>,
 }
@@ -83,8 +91,9 @@ pub struct JwksStore {
     /// Held for the whole of a fetch: concurrent triggers wait for it and
     /// then find the fetch already done (single flight).
     fetch: tokio::sync::Mutex<FetchLog>,
-    /// Fetches ended (worked or not), to tell a waiter one happened.
-    fetches: AtomicU64,
+    /// Fetches started (bumped under the single-flight lock before the
+    /// download), to tell a waiter that a fetch began after it arrived.
+    fetch_starts: AtomicU64,
     last_refresh_at: RwLock<Option<u64>>,
     last_failure_at: RwLock<Option<u64>>,
 }
@@ -108,7 +117,7 @@ impl JwksStore {
                 source: KeySource::None,
             })),
             fetch: tokio::sync::Mutex::new(FetchLog::default()),
-            fetches: AtomicU64::new(0),
+            fetch_starts: AtomicU64::new(0),
             last_refresh_at: RwLock::new(None),
             last_failure_at: RwLock::new(None),
         }
@@ -178,33 +187,35 @@ impl JwksStore {
         self.fetch_locked(&mut log).await
     }
 
-    /// Fetch the key set unless a fetch started less than the minimum
-    /// interval ago (a token with an unknown key id: a key rotation, or a
-    /// forged id that must not make every request fetch). Returns whether a
-    /// fetch ran, or ran while this call waited.
+    /// Fetch the key set for a token with an unknown key id (a key
+    /// rotation, or a forged id that must not make every request fetch),
+    /// unless another such fetch started less than the minimum interval ago.
+    /// The startup and scheduled fetches do not count against that
+    /// interval. Returns whether a fetch ran, or one that started after
+    /// this call arrived ran while it waited (single flight).
     pub async fn refresh_if_due(&self) -> bool {
-        let seen = self.fetches.load(Ordering::Acquire);
+        let seen = self.fetch_starts.load(Ordering::Acquire);
         let mut log = self.fetch.lock().await;
-        // A fetch that ended while this call waited counts as this call's:
-        // the caller looks the key up again.
-        if self.fetches.load(Ordering::Acquire) != seen {
+        // A fetch that started after this call arrived (and so may have
+        // seen the new key) counts as this call's: the caller looks the key
+        // up again. One already running when it arrived does not.
+        if self.fetch_starts.load(Ordering::Acquire) != seen {
             return true;
         }
         if log
-            .last_attempt
+            .last_on_demand
             .is_some_and(|last| last.elapsed() < self.min_refresh_interval)
         {
             return false;
         }
+        log.last_on_demand = Some(Instant::now());
         let _ = self.fetch_locked(&mut log).await;
         true
     }
 
     async fn fetch_locked(&self, log: &mut FetchLog) -> Result<usize, String> {
-        log.last_attempt = Some(Instant::now());
-        let result = self.fetch_and_apply(log).await;
-        self.fetches.fetch_add(1, Ordering::AcqRel);
-        result
+        self.fetch_starts.fetch_add(1, Ordering::AcqRel);
+        self.fetch_and_apply(log).await
     }
 
     async fn fetch_and_apply(&self, log: &mut FetchLog) -> Result<usize, String> {

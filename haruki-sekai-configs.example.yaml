@@ -111,7 +111,7 @@ auth:
     # down keeps accepting tokens. "" disables the disk cache.
     jwks_cache_path: "Data/auth/hydra_jwks.json"
     jwks_refresh_secs: 300 # scheduled key fetch
-    jwks_min_refresh_secs: 30 # least time between fetches an unknown key id triggers
+    jwks_min_refresh_secs: 30 # least time between fetches an unknown key id triggers (scheduled fetches do not count)
     jwks_timeout_secs: 5 # bound of one key fetch
 
 database:

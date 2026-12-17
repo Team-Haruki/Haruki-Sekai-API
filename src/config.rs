@@ -211,8 +211,8 @@ pub struct HydraConfig {
     #[serde(default = "default_hydra_jwks_refresh_secs")]
     pub jwks_refresh_secs: u64,
     /// Least seconds between two fetches a token with an unknown key id
-    /// triggers (key rotation); also the retry interval while no key set is
-    /// loaded.
+    /// triggers (key rotation; the scheduled fetches do not count); also the
+    /// retry interval while no key set is loaded.
     #[serde(default = "default_hydra_jwks_min_refresh_secs")]
     pub jwks_min_refresh_secs: u64,
     /// Bound of one key fetch, in seconds.

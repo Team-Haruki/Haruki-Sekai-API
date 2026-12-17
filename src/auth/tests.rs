@@ -47,7 +47,8 @@ fn claims(changes: serde_json::Value) -> serde_json::Value {
 }
 
 /// A stand-in issuer serving its JWKS at `/.well-known/jwks.json` with a
-/// settable status, body and delay, counting the fetches.
+/// settable status, body and delay (the reply is taken when the request
+/// arrives), counting the fetches.
 struct FakeIssuer {
     url: String,
     reply: Arc<Mutex<(u16, String)>>,
@@ -68,9 +69,11 @@ impl FakeIssuer {
                     let (reply, delay, hits) = (reply.clone(), delay.clone(), hits.clone());
                     async move {
                         hits.fetch_add(1, Ordering::SeqCst);
+                        // The reply as of the request: a change during the
+                        // delay is for the next one.
+                        let (status, body) = reply.lock().clone();
                         let wait = *delay.lock();
                         tokio::time::sleep(wait).await;
-                        let (status, body) = reply.lock().clone();
                         (
                             StatusCode::from_u16(status).unwrap(),
                             [("content-type", "application/json")],
@@ -505,20 +508,25 @@ async fn unknown_kid_fetches_are_rate_limited_and_single_flight() {
     limited.jwks_min_refresh_interval = Duration::from_secs(3600);
     let hydra = Arc::new(hydra(limited).await);
     assert_eq!(issuer.hits(), 1);
-    // A forged key id on every request must not make each one fetch. The
-    // startup fetch is within the interval, so no request fetches at all.
+    // A forged key id on every request must not make each one fetch: the
+    // first one fetches (the startup fetch does not use up the window),
+    // the others within the interval do not.
     let forged = rsa_b().sign_as("forged", &claims(serde_json::json!({})));
     for _ in 0..5 {
         assert!(check(&hydra, &forged, "jp").await.is_err());
     }
-    assert_eq!(issuer.hits(), 1);
-
-    // Past the interval, concurrent requests share one fetch.
-    let mut quick = settings(issuer.jwks_url());
-    quick.jwks_min_refresh_interval = Duration::from_millis(200);
-    let quick = Arc::new(self::hydra(quick).await);
     assert_eq!(issuer.hits(), 2);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // A scheduled fetch does not reopen the window either.
+    hydra.jwks().refresh().await.unwrap();
+    assert!(check(&hydra, &forged, "jp").await.is_err());
+    assert_eq!(issuer.hits(), 3);
+
+    // Concurrent requests share one fetch: the ones that wait for it find
+    // it done (it started after they arrived) or the window used up.
+    let mut quick = settings(issuer.jwks_url());
+    quick.jwks_min_refresh_interval = Duration::from_secs(5);
+    let quick = Arc::new(self::hydra(quick).await);
+    assert_eq!(issuer.hits(), 4);
     *issuer.delay.lock() = Duration::from_millis(200);
     let calls = (0..8).map(|_| {
         let quick = quick.clone();
@@ -528,7 +536,70 @@ async fn unknown_kid_fetches_are_rate_limited_and_single_flight() {
     for call in futures::future::join_all(calls).await {
         assert!(call.unwrap().is_err());
     }
-    assert_eq!(issuer.hits(), 3, "one fetch for eight requests");
+    assert_eq!(issuer.hits(), 5, "one fetch for eight requests");
+}
+
+// A scheduled fetch must not use up the window of the fetch an unknown key
+// id triggers: right after it, a token with a key the issuer has just
+// rotated in still fetches the set (once) and passes.
+#[tokio::test]
+async fn a_scheduled_fetch_never_delays_a_rotated_key() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let mut limited = settings(issuer.jwks_url());
+    limited.jwks_min_refresh_interval = Duration::from_secs(3600);
+    let hydra = hydra(limited).await;
+    assert_eq!(issuer.hits(), 1, "the startup fetch");
+    // The scheduled refresh at t (what `spawn_refresh` runs).
+    hydra.jwks().refresh().await.unwrap();
+    assert_eq!(issuer.hits(), 2);
+    issuer.set(200, jwks(&[rsa_a(), rsa_b()]));
+    // A token with the new key id at t + 1 s.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rotated = rsa_b().sign(&claims(serde_json::json!({})));
+    assert_eq!(
+        id(check(&hydra, &rotated, "jp").await).unwrap(),
+        "portal-user"
+    );
+    assert_eq!(issuer.hits(), 3, "one fetch for the new key id");
+    // That fetch did use up the window: a forged id now fetches nothing.
+    let forged = rsa_b().sign_as("forged", &claims(serde_json::json!({})));
+    assert!(check(&hydra, &forged, "jp").await.is_err());
+    assert_eq!(issuer.hits(), 3);
+}
+
+// A fetch already running when a token with an unknown key id arrives may
+// predate the rotation: the token waits for it, then fetches on its own.
+#[tokio::test]
+async fn a_fetch_running_before_the_token_arrived_is_not_its_own() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let hydra = Arc::new(hydra(settings(issuer.jwks_url())).await);
+    assert_eq!(issuer.hits(), 1);
+    // A scheduled fetch is running (slowly) on the old set.
+    *issuer.delay.lock() = Duration::from_millis(400);
+    let scheduled = tokio::spawn({
+        let hydra = hydra.clone();
+        async move { hydra.jwks().refresh().await }
+    });
+    while issuer.hits() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The issuer rotates while it runs; the old set is what it returns.
+    let rotated_set = jwks(&[rsa_a(), rsa_b()]);
+    let rotated = rsa_b().sign(&claims(serde_json::json!({})));
+    let check_rotated = tokio::spawn({
+        let hydra = hydra.clone();
+        async move { check(&hydra, &rotated, "jp").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    issuer.set(200, rotated_set);
+    *issuer.delay.lock() = Duration::ZERO;
+    scheduled.await.unwrap().unwrap();
+    assert_eq!(
+        id(check_rotated.await.unwrap()).unwrap(),
+        "portal-user",
+        "fetched again after the running fetch"
+    );
+    assert_eq!(issuer.hits(), 3);
 }
 
 #[tokio::test]
