@@ -478,6 +478,20 @@ impl SekaiClient {
         self.read_versions_after_relogin(&api).await;
     }
 
+    /// [`Self::adopt_login_versions`] for a caller that holds the account's
+    /// api lock (a Provider account's login before first use).
+    pub(super) async fn adopt_login_versions_locked(
+        &self,
+        api: &ApiGuard<'_>,
+        login: super::LoginResponse,
+    ) {
+        if self.login_carries_versions(&login) {
+            self.update_version_headers_from_login(&login);
+            return;
+        }
+        self.read_versions_after_relogin(api).await;
+    }
+
     /// Whether a login reports the data/asset versions itself: every CP
     /// login; a Nuverse login only before 6.4.
     pub(super) fn login_carries_versions(&self, login: &super::LoginResponse) -> bool {

@@ -996,7 +996,7 @@ impl SekaiClient {
                     Err(AppError::UpgradeRequired) if !self.egress.is_gated() => {
                         self.refresh_version().await?;
                         let login = self.login_locked(&guard).await?;
-                        self.update_version_headers_from_login(&login);
+                        self.adopt_login_versions_locked(&guard, login).await;
                     }
                     Err(error) => return Err(error),
                 }
@@ -2836,6 +2836,43 @@ mod tests {
         assert_eq!(*provider.reads.lock(), [("cn".into(), "cn-account".into())]);
         provider_task.abort();
         game_task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A Provider account's login before first use that is refused with 426
+    // re-reads the version file, logs in again and adopts the versions like
+    // a game call's 426 recovery (a CN login carries none, so from the
+    // login metadata). It used to put only the login's (absent) versions in
+    // the headers, so the call itself ran into a 426 and relogged in again.
+    #[tokio::test]
+    async fn a_provider_first_login_refused_with_426_adopts_the_new_versions() {
+        let provider = ProviderStub::default();
+        let region = ServerRegion::Cn;
+        let view = provider_response(region, "cn-account", 3, 303, 10);
+        provider
+            .accounts
+            .lock()
+            .insert("cn-account".into(), (StatusCode::OK, view));
+        let (provider_url, provider_task) = spawn_app(
+            Router::new()
+                .route("/v1/account", axum::routing::get(provider_stub))
+                .with_state(provider.clone()),
+        )
+        .await;
+        let game = spawn_version_check_game(json!({}), "meta-data").await;
+        let (client, root) =
+            make_provider_client(region, &game.url, &provider_url, &["cn-account"]).await;
+        client.init().await.unwrap();
+        assert_eq!(game.logins(), 0, "a Provider account logs in on use");
+
+        game.statuses.lock().push_back(426);
+        let (value, status) = client.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!((status, &value["result"]), (200, &json!("ok")));
+        assert_eq!((game.logins(), game.metadata_reads()), (2, 1));
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "meta-data");
+        assert!(!client.egress.is_gated());
+        provider_task.abort();
+        game.task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -400,7 +400,9 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   caller): re-read the version file, log in once more and adopt that login's data/asset versions
   (a CP login's own, a Nuverse one's from the login metadata read the check does anyway), so
   serving calls do not each hit the same 426. It counts no futility and never waits
-  `UPGRADE_RETRY_WAIT`: a second 426 fails the check, and the next one comes within a minute
+  `UPGRADE_RETRY_WAIT`: a second 426 fails the check, and the next one comes within a minute. A
+  Provider account's login before first use (`send_api`) recovers a 426 the same way
+  (`adopt_login_versions_locked`)
 - Lock order is `login_lock` then `api_lock` wherever both are held (`ensure_logged_in`, the
   recoveries, `handle_route_failure`, `egress_tick`, the metadata fetch inside a recovery). The
   types carry it: both are taken as `session.lock_login()` then `LoginGuard::lock_api()`, the
