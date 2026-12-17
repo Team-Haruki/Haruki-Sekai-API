@@ -240,14 +240,33 @@ mod tests {
             // The server segment is matched case-insensitively against grants.
             let (status, _) = call(&state, "GET", "/api/JP/system", Some(&user_token())).await;
             assert_eq!(status, StatusCode::OK);
-            // `exp` is not validated: an expired token still passes.
-            let expired = token(
-                serde_json::json!({"uid": "user", "credential": "credential", "exp": 1}),
-                SECRET,
-            );
-            let (status, _) = call(&state, "GET", "/api/jp/system", Some(&expired)).await;
-            assert_eq!(status, StatusCode::OK, "exp is ignored");
+            // `exp` is validated only when present (owner decision,
+            // 2026-12-17): a future one passes, a past one is refused, and
+            // a token without one (all tokens issued so far) never expires.
+            let now = jsonwebtoken::get_current_timestamp();
+            let with_exp = |exp: u64| {
+                token(
+                    serde_json::json!({"uid": "user", "credential": "credential", "exp": exp}),
+                    SECRET,
+                )
+            };
+            let (status, _) =
+                call(&state, "GET", "/api/jp/system", Some(&with_exp(now + 600))).await;
+            assert_eq!(status, StatusCode::OK, "exp in the future");
             assert_eq!(hits.load(Ordering::SeqCst), 3);
+            let (status, body) = call(&state, "GET", "/api/jp/system", Some(&with_exp(1))).await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::UNAUTHORIZED,
+                    failed(401, "Invalid token: ExpiredSignature")
+                )
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                3,
+                "an expired token reaches nothing"
+            );
         }
 
         #[tokio::test]

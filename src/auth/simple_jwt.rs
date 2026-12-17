@@ -24,6 +24,8 @@ pub const HEADER: &str = "x-haruki-sekai-token";
 pub struct Claims {
     pub uid: String,
     pub credential: String,
+    /// Validated only when present (with the decoder's 60 s leeway): a token
+    /// without `exp` never expires.
     #[serde(default)]
     pub exp: Option<usize>,
 }
@@ -79,14 +81,19 @@ impl Authenticator for SimpleJwtAuthenticator {
     }
 }
 
-/// HS256 with the signing key. No registered claim is required or
-/// validated (`exp` included). (`aud` keeps the decoder's default: a token
-/// that carries one is refused, as it always was.)
+/// Leeway of the `exp` check, as the decoder's own default.
+pub const EXP_LEEWAY_SECS: u64 = 60;
+
+/// HS256 with the signing key, decoded exactly as before; then `exp` is
+/// checked when the token has one (`"exp": null`, as a serializer of an
+/// empty `Option` writes it, counts as none). No other registered claim is
+/// required. (`aud` keeps the decoder's default: a token that carries one is
+/// refused, as it always was.)
 pub(crate) fn decode_claims(token: &str, jwt_secret: &str) -> Result<Claims, AuthFailure> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.required_spec_claims.clear();
     validation.validate_exp = false;
-    decode::<Claims>(
+    let claims = decode::<Claims>(
         token,
         &DecodingKey::from_secret(jwt_secret.as_bytes()),
         &validation,
@@ -95,7 +102,18 @@ pub(crate) fn decode_claims(token: &str, jwt_secret: &str) -> Result<Claims, Aut
     .map_err(|e| {
         tracing::warn!("JWT decode failed: {:?}", e);
         auth_failure(StatusCode::UNAUTHORIZED, format!("Invalid token: {}", e))
-    })
+    })?;
+    if let Some(exp) = claims.exp {
+        let now = jsonwebtoken::get_current_timestamp();
+        if (exp as u64) < now.saturating_sub(EXP_LEEWAY_SECS) {
+            tracing::warn!("JWT of {} expired at {}", claims.uid, exp);
+            return Err(auth_failure(
+                StatusCode::UNAUTHORIZED,
+                "Invalid token: ExpiredSignature",
+            ));
+        }
+    }
+    Ok(claims)
 }
 
 pub(crate) fn cache_key(user_id: &str, server: &str, credential: &str) -> String {
@@ -222,6 +240,37 @@ mod tests {
         let failure = decode_claims(&token, "wrong-secret").unwrap_err();
         assert_eq!(failure.0, StatusCode::UNAUTHORIZED);
         assert!(failure.1.starts_with("Invalid token:"));
+    }
+
+    // `exp` is validated only when present: no `exp` never expires, a
+    // future one passes, a past one (beyond the 60 s leeway) is refused.
+    #[test]
+    fn exp_is_validated_only_when_present() {
+        let base = serde_json::json!({"uid": "user", "credential": "credential"});
+        assert!(decode_claims(&token(base.clone(), "k"), "k").is_ok());
+        let with_exp = |exp: u64| {
+            let mut claims = base.clone();
+            claims["exp"] = exp.into();
+            token(claims, "k")
+        };
+        assert!(decode_claims(&with_exp(now() + 3600), "k").is_ok());
+        assert!(
+            decode_claims(&with_exp(now() - 30), "k").is_ok(),
+            "within the leeway"
+        );
+        let expired = decode_claims(&with_exp(now() - 3600), "k").unwrap_err();
+        assert_eq!(
+            expired,
+            (
+                StatusCode::UNAUTHORIZED,
+                "Invalid token: ExpiredSignature".to_string()
+            )
+        );
+        assert!(decode_claims(&with_exp(1), "k").is_err());
+        // An explicit null is no `exp` (a serialized empty Option).
+        let mut null_exp = base.clone();
+        null_exp["exp"] = serde_json::Value::Null;
+        assert_eq!(decode_claims(&token(null_exp, "k"), "k").unwrap().exp, None);
     }
 
     // Unchanged: no claim but `uid` / `credential` is required, and an
