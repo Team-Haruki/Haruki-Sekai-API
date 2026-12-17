@@ -270,6 +270,7 @@ mod tests {
             clients: HashMap::new(),
             routers: HashMap::from([(region, Arc::new(router))]),
             syncers: HashMap::new(),
+            producers: Default::default(),
             version_states: HashMap::new(),
             db: None,
             master_db: None,

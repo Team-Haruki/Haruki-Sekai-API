@@ -62,6 +62,9 @@ pub mod names {
     pub const MASTER_RUN_DURATION: &str = "haruki_sekai_master_run_duration_seconds";
     pub const MASTER_DATA_VERSION: &str = "haruki_sekai_master_data_version_info";
     pub const MASTER_DOWNLOAD_BYTES: &str = "haruki_sekai_master_download_bytes_total";
+    pub const MASTER_FAILURES: &str = "haruki_sekai_master_failures_total";
+    pub const MASTER_CONSECUTIVE_FAILURES: &str = "haruki_sekai_master_consecutive_failures";
+    pub const MASTER_BACKOFF_UNTIL: &str = "haruki_sekai_master_backoff_until_timestamp_seconds";
     pub const ASSET_UPDATER_CALLS: &str = "haruki_sekai_asset_updater_calls_total";
 
     pub const REGISTRY_PUBLISHES: &str = "haruki_sekai_registry_publishes_total";
@@ -499,6 +502,26 @@ fn set_data_version(
 
 pub fn master_download_bytes(region: ServerRegion, bytes: u64) {
     counter!(names::MASTER_DOWNLOAD_BYTES, "region" => region.as_str()).increment(bytes);
+}
+
+/// A failed update check and where it failed: `version_file`,
+/// `version_check`, `download`, or a publish stage (`exports`, `prune`,
+/// `version`).
+pub fn master_failure(region: ServerRegion, step: &'static str) {
+    counter!(names::MASTER_FAILURES, "region" => region.as_str(), "step" => step).increment(1);
+}
+
+/// The producer's failure streak and, while a failing version is held back,
+/// when it is attempted again (`backoff_until_ms`, unix ms; 0 when none).
+pub fn master_producer_state(
+    region: ServerRegion,
+    consecutive_failures: u32,
+    backoff_until_ms: Option<u64>,
+) {
+    let r = region.as_str();
+    gauge!(names::MASTER_CONSECUTIVE_FAILURES, "region" => r).set(f64::from(consecutive_failures));
+    gauge!(names::MASTER_BACKOFF_UNTIL, "region" => r)
+        .set(backoff_until_ms.map_or(0.0, |ms| ms as f64 / 1000.0));
 }
 
 /// One asset-updater notification outcome: `ok`, `error_status`,

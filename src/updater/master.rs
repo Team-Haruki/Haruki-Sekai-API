@@ -7,6 +7,7 @@
 //! - `asset_updater`: the asset-updater notification (in the background)
 //! - `download`: payload download and streaming decode (`DECODE_GATE`)
 //! - `notify`: the `master-updated` webhook to pulling nodes
+//! - `status`: the producer's observable state (`/health`, metrics)
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +33,7 @@ mod asset_updater;
 mod backoff;
 mod download;
 mod notify;
+mod status;
 mod versions;
 
 use asset_updater::{AssetUpdaterNotifier, AssetUpdaterPayload};
@@ -41,6 +43,8 @@ pub(crate) use download::{
     MASTER_STALL_TIMEOUT_SECS, MASTER_TOTAL_TIMEOUT_SECS,
 };
 pub(crate) use notify::notify_sync_peers;
+pub(crate) use status::CheckOutcome;
+pub use status::{ProducerFailure, ProducerSnapshot, ProducerStatus, ProducerStatuses};
 use versions::dump_version;
 
 /// Defined in `sekai-core` (shared with the registry).
@@ -65,6 +69,8 @@ pub struct MasterUpdater {
     publisher: MasterPublisher,
     /// Holds back a version whose production keeps failing.
     backoff: parking_lot::Mutex<VersionBackoff>,
+    /// What the last checks did, for `/health`.
+    status: Arc<ProducerStatus>,
 }
 
 impl MasterUpdater {
@@ -121,7 +127,14 @@ impl MasterUpdater {
             update_lock: tokio::sync::Mutex::new(()),
             publisher,
             backoff: parking_lot::Mutex::new(VersionBackoff::default()),
+            status: Arc::new(ProducerStatus::default()),
         }
+    }
+
+    /// The live state of this producer (shared: `/health` reads it while the
+    /// producer writes it).
+    pub fn status(&self) -> &Arc<ProducerStatus> {
+        &self.status
     }
 
     pub async fn check_update(&self) {
@@ -136,12 +149,22 @@ impl MasterUpdater {
             }
         };
         let started = std::time::Instant::now();
-        let result = self.run_update_check().await;
-        crate::telemetry::master_run(self.region, result, started.elapsed());
+        let outcome = self.run_update_check().await;
+        crate::telemetry::master_run(self.region, outcome.result, started.elapsed());
+        if let Some((step, _)) = outcome.failure {
+            crate::telemetry::master_failure(self.region, step);
+        }
+        let retry_at = self.backoff.lock().retry_at(std::time::Instant::now());
+        let snapshot = self.status.record(&outcome, retry_at);
+        crate::telemetry::master_producer_state(
+            self.region,
+            snapshot.consecutive_failures,
+            snapshot.backoff_until,
+        );
     }
 
     /// One update check under the update lock.
-    async fn run_update_check(&self) -> MasterRunResult {
+    async fn run_update_check(&self) -> CheckOutcome {
         info!(
             "{} Checking for master data updates...",
             self.region.as_str().to_uppercase()
@@ -154,12 +177,12 @@ impl MasterUpdater {
                     self.region.as_str().to_uppercase(),
                     e
                 );
-                return MasterRunResult::Failed;
+                return CheckOutcome::failed("version_file", Some(e.kind()));
             }
         };
         let started = std::time::Instant::now();
         let Some(check) = self.versions.check().await else {
-            return MasterRunResult::Failed;
+            return CheckOutcome::failed("version_check", None);
         };
         let login_response = &check.login;
         let (need_master_update, need_asset_update, need_version_save) =
@@ -177,16 +200,16 @@ impl MasterUpdater {
                 failures,
                 wait.as_secs()
             );
-            return MasterRunResult::Backoff;
+            return CheckOutcome::of(MasterRunResult::Backoff);
         }
-        let result = self
+        let outcome = self
             .produce(
                 &check,
                 current_version,
                 (need_master_update, need_asset_update, need_version_save),
             )
             .await;
-        match result {
+        match outcome.result {
             MasterRunResult::Failed => {
                 let wait = self.backoff.lock().failed(&key, started);
                 warn!(
@@ -198,7 +221,7 @@ impl MasterUpdater {
             }
             _ => self.backoff.lock().succeeded(),
         }
-        result
+        outcome
     }
 
     /// Everything after the version check: asset updaters (in the
@@ -208,7 +231,7 @@ impl MasterUpdater {
         check: &VersionCheck<'_>,
         current_version: VersionInfo,
         (need_master_update, need_asset_update, need_version_save): (bool, bool, bool),
-    ) -> MasterRunResult {
+    ) -> CheckOutcome {
         let region = self.region.as_str().to_uppercase();
         let login_response = &check.login;
         let remote_app = check.remote_app.as_ref();
@@ -237,7 +260,7 @@ impl MasterUpdater {
                 Ok(produced) => Some(produced),
                 Err(e) => {
                     error!("{} Failed to update master data: {}", region, e);
-                    return MasterRunResult::Failed;
+                    return CheckOutcome::failed("download", Some(e.kind()));
                 }
             }
         } else {
@@ -276,19 +299,23 @@ impl MasterUpdater {
                 }
                 _ => error!("{} Failed to update master data: {}", region, e.error),
             }
-            return MasterRunResult::Failed;
+            return CheckOutcome::failed(e.stage.as_str(), Some(e.error.kind()));
         }
         if wrote_files {
             info!("{} Master data updated", region);
         }
-        if let Some(published) = &publication.published {
-            crate::telemetry::master_data_version(self.region, &published.data_version);
+        let published = publication.published.map(|v| v.data_version);
+        if let Some(data_version) = &published {
+            crate::telemetry::master_data_version(self.region, data_version);
         }
         info!("{} Master data check complete", region);
-        if need_master_update {
-            MasterRunResult::Ok
-        } else {
-            MasterRunResult::NoChange
+        CheckOutcome {
+            published,
+            ..CheckOutcome::of(if need_master_update {
+                MasterRunResult::Ok
+            } else {
+                MasterRunResult::NoChange
+            })
         }
     }
 }

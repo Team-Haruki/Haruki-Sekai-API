@@ -49,6 +49,9 @@ pub struct AppState {
     /// Per-region master-data syncers (regions with master_sync.source_url),
     /// triggered by the owner's webhook and the fallback poll.
     pub syncers: HashMap<crate::config::ServerRegion, Arc<crate::updater::sync::MasterSyncer>>,
+    /// Per-region master producers' state (`updater::ProducerStatuses`),
+    /// filled in when the scheduler starts them; `/health` lists it.
+    pub producers: Arc<crate::updater::ProducerStatuses>,
     /// Per-region version identity (`client::VersionState`), one per
     /// configured region: the region's client's own state when it has one.
     /// Every version-file writer (master updater, master syncer, app-identity

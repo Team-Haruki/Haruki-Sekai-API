@@ -1803,6 +1803,61 @@ async fn asset_updater_calls_do_not_block_the_publish() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `/health` and the metrics see the producer: the last check, the step a
+/// failure happened in, the failure streak and the backoff.
+#[tokio::test]
+async fn producer_status_records_checks_failures_and_backoff() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let (url, server) = spawn_update_server(UpdateReply {
+        probe: nuverse_probe(),
+        master: b"not a master payload".to_vec(),
+    })
+    .await;
+    let root = temp_dir();
+    let updater = remote_updater(ServerRegion::Cn, &url, &root);
+    assert_eq!(updater.status().snapshot(), ProducerSnapshot::default());
+
+    updater.check_update().await;
+    let failed = updater.status().snapshot();
+    assert_eq!(failed.last_result, Some("failed"));
+    assert_eq!(failed.consecutive_failures, 1);
+    let error = failed.last_error.clone().unwrap();
+    assert_eq!(error.step, "download");
+    assert!(error.kind.is_some());
+    let until = failed.backoff_until.expect("held back");
+    assert!(until > failed.last_check_at.unwrap());
+    let cn = ("region", "cn");
+    assert_eq!(
+        capture.counter(names::MASTER_FAILURES, &[cn, ("step", "download")]),
+        1
+    );
+    assert_eq!(
+        capture.gauge(names::MASTER_CONSECUTIVE_FAILURES, &[cn]),
+        Some(1.0)
+    );
+    assert_eq!(
+        capture.gauge(names::MASTER_BACKOFF_UNTIL, &[cn]),
+        Some(until as f64 / 1000.0)
+    );
+
+    // Held back: the streak stays, the backoff is still reported.
+    updater.check_update().await;
+    let held = updater.status().snapshot();
+    assert_eq!(held.last_result, Some("backoff"));
+    assert_eq!(held.consecutive_failures, 1);
+    assert_eq!(held.backoff_until, Some(until));
+    server.abort();
+
+    // A version file that cannot be read is a failure of its own step.
+    std::fs::remove_file(root.join("version.json")).unwrap();
+    updater.check_update().await;
+    let missing = updater.status().snapshot();
+    assert_eq!(missing.last_error.unwrap().step, "version_file");
+    assert_eq!(missing.consecutive_failures, 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Report §3.5 through the producer: an update re-run at the same version
 /// (an ingest retry, a save that failed) is not the second dump of the
 /// two-dump rule; the next version is.

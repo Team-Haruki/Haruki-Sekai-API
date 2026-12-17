@@ -9,4 +9,5 @@ pub mod publish;
 pub mod scheduler;
 pub mod sync;
 
-pub use scheduler::start_scheduler;
+pub use master::{ProducerSnapshot, ProducerStatus, ProducerStatuses};
+pub use scheduler::{start_scheduler, start_scheduler_with_producers};

@@ -112,6 +112,7 @@ pub(crate) fn app_state(config_yaml: &str) -> AppState {
         clients: HashMap::new(),
         routers: HashMap::new(),
         syncers: HashMap::new(),
+        producers: Default::default(),
         version_states: HashMap::new(),
         db: None,
         master_db: None,

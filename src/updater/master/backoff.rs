@@ -88,6 +88,15 @@ impl VersionBackoff {
         self.state = None;
     }
 
+    /// When the version held back is attempted again, while that is still
+    /// ahead of `now` (for `/health` and the metrics).
+    pub(super) fn retry_at(&self, now: Instant) -> Option<Instant> {
+        self.state
+            .as_ref()
+            .map(|state| state.retry_at)
+            .filter(|at| *at > now)
+    }
+
     #[cfg(test)]
     pub(super) fn expire(&mut self) {
         if let Some(state) = &mut self.state {
