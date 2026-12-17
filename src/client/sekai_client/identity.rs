@@ -22,7 +22,8 @@ impl SekaiClient {
     }
 
     /// A request header as the next game call sends it: an identity header
-    /// from the version state, anything else from [`Self::headers`].
+    /// from the version state, anything else from the configured headers
+    /// and the JP cookie.
     pub fn wire_header(&self, name: &str) -> Option<String> {
         let identity = self
             .version_state()

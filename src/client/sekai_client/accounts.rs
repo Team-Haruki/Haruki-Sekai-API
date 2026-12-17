@@ -18,7 +18,7 @@ use super::SekaiClient;
 
 impl SekaiClient {
     /// Load the region's accounts again from its credential source
-    /// ([`CredentialSource::load`]). A Provider source refreshes the
+    /// (`CredentialSource::load`). A Provider source refreshes the
     /// credentials inside the existing sessions. A file source reads the
     /// account set: a session whose account is unchanged is kept as it is
     /// (its token included), new and changed accounts get new sessions, and
