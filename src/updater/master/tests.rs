@@ -1906,6 +1906,50 @@ async fn producer_status_records_checks_failures_and_backoff() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The maintenance log lines: once when it starts, "over" only when a check
+/// gets through afterwards, and a neutral line when the next check fails for
+/// another reason (a failure does not show the game is back).
+#[test]
+fn maintenance_transition_says_over_only_when_a_check_gets_through() {
+    use crate::telemetry::MasterRunResult as R;
+    let m = Some(R::Maintenance.as_str());
+    assert_eq!(
+        maintenance_transition(None, R::Maintenance),
+        Some(MaintenanceTransition::Started)
+    );
+    assert_eq!(
+        maintenance_transition(Some(R::Failed.as_str()), R::Maintenance),
+        Some(MaintenanceTransition::Started)
+    );
+    assert_eq!(maintenance_transition(m, R::Maintenance), None);
+    for result in [R::Ok, R::NoChange, R::Backoff] {
+        assert_eq!(
+            maintenance_transition(m, result),
+            Some(MaintenanceTransition::Over),
+            "{result:?}"
+        );
+    }
+    assert_eq!(
+        maintenance_transition(m, R::Failed),
+        Some(MaintenanceTransition::NoLongerReported)
+    );
+    for last in [
+        None,
+        Some("ok"),
+        Some("no_change"),
+        Some("failed"),
+        Some("backoff"),
+    ] {
+        for result in [R::Ok, R::NoChange, R::Failed, R::Backoff] {
+            assert_eq!(
+                maintenance_transition(last, result),
+                None,
+                "{last:?} {result:?}"
+            );
+        }
+    }
+}
+
 /// A version check that finds the game under maintenance is a result of
 /// its own: it adds no failure, neither extends nor resets the streak and
 /// leaves a failing version's backoff alone. A real failure after it still

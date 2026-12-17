@@ -168,17 +168,21 @@ impl MasterUpdater {
     /// when they stop, not on every check in between (the version sources
     /// leave `UnderMaintenance` to this).
     fn log_maintenance_transition(&self, result: MasterRunResult) {
-        let maintenance = MasterRunResult::Maintenance;
-        let was = self.status.last_result() == Some(maintenance.as_str());
-        let is = result == maintenance;
         let region = self.region.as_str().to_uppercase();
-        if is && !was {
-            warn!(
+        match maintenance_transition(self.status.last_result(), result) {
+            Some(MaintenanceTransition::Started) => warn!(
                 "{} The game is under maintenance: version checks go on every tick without counting as failures until it ends",
                 region
-            );
-        } else if was && !is {
-            info!("{} The game's maintenance is over", region);
+            ),
+            Some(MaintenanceTransition::Over) => {
+                info!("{} The game's maintenance is over", region)
+            }
+            Some(MaintenanceTransition::NoLongerReported) => info!(
+                "{} Version checks no longer report maintenance (result: {})",
+                region,
+                result.as_str()
+            ),
+            None => {}
         }
     }
 
@@ -349,6 +353,35 @@ impl MasterUpdater {
 #[cfg(test)]
 #[path = "master_fixture_tests.rs"]
 mod fixture_tests;
+
+/// What a check's result says about a maintenance, given the previous
+/// check's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaintenanceTransition {
+    /// The checks start finding the game under maintenance.
+    Started,
+    /// A check got through after a maintenance: the game is back.
+    Over,
+    /// A check failed after a maintenance for some other reason, which does
+    /// not show that the game is back, only that the answer changed.
+    NoLongerReported,
+}
+
+fn maintenance_transition(
+    last_result: Option<&str>,
+    result: MasterRunResult,
+) -> Option<MaintenanceTransition> {
+    let maintenance = MasterRunResult::Maintenance;
+    let was = last_result == Some(maintenance.as_str());
+    match (was, result) {
+        (false, MasterRunResult::Maintenance) => Some(MaintenanceTransition::Started),
+        (true, MasterRunResult::Maintenance) | (false, _) => None,
+        (true, MasterRunResult::Failed) => Some(MaintenanceTransition::NoLongerReported),
+        (true, MasterRunResult::Ok | MasterRunResult::NoChange | MasterRunResult::Backoff) => {
+            Some(MaintenanceTransition::Over)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
