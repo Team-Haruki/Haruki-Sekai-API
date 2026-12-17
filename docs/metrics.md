@@ -79,6 +79,7 @@ event happened since.
 | `haruki_sekai_api_lock_waiters` | gauge | `region` | Calls currently queued on an account api lock |
 | `haruki_sekai_game_api_requests_total` | counter | `region`, `endpoint`, `outcome` | Game API calls executed on this node's client, recovery included. `outcome` is `ok` or the error kind |
 | `haruki_sekai_game_api_duration_seconds` | histogram | `region`, `endpoint` | Duration of those calls (retries and recoveries included) |
+| `haruki_sekai_game_http_requests_total` | counter | `region`, `route`, `exchange`, `result` | Every HTTP request this node sent to the game API host (`client::transport`, the one place they are sent): each network retry, login, standby/failback probe, metadata read and image counts once. `route` is the egress route it went out on (`default` without `egress`); `exchange`: `api` (game calls and CP master splits), `image` (CP images and blobs), `login`, `metadata` (Nuverse login metadata); `result`: `2xx`, `3xx`, `4xx`, `5xx`, `other`, `network_error` (no HTTP response), `header_timeout` (headers late; raw streams only). Per route, this is the request rate and answer mix an egress IP shows |
 
 `endpoint` is one of `profile`, `system`, `information`, `ranking`, `ranking_border`,
 `housing_competition`, `custom_music_score`, `mysekai_photo`, `master` (CP master

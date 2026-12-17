@@ -62,8 +62,11 @@ How the master decides:
 With `egress_failback: auto` the master logs one account in through the primary every
 30 minutes (doubling to 6 hours while it keeps failing) and returns when that works.
 
-Only game API traffic follows the active route. CDN downloads and public thumbnails keep
-using the node's default client.
+Only game API traffic follows the active route: game calls, logins, the Nuverse login
+metadata and the CP images and blobs fetched with an account (which also count toward
+the route's failures when they get no answer). CDN downloads and public thumbnails keep
+using the node's default client. `haruki_sekai_game_http_requests_total` shows every
+request sent to the game per route (`docs/metrics.md`).
 
 ### Login gate
 

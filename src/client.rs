@@ -7,6 +7,7 @@ pub mod nuverse_schema;
 pub mod sekai_client;
 mod session;
 mod token_utils;
+pub(crate) mod transport;
 pub(crate) mod version_file;
 pub mod version_state;
 

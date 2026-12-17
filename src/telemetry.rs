@@ -44,6 +44,7 @@ pub mod names {
     pub const API_LOCK_WAITERS: &str = "haruki_sekai_api_lock_waiters";
     pub const GAME_API_REQUESTS: &str = "haruki_sekai_game_api_requests_total";
     pub const GAME_API_DURATION: &str = "haruki_sekai_game_api_duration_seconds";
+    pub const GAME_HTTP_REQUESTS: &str = "haruki_sekai_game_http_requests_total";
 
     pub const ROUTER_REQUESTS: &str = "haruki_sekai_router_requests_total";
     pub const ROUTER_FALLBACKS: &str = "haruki_sekai_router_fallbacks_total";
@@ -320,6 +321,37 @@ pub fn game_api_call<T>(
     .increment(1);
     histogram!(names::GAME_API_DURATION, "region" => region.as_str(), "endpoint" => endpoint)
         .record(started.elapsed().as_secs_f64());
+}
+
+/// The `result` label of a game HTTP exchange that got a response.
+pub fn http_status_class(status: u16) -> &'static str {
+    match status {
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
+/// One HTTP exchange with the game API host (`client::transport`), every
+/// attempt and probe included: what the game server sees from this node per
+/// egress route. `exchange`: `api`, `image`, `login`, `metadata`; `result`: a
+/// status class (`http_status_class`), `network_error` or `header_timeout`.
+pub fn game_http_request(
+    region: ServerRegion,
+    route: &str,
+    exchange: &'static str,
+    result: &'static str,
+) {
+    counter!(
+        names::GAME_HTTP_REQUESTS,
+        "region" => region.as_str(),
+        "route" => route.to_string(),
+        "exchange" => exchange,
+        "result" => result
+    )
+    .increment(1);
 }
 
 // ---- region router -------------------------------------------------------
@@ -784,6 +816,18 @@ mod tests {
         assert_eq!(endpoint_kind("/api/suitemasterfile/1/2"), "master");
         assert_eq!(endpoint_kind("/user/77/login"), "login_metadata");
         assert_eq!(endpoint_kind("/anything/else"), "other");
+
+        for (status, class) in [
+            (200, "2xx"),
+            (302, "3xx"),
+            (403, "4xx"),
+            (426, "4xx"),
+            (503, "5xx"),
+            (100, "other"),
+            (999, "other"),
+        ] {
+            assert_eq!(http_status_class(status), class, "{status}");
+        }
 
         assert_eq!(
             login_failure_reason(&AppError::InvalidHttpStatus(403)),

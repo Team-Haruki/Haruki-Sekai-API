@@ -297,9 +297,16 @@ impl EgressPool {
     pub fn active(&self) -> (u64, Client) {
         // The state lock makes (epoch, active) a consistent pair against a
         // concurrent switch.
+        let (epoch, route) = self.active_route();
+        (epoch, route.client.clone())
+    }
+
+    /// The active route with the epoch it belongs to (a consistent pair, as
+    /// in [`Self::active`]).
+    pub fn active_route(&self) -> (u64, &EgressRoute) {
         let _state = self.state.lock();
         let index = self.active.load(Ordering::Acquire);
-        (self.epoch(), self.routes[index].client.clone())
+        (self.epoch(), &self.routes[index])
     }
 
     pub fn active_name(&self) -> &str {

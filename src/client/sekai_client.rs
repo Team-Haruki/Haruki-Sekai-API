@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use indexmap::IndexMap;
 use parking_lot::{Mutex, RwLock};
 use reqwest::{Client, Response};
@@ -25,9 +26,8 @@ use super::helper::CookieHelper;
 use super::nuverse_schema::NuverseSchemaStore;
 use super::session::AccountSession;
 use super::token_utils;
-use super::version_state::{
-    DataVersions, IdentityHeaders, VersionState, APP_HASH_HEADER, APP_VERSION_HEADER,
-};
+use super::transport::{Exchange, GameRequest, GameTransport, SendFailure};
+use super::version_state::{DataVersions, IdentityHeaders, VersionState};
 use sekai_core::version::VersionInfo;
 
 pub struct SekaiClient {
@@ -303,6 +303,18 @@ impl SekaiClient {
     /// goes through its `apply`.
     pub fn version_state(&self) -> &Arc<VersionState> {
         &self.version_state
+    }
+
+    /// The request funnel over this client's current state: every request to
+    /// the game API host is built and sent through it.
+    fn transport(&self) -> GameTransport<'_> {
+        GameTransport {
+            region: self.region,
+            api_url: &self.config.api_url,
+            headers: &self.headers,
+            version_state: &self.version_state,
+            egress: &self.egress,
+        }
     }
 
     /// The version-file state last applied (what the client logs in with,
@@ -907,54 +919,6 @@ impl SekaiClient {
         })
     }
 
-    fn prepare_request(
-        &self,
-        http: &Client,
-        method: reqwest::Method,
-        url: &str,
-        device_id: Option<&str>,
-        session_token: Option<&str>,
-    ) -> reqwest::RequestBuilder {
-        let mut req = http.request(method, url);
-        req = self.version_state.with_headers(|identity| {
-            identity
-                .iter()
-                .fold(req, |req, (name, value)| req.header(name, value))
-        });
-        let headers = self.headers.lock();
-        for (k, v) in headers.iter() {
-            if !k.eq_ignore_ascii_case("x-request-id")
-                && (device_id.is_none() || !k.eq_ignore_ascii_case("device_id"))
-            {
-                req = req.header(k, v);
-            }
-        }
-        if let Some(device_id) = device_id {
-            req = req.header("device_id", device_id);
-        }
-        if let Some(token) = session_token {
-            req = req.header("X-Session-Token", token);
-        }
-        req = req.header("X-Request-Id", Uuid::new_v4().to_string());
-        req
-    }
-
-    fn update_session_token(&self, session: &AccountSession, resp: &Response) {
-        if let Some(token) = resp.headers().get("x-session-token") {
-            if let Ok(token_str) = token.to_str() {
-                let old_token = session.get_session_token();
-                session.set_session_token(Some(token_str.to_string()));
-                // Log only rotation metadata — never token contents.
-                debug!(
-                    "{} Account #{} session token updated (had_previous: {})",
-                    self.region.as_str().to_uppercase(),
-                    session.user_id(),
-                    old_token.is_some()
-                );
-            }
-        }
-    }
-
     pub async fn call_api<T: serde::Serialize>(
         &self,
         session: &AccountSession,
@@ -980,19 +944,22 @@ impl SekaiClient {
             total: request_timeout,
             headers: None,
         };
-        self.send_api(session, method, path, data, params, timeouts)
+        self.send_api(session, method, Target::Api(path), data, params, timeouts)
             .await
             .map(|(response, _sent)| response)
     }
 
-    /// Send one game API call and report what it was sent with (token and
-    /// data version, read under the account's api lock, so they are exactly
-    /// what went out even when the call queued behind others).
+    /// Send one game API call (or, with [`Target::Image`], an image GET on
+    /// the API host) and report what it was sent with (token and data
+    /// version, read under the account's api lock, so they are exactly what
+    /// went out even when the call queued behind others). The api lock is
+    /// held until the response headers are in, so the token the response
+    /// rotates is stored before the next call on the account reads it.
     async fn send_api<T: serde::Serialize>(
         &self,
         session: &AccountSession,
         method: reqwest::Method,
-        path: &str,
+        target: Target<'_>,
         data: Option<&T>,
         params: Option<&HashMap<String, String>>,
         timeouts: SendTimeouts,
@@ -1019,20 +986,30 @@ impl SekaiClient {
             self.ensure_logged_in(session).await?;
             self.lock_api_timed(session).await
         };
-        let (epoch, http) = self.egress.active();
+        let transport = self.transport();
+        let (epoch, route) = transport.active_route();
         let sent = self.sent(session);
         if session.provider().is_some() && (session.needs_login_on(epoch) || sent.token.is_none()) {
             return Err(AppError::SessionError);
         }
         let user_id = session.user_id();
-        let url = format!("{}/api{}", self.config.api_url, path).replace("{userId}", &user_id);
+        let (exchange, url, path) = match target {
+            Target::Api(path) => (
+                Exchange::Api,
+                transport
+                    .url(&format!("/api{path}"))
+                    .replace("{userId}", &user_id),
+                path,
+            ),
+            Target::Image(path) => (Exchange::Image, transport.url(&format!("/{path}")), path),
+        };
         info!("Account #{} {} {}", user_id, method, path);
         // Only idempotent requests are retried at the network layer: a timed-out
         // POST/PUT may already have been executed server-side, so resending it
         // risks double-executing the game action.
         let max_attempts = if method == reqwest::Method::GET { 2 } else { 1 };
         let packed = match data {
-            Some(body_data) => Some(self.cryptor.pack(body_data)?),
+            Some(body_data) => Some(Bytes::from(self.cryptor.pack(body_data)?)),
             None => None,
         };
         let credential = session
@@ -1043,35 +1020,24 @@ impl SekaiClient {
             .map(|credential| credential.device_id.as_str());
         let mut last_error = None;
         for attempt in 1..=max_attempts {
-            let request = Self::build_api_request(
-                self.prepare_request(
-                    &http,
-                    method.clone(),
-                    &url,
-                    device_id,
-                    sent.token.as_deref(),
-                ),
-                params,
-                packed.as_ref(),
-                timeouts.total,
-            );
-            // `send` resolves once the headers are in. `None` means they did
-            // not arrive within `timeouts.headers`.
-            let outcome = match timeouts.headers {
-                Some(limit) => tokio::time::timeout(limit, request.send()).await.ok(),
-                None => Some(request.send().await),
+            let request = GameRequest {
+                exchange,
+                method: method.clone(),
+                url: url.clone(),
+                device_id,
+                token: sent.token.as_deref(),
+                query: params,
+                body: packed.clone(),
+                timeout: timeouts.total,
+                header_timeout: timeouts.headers,
             };
-            match outcome {
-                Some(Ok(resp)) => {
-                    self.egress.note_route_alive(epoch);
-                    self.update_session_token(session, &resp);
-                    return Ok((resp, sent));
-                }
-                Some(Err(e)) => {
+            match transport.send(route, Some(epoch), session, request).await {
+                Ok(resp) => return Ok((resp, sent)),
+                Err(SendFailure::Network(e)) => {
                     self.log_request_error(&e, &user_id, attempt, max_attempts);
-                    last_error = Some(AppError::NetworkError(e.to_string()));
+                    last_error = Some(SendFailure::Network(e).into_app_error());
                 }
-                None => {
+                Err(SendFailure::HeaderTimeout) => {
                     warn!(
                         "{} Account #{} got no response headers in time (attempt {}/{})",
                         self.region.as_str().to_uppercase(),
@@ -1079,9 +1045,7 @@ impl SekaiClient {
                         attempt,
                         max_attempts
                     );
-                    last_error = Some(AppError::NetworkError(
-                        "timed out waiting for response headers".to_string(),
-                    ));
+                    last_error = Some(SendFailure::HeaderTimeout.into_app_error());
                 }
             }
             if attempt < max_attempts {
@@ -1106,24 +1070,6 @@ impl SekaiClient {
         let guard = session.lock_api().await;
         wait.acquired();
         guard
-    }
-
-    fn build_api_request(
-        mut request: reqwest::RequestBuilder,
-        params: Option<&HashMap<String, String>>,
-        body: Option<&Vec<u8>>,
-        timeout: Option<Duration>,
-    ) -> reqwest::RequestBuilder {
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
-        if let Some(params) = params {
-            request = request.query(params);
-        }
-        if let Some(body) = body {
-            request = request.body(body.clone());
-        }
-        request
     }
 
     fn log_request_error(
@@ -1300,15 +1246,15 @@ impl SekaiClient {
             telemetry::login_gate_rejection(self.region);
             return Err(gated);
         }
-        let (epoch, http) = self.egress.active();
-        let mut result = match self.login_via(session, &http, None).await {
+        let (epoch, route) = self.egress.active_route();
+        let mut result = match self.login_via(session, route, None).await {
             Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
-                self.retry_provider_login(session, &http, error).await
+                self.retry_provider_login(session, route, error).await
             }
             result => result,
         };
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
-            result = self.login_via(session, &http, None).await;
+            result = self.login_via(session, route, None).await;
         }
         let error = match result {
             Ok(login) => {
@@ -1392,15 +1338,15 @@ impl SekaiClient {
             telemetry::version_probe_login(self.region, "gated");
             return Err(gated);
         }
-        let (epoch, http) = self.egress.active();
-        let mut result = match self.login_via(session, &http, None).await {
+        let (epoch, route) = self.egress.active_route();
+        let mut result = match self.login_via(session, route, None).await {
             Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
-                self.retry_provider_login(session, &http, error).await
+                self.retry_provider_login(session, route, error).await
             }
             result => result,
         };
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
-            result = self.login_via(session, &http, None).await;
+            result = self.login_via(session, route, None).await;
         }
         match &result {
             Ok(_) => {
@@ -1443,7 +1389,7 @@ impl SekaiClient {
         let mut found = None;
         for (index, route) in evaluation.standbys() {
             let probe = self
-                .login_via(session, &route.client, Some(EGRESS_PROBE_TIMEOUT))
+                .login_via(session, route, Some(EGRESS_PROBE_TIMEOUT))
                 .await;
             telemetry::egress_probe(self.region, &route.name, "standby", probe.is_ok());
             match probe {
@@ -1521,7 +1467,7 @@ impl SekaiClient {
         let _login_guard = session.lock_login().await;
         let _api_guard = session.lock_api().await;
         let probe = self
-            .login_via(&session, &primary.client, Some(EGRESS_PROBE_TIMEOUT))
+            .login_via(&session, &primary, Some(EGRESS_PROBE_TIMEOUT))
             .await;
         telemetry::egress_probe(self.region, &primary.name, "failback", probe.is_ok());
         match probe {
@@ -1552,16 +1498,16 @@ impl SekaiClient {
         });
     }
 
-    /// One login attempt through `http`, with no gate and no failover.
+    /// One login attempt through `route`, with no gate and no failover.
     async fn login_via(
         &self,
         session: &AccountSession,
-        http: &Client,
+        route: &EgressRoute,
         timeout: Option<Duration>,
     ) -> Result<LoginResponse, AppError> {
         let Some(account) = session.provider() else {
             return self
-                .send_login(session, http, timeout, &session.dump_account()?, None)
+                .send_login(session, route, timeout, &session.dump_account()?, None)
                 .await;
         };
         let credential = {
@@ -1572,14 +1518,14 @@ impl SekaiClient {
                 .cloned()
                 .ok_or(AppError::NoAccountError)?
         };
-        self.login_with_provider_credential(session, http, timeout, &credential)
+        self.login_with_provider_credential(session, route, timeout, &credential)
             .await
     }
 
     async fn retry_provider_login(
         &self,
         session: &AccountSession,
-        http: &Client,
+        route: &EgressRoute,
         original: AppError,
     ) -> Result<LoginResponse, AppError> {
         let (Some(provider), Some(account)) = (&self.account_provider, session.provider()) else {
@@ -1613,7 +1559,7 @@ impl SekaiClient {
             current
         };
         telemetry::relogin(self.region, ReloginTrigger::Provider);
-        self.login_with_provider_credential(session, http, None, &replacement)
+        self.login_with_provider_credential(session, route, None, &replacement)
             .await
     }
 
@@ -1628,13 +1574,13 @@ impl SekaiClient {
     async fn login_with_provider_credential(
         &self,
         session: &AccountSession,
-        http: &Client,
+        route: &EgressRoute,
         timeout: Option<Duration>,
         credential: &ProviderCredential,
     ) -> Result<LoginResponse, AppError> {
         self.send_login(
             session,
-            http,
+            route,
             timeout,
             &credential.account.dump()?,
             Some(&credential.device_id),
@@ -1647,54 +1593,58 @@ impl SekaiClient {
     async fn send_login(
         &self,
         session: &AccountSession,
-        http: &Client,
+        route: &EgressRoute,
         timeout: Option<Duration>,
         payload: &[u8],
         device_id: Option<&str>,
     ) -> Result<LoginResponse, AppError> {
         telemetry::login_attempt(self.region);
         let result = self
-            .send_login_request(session, http, timeout, payload, device_id)
+            .send_login_request(session, route, timeout, payload, device_id)
             .await;
         telemetry::login_result(self.region, &result.as_ref().map(|_| ()));
         result
     }
 
+    /// The login request itself, through the transport on `route`. It
+    /// stores the rotated session token of a non-Provider login; a Provider
+    /// login takes its token from the response below.
     async fn send_login_request(
         &self,
         session: &AccountSession,
-        http: &Client,
+        route: &EgressRoute,
         timeout: Option<Duration>,
         payload: &[u8],
         device_id: Option<&str>,
     ) -> Result<LoginResponse, AppError> {
-        let encrypted = self.cryptor.pack_bytes(payload)?;
+        let encrypted = Bytes::from(self.cryptor.pack_bytes(payload)?);
+        let transport = self.transport();
         let (url, method) = if self.region.is_cp_server() {
-            let url = format!(
-                "{}/api/user/{}/auth?refreshUpdatedResources=False",
-                self.config.api_url,
+            let url = transport.url(&format!(
+                "/api/user/{}/auth?refreshUpdatedResources=False",
                 session.user_id()
-            );
+            ));
             (url, reqwest::Method::PUT)
         } else {
-            let url = format!("{}/api/user/auth", self.config.api_url);
-            (url, reqwest::Method::POST)
+            (transport.url("/api/user/auth"), reqwest::Method::POST)
         };
         let token = session.get_session_token();
-        let mut req = self.prepare_request(http, method, &url, device_id, token.as_deref());
-        if let Some(timeout) = timeout {
-            req = req.timeout(timeout);
-        }
-        req = req.body(encrypted);
         info!("Account #{} logging in...", session.user_id());
-        let mut req = req.build()?;
-        if device_id.is_some() {
-            req.headers_mut().remove("x-session-token");
-        }
-        let resp = http
-            .execute(req)
+        let request = GameRequest {
+            exchange: Exchange::Login,
+            method,
+            url,
+            device_id,
+            token: token.as_deref(),
+            query: None,
+            body: Some(encrypted),
+            timeout,
+            header_timeout: None,
+        };
+        let resp = transport
+            .send(route, None, session, request)
             .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+            .map_err(SendFailure::into_app_error)?;
         let provider_session_token = if device_id.is_some() {
             match resp.status().as_u16() {
                 200 => {}
@@ -1708,7 +1658,6 @@ impl SekaiClient {
                 .filter(|token| !token.is_empty())
                 .map(str::to_string)
         } else {
-            self.update_session_token(session, &resp);
             None
         };
         let login_resp: LoginResponse = self.handle_response(resp).await?;
@@ -1766,68 +1715,46 @@ impl SekaiClient {
             ));
         }
 
-        let url = format!(
-            "{}/api/user/{}/login",
-            self.config.api_url,
-            session.user_id()
-        );
-        let (epoch, http) = self.egress.active();
+        let transport = self.transport();
+        let url = transport.url(&format!("/api/user/{}/login", session.user_id()));
+        let (epoch, route) = transport.active_route();
         let token = session.get_session_token();
-        let mut req = http.post(&url);
-        // Without X-Data-Version / X-Asset-Version: the endpoint reports the
-        // current ones, it must not be told the old ones.
-        let mut metadata_headers: Vec<(String, String)> =
-            self.version_state.with_headers(|identity| {
-                [
-                    (APP_VERSION_HEADER, &identity.app_version),
-                    (APP_HASH_HEADER, &identity.app_hash),
-                ]
-                .into_iter()
-                .filter_map(|(name, value)| value.clone().map(|value| (name.to_string(), value)))
-                .collect()
-            });
-        metadata_headers.extend({
-            let headers = self.headers.lock();
-            headers
-                .iter()
-                .filter(|(key, _)| {
-                    !matches!(
-                        key.to_lowercase().as_str(),
-                        "x-request-id" | "x-data-version" | "x-asset-version"
-                    )
-                })
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect::<Vec<_>>()
-        });
-        for (key, value) in metadata_headers {
-            if session.provider().is_none() || !key.eq_ignore_ascii_case("device_id") {
-                req = req.header(key, value);
+        let credential = match session.provider() {
+            Some(account) => {
+                if session.needs_login_on(epoch) || token.is_none() {
+                    return Err(AppError::SessionError);
+                }
+                let credential = account
+                    .state
+                    .lock()
+                    .credential()
+                    .cloned()
+                    .ok_or(AppError::NoAccountError)?;
+                Some(credential)
             }
-        }
-        if let Some(account) = session.provider() {
-            if session.needs_login_on(epoch) || token.is_none() {
-                return Err(AppError::SessionError);
-            }
-            let credential = account
-                .state
-                .lock()
-                .credential()
-                .cloned()
-                .ok_or(AppError::NoAccountError)?;
-            req = req.header("device_id", credential.device_id.as_str());
-        }
-        if let Some(token) = token {
-            req = req.header("X-Session-Token", token);
-        }
-        req = req.header("X-Request-Id", Uuid::new_v4().to_string());
-
+            None => None,
+        };
         let empty_payload: HashMap<String, String> = HashMap::new();
-        let resp = req
-            .body(self.cryptor.pack(&empty_payload)?)
-            .send()
+        // `Exchange::Metadata` leaves out X-Data-Version / X-Asset-Version:
+        // the endpoint reports the current ones, it must not be told the old
+        // ones. The transport stores the rotated token.
+        let request = GameRequest {
+            exchange: Exchange::Metadata,
+            method: reqwest::Method::POST,
+            url,
+            device_id: credential
+                .as_ref()
+                .map(|credential| credential.device_id.as_str()),
+            token: token.as_deref(),
+            query: None,
+            body: Some(Bytes::from(self.cryptor.pack(&empty_payload)?)),
+            timeout: None,
+            header_timeout: None,
+        };
+        let resp = transport
+            .send(route, None, session, request)
             .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
-        self.update_session_token(session, &resp);
+            .map_err(SendFailure::into_app_error)?;
         let metadata: LoginResponse = self.handle_response(resp).await?;
         self.update_version_headers_from_login(&metadata);
         Ok(metadata)
@@ -1876,7 +1803,7 @@ impl SekaiClient {
                 .send_api(
                     session,
                     method.clone(),
-                    path,
+                    Target::Api(path),
                     body,
                     params,
                     SendTimeouts::default(),
@@ -2151,7 +2078,7 @@ impl SekaiClient {
                 .send_api::<()>(
                     session,
                     reqwest::Method::GET,
-                    path,
+                    Target::Api(path),
                     None,
                     None,
                     SendTimeouts {
@@ -2313,29 +2240,33 @@ impl SekaiClient {
         }
     }
 
+    /// GET an image or blob on the CP API host with an account's session,
+    /// like any game call: under the account's api lock, with the token as
+    /// it is now (rotated by the response), through the active egress route
+    /// (an answer clears its call-failure streak, no answer counts toward
+    /// it), a GET retried once on a network failure. Any status but 200 is
+    /// an error; there is no session recovery.
     async fn get_cp_image(&self, relative_path: &str) -> Result<Vec<u8>, AppError> {
         let session = self.get_session().ok_or(AppError::NoClientAvailable)?;
-        self.ensure_logged_in(&session).await?;
         let path_clean = relative_path.trim_start_matches('/');
-        let image_url = format!("{}/{}", self.config.api_url, path_clean);
-        let (_, http) = self.egress.active();
-        let token = session.get_session_token();
-        let req = self.prepare_request(
-            &http,
-            reqwest::Method::GET,
-            &image_url,
-            None,
-            token.as_deref(),
-        );
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+        let (resp, _sent) = self
+            .send_api::<()>(
+                &session,
+                reqwest::Method::GET,
+                Target::Image(path_clean),
+                None,
+                None,
+                SendTimeouts::default(),
+            )
+            .await?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(AppError::Unknown {
                 status,
-                body: format!("Failed to fetch image from {}", image_url),
+                body: format!(
+                    "Failed to fetch image from {}",
+                    self.transport().url(&format!("/{path_clean}"))
+                ),
             });
         }
         let bytes = resp
@@ -2444,6 +2375,17 @@ impl SekaiClient {
             .map_err(|e| AppError::ParseError(format!("failed to decode base64: {}", e)))?;
         Ok(bytes)
     }
+}
+
+/// What `send_api` sends: where on the game API host, and so which
+/// [`Exchange`] it is.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// A game API path below `/api`; `{userId}` becomes the account's id.
+    Api(&'a str),
+    /// A path on the API host outside `/api`, without its leading `/` (CP
+    /// images and blobs).
+    Image(&'a str),
 }
 
 /// Client-side bounds of one game API call; unset ones fall back to the
@@ -3170,7 +3112,11 @@ mod tests {
         assert_eq!(session.get_session_token().as_deref(), Some("game-session"));
 
         let _guard = session.lock_api().await;
-        let probe = client.login_via(&session, &primary_http, None).await;
+        let primary_route = EgressRoute {
+            name: "primary".into(),
+            client: primary_http.clone(),
+        };
+        let probe = client.login_via(&session, &primary_route, None).await;
         assert!(matches!(probe, Err(AppError::InvalidHttpStatus(403))));
         assert_eq!(session.get_session_token().as_deref(), Some("game-session"));
         assert!(!session.needs_login_on(client.egress.epoch()));
@@ -4624,8 +4570,8 @@ mod tests {
 
         // What `login` does, with the switch landing between the request and
         // the bookkeeping: the session is stamped with the route it used.
-        let (epoch, http) = client.egress.active();
-        client.login_via(&account, &http, None).await.unwrap();
+        let (epoch, route) = client.egress.active_route();
+        client.login_via(&account, route, None).await.unwrap();
         client.switch_egress("standby", None).unwrap();
         account.set_session_token(Some("minted-on-primary".to_string()));
         account.mark_logged_in(epoch);
@@ -5445,5 +5391,295 @@ mod tests {
         assert!(matches!(raw, RawResponse::Recover { status: 403, .. }));
         let header = HeaderValue::from_static("test");
         assert_eq!(header.to_str().unwrap(), "test");
+    }
+
+    /// Requests a stub game host received: path and headers.
+    type Recorded = Arc<Mutex<Vec<(String, axum::http::HeaderMap)>>>;
+
+    /// A game host that records every request and answers 200 with
+    /// `content_type` / `body`, rotating the session token to `rotated`.
+    async fn spawn_recorder(
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> (String, Recorded, tokio::task::JoinHandle<()>) {
+        let recorded: Recorded = Arc::default();
+        let app = {
+            let recorded = recorded.clone();
+            Router::new().fallback(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                    recorded.lock().push((uri.path().to_string(), headers));
+                    let response = AxumResponse::builder()
+                        .status(200)
+                        .header("content-type", content_type)
+                        .header("x-session-token", "rotated")
+                        .body(Body::from(body.clone()))
+                        .unwrap();
+                    async move { response }
+                },
+            )
+        };
+        let (url, task) = spawn_app(app).await;
+        (url, recorded, task)
+    }
+
+    fn values(headers: &axum::http::HeaderMap, name: &str) -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn game_request(
+        exchange: Exchange,
+        url: String,
+        device_id: Option<&'static str>,
+        token: Option<&'static str>,
+    ) -> GameRequest<'static> {
+        GameRequest {
+            exchange,
+            method: reqwest::Method::POST,
+            url,
+            device_id,
+            token,
+            query: None,
+            body: None,
+            timeout: None,
+            header_timeout: None,
+        }
+    }
+
+    // Every request to the game host is built in one place: the identity
+    // headers (only the app identity on a metadata read), the configured
+    // headers, the account's device id, the session token and a fresh
+    // request id; the rotated token is stored except on a Provider login.
+    #[tokio::test]
+    async fn the_transport_applies_headers_and_rotates_tokens_per_exchange() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let (url, recorded, server) = spawn_recorder("application/octet-stream", Vec::new()).await;
+        let (client, root) = make_client(ServerRegion::Tw, &url).await;
+        client.version_state().load().await.unwrap();
+        {
+            let mut headers = client.headers.lock();
+            headers.insert("x-request-id".to_string(), "configured".to_string());
+            headers.insert("device_id".to_string(), "configured-device".to_string());
+            headers.insert("x-asset-version".to_string(), "configured".to_string());
+        }
+        let account = session(ServerRegion::Tw, "1");
+        let transport = client.transport();
+        let (epoch, route) = transport.active_route();
+        let cases = [
+            (Exchange::Api, None, Some("t")),
+            (Exchange::Image, None, Some("t")),
+            (Exchange::Metadata, Some("provider-device"), Some("t")),
+            (Exchange::Login, None, Some("t")),
+            (Exchange::Login, Some("provider-device"), Some("t")),
+        ];
+        for (exchange, device_id, token) in cases {
+            account.set_session_token(Some("t".to_string()));
+            let request = game_request(exchange, transport.url("/api/x"), device_id, token);
+            transport
+                .send(route, Some(epoch), &account, request)
+                .await
+                .unwrap();
+            let (path, headers) = recorded.lock().pop().unwrap();
+            assert_eq!(path, "/api/x");
+            let label = format!("{exchange:?} {device_id:?}");
+            assert_eq!(values(&headers, "x-app-version"), ["6.0.2"], "{label}");
+            assert_eq!(values(&headers, "x-app-hash"), ["hash"], "{label}");
+            if exchange == Exchange::Metadata {
+                assert!(values(&headers, "x-data-version").is_empty(), "{label}");
+                assert!(values(&headers, "x-asset-version").is_empty(), "{label}");
+            } else {
+                assert_eq!(values(&headers, "x-data-version"), ["data"], "{label}");
+                // A configured lower-case identity header is sent as well,
+                // exactly as before the transport existed.
+                assert_eq!(
+                    values(&headers, "x-asset-version"),
+                    ["asset", "configured"],
+                    "{label}"
+                );
+            }
+            assert_eq!(values(&headers, "x-test"), ["yes"], "{label}");
+            let request_id = values(&headers, "x-request-id");
+            assert_eq!(request_id.len(), 1, "{label}");
+            assert!(Uuid::parse_str(&request_id[0]).is_ok(), "{label}");
+            assert_eq!(
+                values(&headers, "device_id"),
+                [device_id.unwrap_or("configured-device")],
+                "{label}"
+            );
+            let provider_login = exchange == Exchange::Login && device_id.is_some();
+            let expected_token: &[&str] = if provider_login { &[] } else { &["t"] };
+            assert_eq!(
+                values(&headers, "x-session-token"),
+                expected_token,
+                "{label}"
+            );
+            let expected_after = if provider_login { "t" } else { "rotated" };
+            assert_eq!(
+                account.get_session_token().as_deref(),
+                Some(expected_after),
+                "{label}"
+            );
+        }
+        for (exchange, count) in [("api", 1), ("image", 1), ("metadata", 1), ("login", 2)] {
+            assert_eq!(
+                capture.counter(
+                    names::GAME_HTTP_REQUESTS,
+                    &[
+                        ("region", "tw"),
+                        ("route", "default"),
+                        ("exchange", exchange),
+                        ("result", "2xx"),
+                    ],
+                ),
+                count,
+                "{exchange}"
+            );
+        }
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // No HTTP answer is counted by its cause; a timeout on the headers is
+    // its own result.
+    #[tokio::test]
+    async fn the_transport_counts_failed_exchanges() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let slow = Router::new().fallback(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            StatusCode::OK
+        });
+        let (slow_url, slow_server) = spawn_app(slow).await;
+        let (client, root) = make_client(ServerRegion::En, &slow_url).await;
+        let account = session(ServerRegion::En, "1");
+        let transport = client.transport();
+        let (epoch, route) = transport.active_route();
+        let mut request = game_request(Exchange::Api, transport.url("/api/x"), None, None);
+        request.header_timeout = Some(Duration::from_millis(50));
+        assert!(matches!(
+            transport.send(route, Some(epoch), &account, request).await,
+            Err(SendFailure::HeaderTimeout)
+        ));
+        let request = game_request(Exchange::Login, "http://127.0.0.1:1/x".into(), None, None);
+        assert!(matches!(
+            transport.send(route, None, &account, request).await,
+            Err(SendFailure::Network(_))
+        ));
+        for (exchange, result) in [("api", "header_timeout"), ("login", "network_error")] {
+            assert_eq!(
+                capture.counter(
+                    names::GAME_HTTP_REQUESTS,
+                    &[("region", "en"), ("exchange", exchange), ("result", result)],
+                ),
+                1,
+                "{exchange}"
+            );
+        }
+        slow_server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A CP image is a game call like any other: it waits for the account's
+    // api lock, sends the token as it is when the lock is taken and stores
+    // the one the response rotates.
+    #[tokio::test]
+    async fn cp_images_take_the_api_lock_and_follow_token_rotation() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let (url, recorded, server) = spawn_recorder("image/png", vec![1, 2, 3]).await;
+        let (client, root) = make_client(ServerRegion::Jp, &url).await;
+        let client = Arc::new(client);
+        let account = session(ServerRegion::Jp, "1");
+        account.set_session_token(Some("old".to_string()));
+        client.sessions.write().push(account.clone());
+
+        let guard = account.lock_api().await;
+        let pending = tokio::spawn({
+            let client = client.clone();
+            async move { client.get_cp_mysekai_image("/a.png").await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            recorded.lock().is_empty(),
+            "nothing is sent while another call holds the account"
+        );
+        // The call in front rotated the token before releasing the lock.
+        account.set_session_token(Some("current".to_string()));
+        drop(guard);
+        assert_eq!(pending.await.unwrap().unwrap(), vec![1, 2, 3]);
+        client.get_cp_custom_music_score("c").await.unwrap();
+
+        let sent: Vec<(String, Vec<String>)> = recorded
+            .lock()
+            .iter()
+            .map(|(path, headers)| (path.clone(), values(headers, "x-session-token")))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    "/image/mysekai-photo/a.png".to_string(),
+                    vec!["current".to_string()]
+                ),
+                (
+                    "/blob/custom-music-score/full/c".to_string(),
+                    vec!["rotated".to_string()]
+                ),
+            ]
+        );
+        assert_eq!(account.get_session_token().as_deref(), Some("rotated"));
+        assert_eq!(
+            capture.counter(
+                names::GAME_HTTP_REQUESTS,
+                &[("region", "jp"), ("exchange", "image"), ("result", "2xx")],
+            ),
+            2
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // CP images report their outcome to the egress pool like game calls: a
+    // route that never answers them is evaluated and left.
+    #[tokio::test]
+    async fn cp_image_network_failures_fail_over_the_egress_route() {
+        let dead_url = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let standby = spawn_route(200, 200).await;
+        let (client, root) =
+            make_egress_client(&[("primary", &dead_url), ("standby", &standby.url)]).await;
+        let sessions = vec![
+            session(ServerRegion::En, "10"),
+            session(ServerRegion::En, "11"),
+        ];
+        for session in &sessions {
+            session.set_session_token(Some("token".to_string()));
+        }
+        *client.sessions.write() = sessions;
+
+        for _ in 0..2 {
+            assert!(matches!(
+                client.get_cp_mysekai_image("a.png").await,
+                Err(AppError::NetworkError(_))
+            ));
+        }
+        assert_eq!(client.egress.active_name(), "standby");
+        assert!(!client.egress.is_gated());
+        for _ in 0..2 {
+            client.get_cp_mysekai_image("a.png").await.unwrap();
+        }
+        assert_eq!(
+            standby.logins(),
+            2,
+            "each session logged in on the new route"
+        );
+        standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

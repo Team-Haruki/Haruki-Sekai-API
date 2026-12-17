@@ -104,6 +104,10 @@ src/
     sekai_client.rs        – Core game client (login, encrypted API calls, retry)
     egress.rs              – EgressPool: per-region egress routes, differential
                              standby probe, login gate, failback
+    transport.rs           – GameTransport: the one place a request to the game API host
+                             is built and sent (identity + configured headers, device id,
+                             session token, token rotation, route-alive report, the
+                             per-route request metric)
     account.rs             – CP and Nuverse account types, SekaiAccount trait
     session.rs             – AccountSession with per-account API locking
     helper.rs              – CookieHelper, VersionHelper (standalone file reader kept for lib
@@ -243,11 +247,39 @@ shares. Rules:
    an open circuit breaker
 2. Local target: select account session (round-robin), serialize request body →
    MessagePack → AES-128-CBC encrypt, send HTTP with session token + headers
-   through the region's active egress route (see "Egress Failover")
+   through the region's active egress route (see "Egress Failover" and "Game Transport")
 3. Remote target: forward via the peer's `POST /internal/sekai-api` (the peer
    executes on its local client only, so forwarding cannot loop)
 4. Receive encrypted response → AES decrypt → MessagePack → JSON
 5. Return ordered JSON to API caller
+
+### Game Transport (`client/transport.rs`)
+Every request to a region's game API host goes out through `GameTransport::send`: game API
+calls (decoded and raw, CP master splits and `/internal/game-stream` included), logins and
+standby/failback probes, the Nuverse login metadata, CP images and blobs. Rules:
+
+- Never build a game-host request anywhere else (no `http_client` / route client
+  `.get()`): headers, token rotation, route reporting and
+  `haruki_sekai_game_http_requests_total` would be missed. CDN downloads, public
+  thumbnails, cookies and the account provider are not game-host traffic and keep their
+  own clients
+- `send` applies the headers in one order: identity (from `VersionState`; `Exchange::Metadata`
+  sends only `X-App-Version` / `X-App-Hash` and drops configured data/asset version headers),
+  configured headers and the JP cookie (never a configured `x-request-id`, nor a configured
+  `device_id` when a Provider device id is given), `device_id`, `X-Session-Token`, a fresh
+  `X-Request-Id`. A Provider login carries no session token
+- It stores the response's rotated session token for every exchange except a Provider
+  login (which reads its token from the response itself), and reports an HTTP answer to a
+  game call or image on the active route (`note_route_alive`). Login verdicts
+  (`note_login_success` / `note_failure`, standby probes) and a call that got no answer
+  (`handle_route_failure`) stay with the client, which can log in through other routes
+- Game calls and CP images go through `SekaiClient::send_api` (`Target::Api` / `Target::Image`):
+  the account's api lock is held from before the token is read (`Sent`) until the response
+  headers are in, so the token the response rotates is stored before the next call on the
+  account reads it; a GET is retried once on a network failure. Logins and metadata reads
+  require the caller to hold the api lock
+- The transport is a borrowed view built per call (`SekaiClient::transport`), so it always
+  sees the client's current `egress` pool and `headers`
 
 ### Version Identity (`client/version_state.rs`)
 A region's version identity is the version file (`servers.<region>.version_path`), the state
