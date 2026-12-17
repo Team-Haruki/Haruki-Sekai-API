@@ -416,8 +416,9 @@ different rows when the mapping changes. Each `(target, table)` has a
 **mapping hash**, SHA-256 over:
 
 - the table's entry in `schema_info.json` (columns, types, unique keys),
-- the ingest engine version (a constant bumped whenever the value conversion
-  or key normalization changes),
+- the ingest engine version (`ENGINE_VERSION`, derived from the revision log
+  in `ingest::engine_version`, which a test ties to the value conversion and
+  key normalization; see `docs/schema.md`),
 - the target's `raw` setting,
 - the target's resolved table set.
 

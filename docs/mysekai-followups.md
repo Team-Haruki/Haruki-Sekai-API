@@ -18,11 +18,9 @@ master rows omit it.
 # In the extracted il2cpp_analysis.zip directory, containing dump/dump.cs:
 python3 /path/to/Haruki-Sekai-API/tools/generate_mysekai_followups.py
 cd /path/to/Haruki-Sekai-API
-cd tools/ent_generator
-cargo run --locked
-cd ../..
-cp schema_info_generated.json schema_info.json
 cargo fmt --all
+# with each new table's master file stem in tools/schemagen/overrides.yaml (docs/schema.md):
+cargo run --locked --manifest-path tools/schemagen/Cargo.toml
 ```
 
 `coolTimeMicroSeconds` is a client float, stored as `double precision` rather
