@@ -463,10 +463,10 @@ impl Default for CacheTtlConfig {
 }
 
 /// A region's login budget (`servers.<region>.login_rate`): a token bucket
-/// that rations relogins (recoveries, logins before first use, version-check
-/// logins) so a loop cannot send the game several logins a second from one
-/// IP (2026-11-12). Logins of an account load (startup, an account-set
-/// change) are never refused by it. A relogin over budget fails at once,
+/// that rations relogins (recoveries, logins before first use) so a loop
+/// cannot send the game several logins a second from one IP (2026-11-12).
+/// Logins of an account load (startup, an account-set change) and
+/// version-check logins are never refused by it. A relogin over budget fails at once,
 /// like one refused by the login gate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoginRateConfig {
@@ -475,9 +475,28 @@ pub struct LoginRateConfig {
     /// [`DEFAULT_LOGIN_BURST_MIN`].
     #[serde(default)]
     pub burst: u32,
-    /// Refill per minute, fractions allowed. 0 turns the budget off.
-    #[serde(default = "default_login_rate_per_minute")]
+    /// Refill per minute, fractions allowed. 0 turns the budget off (logged
+    /// at startup); a negative or non-finite value (`-6`, `.inf`, `.nan`)
+    /// is a config error rather than a silent off switch.
+    #[serde(
+        default = "default_login_rate_per_minute",
+        deserialize_with = "deserialize_login_rate_per_minute"
+    )]
     pub per_minute: f64,
+}
+
+fn deserialize_login_rate_per_minute<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "login_rate.per_minute must be a finite number >= 0 (0 turns the budget off), got {value}"
+        )))
+    }
 }
 
 /// The smallest derived [`LoginRateConfig::burst`].
@@ -1267,6 +1286,18 @@ servers:
         assert_eq!(partial.login_rate.per_minute, DEFAULT_LOGIN_RATE_PER_MINUTE);
         let off: ServerConfig = serde_yaml::from_str("login_rate: {per_minute: 0}").unwrap();
         assert_eq!((off.login_rate.burst, off.login_rate.per_minute), (0, 0.0));
+        // Only an exact 0 turns it off: a typo or `.inf` meant as unlimited
+        // is a startup error, not a silent off switch.
+        for bad in ["-6", "-0.5", ".inf", "-.inf", ".nan"] {
+            let error =
+                serde_yaml::from_str::<ServerConfig>(&format!("login_rate: {{per_minute: {bad}}}"))
+                    .err()
+                    .unwrap_or_else(|| panic!("{bad} must be refused"));
+            assert!(
+                error.to_string().contains("login_rate.per_minute"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     // `url` follows the proxy-override convention used elsewhere in the

@@ -309,11 +309,13 @@ servers:
     # egress_failback: auto
     #
     # Login budget (on by default, also without this section): relogins
-    # (recoveries, logins before first use, version-check logins) take one
-    # token each from a bucket of `burst` that refills `per_minute`. Over
-    # budget a relogin fails at once instead of reaching the game. Startup
-    # and account-set reloads are never refused. burst: 0 (default) is twice
-    # the region's account count, at least 10; per_minute: 0 turns it off.
+    # (recoveries, logins before first use) take one token each from a
+    # bucket of `burst` that refills `per_minute`. Over budget a relogin
+    # fails at once instead of reaching the game. Startup, account-set
+    # reloads and the every-minute version check are never refused.
+    # burst: 0 (default) is twice the region's account count, at least 10;
+    # per_minute: 0 turns it off (logged at startup); a negative or
+    # non-finite per_minute is a config error.
     # login_rate:
     #   burst: 0
     #   per_minute: 6

@@ -11,11 +11,14 @@
 //! closed gate does) instead of reaching the game.
 //!
 //! What it rations: recovery relogins, logins before a session's first use
-//! (an egress switch, a standby's first call), the Provider first-use login
-//! and version-check logins. What it never refuses: the logins of an account
-//! load (startup, an account-set change), which the account set itself
-//! bounds, and the egress standby/failback probes, which their own schedule
-//! budgets and which leave through other routes.
+//! (an egress switch, a standby's first call) and the Provider first-use
+//! login. What it never refuses: the logins of an account load (startup, an
+//! account-set change), which the account set itself bounds; the egress
+//! standby/failback probes, which their own schedule budgets and which leave
+//! through other routes; and version-check logins (the producer's
+//! every-minute check, `/internal/login-probe`), which their schedule bounds
+//! to about one a minute per region and which serving relogins spending
+//! every token as it refills must not starve.
 
 use std::time::Instant;
 
@@ -44,13 +47,23 @@ pub struct LoginBudget {
 }
 
 impl LoginBudget {
+    /// A budget for `config`. `per_minute: 0` turns it off, which is logged
+    /// (once per region, at client construction) so a node running without
+    /// the storm protection says so. Config loading refuses a negative or
+    /// non-finite rate; here any such value still means off, never a panic.
     pub fn new(region: ServerRegion, config: &LoginRateConfig) -> Self {
-        // `!(x > 0)` also turns a NaN off.
         let rate = if config.per_minute > 0.0 && config.per_minute.is_finite() {
             config.per_minute / 60.0
         } else {
             0.0
         };
+        if rate <= 0.0 {
+            warn!(
+                "{} Login budget off (login_rate.per_minute: {}): relogins are not rationed",
+                region.as_str().to_uppercase(),
+                config.per_minute
+            );
+        }
         Self {
             region,
             burst: config.burst,

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use tracing::warn;
 
-use crate::client::egress::{EgressStatus, Evaluation, FailureKind, GateReason};
+use crate::client::egress::{
+    gate_verdict_applies, EgressStatus, Evaluation, FailureKind, GateReason,
+};
 use crate::client::session::{AccountSession, ApiGuard};
 use crate::error::AppError;
 use crate::telemetry;
@@ -18,10 +20,13 @@ impl SekaiClient {
     /// one that accepts the login becomes the active route; otherwise the
     /// evaluation is handed back for the caller's verdict.
     ///
-    /// A probe the game refused (403 or 426: an answer, not a network
-    /// failure) is the evidence that the cause is not this node's route but
-    /// what every route shares (`Evaluation::note_refused_elsewhere`): a gate
-    /// closed on it tells peers `identity` (`client::egress`).
+    /// A probe the game refused with 426 (an answer about the app identity,
+    /// not a network failure) is the evidence that the cause is not this
+    /// node's route but what every route shares
+    /// (`Evaluation::note_refused_elsewhere`): a gate closed on it tells peers
+    /// `identity` (`client::egress`). A 403 is not: the game refuses an
+    /// egress IP with 403 as well (2026-11-03, 2026-11-12), so a relay
+    /// refused alike may share the ban, and a standby node's IP may not.
     pub(super) async fn probe_standbys<'a>(
         &self,
         api: &ApiGuard<'_>,
@@ -42,7 +47,7 @@ impl SekaiClient {
                     break;
                 }
                 Err(e) => {
-                    refused |= refused_by_the_game(&e);
+                    refused |= refused_for_the_identity(&e);
                     warn!(
                         "{} Egress probe through '{}' failed as well: {}",
                         region, route.name, e
@@ -107,6 +112,18 @@ impl SekaiClient {
     /// call's error tells the peer, `sekai_internal::GATE_HEADER`).
     pub fn gate_reason(&self) -> Option<GateReason> {
         self.egress.gate_reason()
+    }
+
+    /// The gate verdict a relayed call that failed with `error` tells the
+    /// peer: [`Self::gate_reason`] for a login-class error (the class a
+    /// closed gate refuses with, `egress::gate_verdict_applies`), `None` for
+    /// any other error, which the peer's router fails over on as before.
+    pub fn gate_reason_for(&self, error: &AppError) -> Option<GateReason> {
+        if gate_verdict_applies(error) {
+            self.gate_reason()
+        } else {
+            None
+        }
     }
 
     /// Operator hold of the active egress route without a switch
@@ -176,11 +193,13 @@ impl SekaiClient {
     }
 }
 
-/// Whether a probe login's failure is the game refusing the login itself
-/// (the session or the app identity), as opposed to a route that never
-/// reached the game, maintenance, or a local error.
-fn refused_by_the_game(error: &AppError) -> bool {
-    matches!(error, AppError::SessionError | AppError::UpgradeRequired)
+/// Whether a probe login's failure is the game refusing the app identity
+/// (426), the one refusal no egress IP explains. A 403 (`SessionError`) is
+/// how the game refuses an IP too, so it is no evidence against the
+/// identity; nor is a route that never reached the game, maintenance, or a
+/// local error.
+fn refused_for_the_identity(error: &AppError) -> bool {
+    matches!(error, AppError::UpgradeRequired)
 }
 
 /// Per-route timeout of an egress probe login: a dead standby must not hold

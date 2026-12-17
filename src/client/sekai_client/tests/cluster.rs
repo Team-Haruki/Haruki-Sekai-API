@@ -10,7 +10,12 @@
 //! - a relogin storm on one node is cut off by its budget;
 //! - a primary gated for a stale identity keeps the standby out (it would
 //!   fail alike and displace the primary's sessions);
-//! - a primary gated with its IP refused still fails over to the standby.
+//! - a primary gated with its IP refused still fails over to the standby,
+//!   also when a relay shares the ban (403) and another is unreachable:
+//!   only a 426 through another route is identity evidence;
+//! - a Provider-backed primary (CN/TW/KR on the master) logs in on first
+//!   use, not at startup: after a restart each account the standby's probe
+//!   uses costs one first-use login, and the rest none.
 
 use std::sync::atomic::AtomicBool;
 
@@ -439,16 +444,30 @@ async fn a_relogin_storm_is_cut_off_by_the_login_budget() {
         ("session_error".to_string(), None)
     );
 
-    // The version check is rationed by the same budget.
-    assert!(matches!(
-        client.probe_login(&client.get_session().unwrap()).await,
-        Err(AppError::SessionError)
-    ));
+    // The version check is not rationed: with the bucket spent by serving
+    // relogins the producer's every-minute check still logs in (its own
+    // schedule bounds it), and it takes no token.
+    let throttled = capture.counter(names::LOGIN_THROTTLED, &[en, ("kind", "relogin")]);
+    for _ in 0..2 {
+        client
+            .probe_login(&client.get_session().unwrap())
+            .await
+            .unwrap();
+    }
     assert_eq!(
-        capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "throttled")]),
-        1
+        capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "ok")]),
+        2
     );
-    assert_eq!(game.logins_of("primary"), 7, "nothing reached the game");
+    assert_eq!(game.logins_of("primary"), 9, "both checks logged in");
+    assert_eq!(
+        capture.counter(names::LOGIN_THROTTLED, &[en, ("kind", "relogin")]),
+        throttled,
+        "nothing more was throttled"
+    );
+    assert!(
+        client.login_budget.available(1).unwrap() < 1.0,
+        "the bucket is still spent: the checks took no token"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -474,6 +493,21 @@ async fn a_primary_gated_for_a_stale_identity_keeps_the_standby_out() {
         relayed_error(&primary).await,
         ("session_error".to_string(), Some("identity".to_string()))
     );
+    // The verdict speaks only for the login-class refusal the gate answers
+    // with: any other relayed error (a game-route timeout on a still-valid
+    // session, a local error) carries no header and fails over as before.
+    assert_eq!(
+        primary.gate_reason_for(&AppError::UpgradeRequired),
+        Some(GateReason::Identity)
+    );
+    for unrelated in [
+        AppError::NetworkError("timeout".into()),
+        AppError::Internal("boom".into()),
+        AppError::NoAccountError,
+        AppError::CryptoError("bad".into()),
+    ] {
+        assert_eq!(primary.gate_reason_for(&unrelated), None, "{unrelated}");
+    }
     let node = PrimaryNode::spawn(primary.clone()).await;
     let standby_game = spawn_route(200, 200).await;
     let (standby, standby_root) =
@@ -567,4 +601,137 @@ async fn a_standby_route_that_never_reached_the_game_is_no_evidence() {
     assert_eq!(client.egress.active_name(), "primary");
     assert_eq!(client.gate_reason(), Some(GateReason::Route));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+// The 2026-11-03/11-12 shape across several IPs: the master's direct IP and
+// one relay are refused with 403 (a login storm got them banned) while the
+// other relay is briefly unreachable. A 403 is how the game refuses an IP,
+// so a relay refused alike is no evidence against the identity: the gate
+// says `route`, and the standby node (another IP, not banned) covers.
+#[tokio::test]
+async fn an_ip_ban_shared_by_a_relay_still_fails_over_to_the_standby() {
+    let banned = spawn_route(403, 200).await;
+    let banned_relay = spawn_route(403, 200).await;
+    let dead_relay = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let (primary, root) = make_egress_client(&[
+        ("primary", &banned.url),
+        ("relay-a", &dead_relay),
+        ("relay-b", &banned_relay.url),
+    ])
+    .await;
+    write_accounts(&root, &["10", "11"]);
+    primary.reload_accounts().await.unwrap();
+    assert!(primary.egress.is_gated());
+    assert_eq!(primary.egress.active_name(), "primary");
+    assert!(banned_relay.logins() >= 1, "the 403 relay was probed");
+    assert_eq!(primary.gate_reason(), Some(GateReason::Route));
+    let primary = Arc::new(primary);
+    assert_eq!(
+        relayed_error(&primary).await,
+        ("session_error".to_string(), Some("route".to_string()))
+    );
+    let node = PrimaryNode::spawn(primary).await;
+    let standby_game = spawn_route(200, 200).await;
+    let (standby, standby_root) =
+        standby(&standby_game.url, &["10", "11"], LoginRateConfig::default()).await;
+    let router = standby_router(&standby, &node.url);
+
+    let (value, _) = router.get_game_api(PROFILE, None).await.unwrap();
+    assert_eq!(value["result"], "ok");
+    assert_eq!(standby_game.logins(), 1, "the standby logged in to serve");
+    assert_eq!(router.status()[0].consecutive_failures, 1);
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(standby_root).unwrap();
+}
+
+// Every relay reached the game and refused the login with 403: still no
+// identity evidence (relays can share a ban the standby node's IP does not).
+// Only a 426 through another route is.
+#[tokio::test]
+async fn only_a_426_through_another_route_is_an_identity_verdict() {
+    for (relay_status, expected) in [(403, GateReason::Route), (426, GateReason::Identity)] {
+        let active = spawn_route(403, 200).await;
+        let relay = spawn_route(relay_status, 200).await;
+        let (client, root) =
+            make_egress_client(&[("primary", &active.url), ("relay", &relay.url)]).await;
+        write_accounts(&root, &["10", "11"]);
+        client.reload_accounts().await.unwrap();
+        assert!(client.egress.is_gated(), "{relay_status}");
+        assert!(relay.logins() >= 1, "{relay_status}: the relay was probed");
+        assert_eq!(client.gate_reason(), Some(expected), "{relay_status}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+// The regions the production master serves from the external account
+// provider (CN, TW, KR) do not log in at startup: a restart costs no login
+// round. Each account logs in on its first use instead (`FirstUse::
+// UnderApiLock`), once, rationed by the login budget like any login before
+// first use, and that login displaces the standby's session for the
+// account if the standby served it meanwhile. Accounts nobody uses cost
+// nothing.
+#[tokio::test]
+async fn a_restarted_provider_primary_logs_in_each_account_on_first_use_only() {
+    let provider = ProviderStub::default();
+    let region = ServerRegion::Cn;
+    for (key, user, device) in [("cn-a", 3, 303), ("cn-b", 4, 404), ("cn-c", 5, 505)] {
+        provider.accounts.lock().insert(
+            key.into(),
+            (
+                StatusCode::OK,
+                provider_response(region, key, user, device, 10),
+            ),
+        );
+    }
+    let (provider_url, provider_task) = spawn_app(
+        Router::new()
+            .route("/v1/account", axum::routing::get(provider_stub))
+            .with_state(provider.clone()),
+    )
+    .await;
+    let game = spawn_version_check_game(json!({}), "data").await;
+    let keys = ["cn-a", "cn-b", "cn-c"];
+    for restart in 0..2 {
+        let logins_before = game.logins();
+        let (client, root) = make_provider_client(region, &game.url, &provider_url, &keys).await;
+        client.init().await.unwrap();
+        assert_eq!(
+            game.logins(),
+            logins_before,
+            "restart {restart}: nothing logs in at startup"
+        );
+        let full = client.login_budget.available(keys.len()).unwrap();
+        // Two calls: two of the three accounts in use.
+        for _ in 0..2 {
+            let (value, _) = client.get_game_api(PROFILE, None).await.unwrap();
+            assert_eq!(value["result"], "ok");
+        }
+        assert_eq!(
+            game.logins() - logins_before,
+            2,
+            "restart {restart}: one first-use login per account in use"
+        );
+        let spent = full - client.login_budget.available(keys.len()).unwrap();
+        assert!(
+            (spent - 2.0).abs() < 0.5,
+            "restart {restart}: each first-use login took one token ({spent})"
+        );
+        // From then on every account in use serves from its session: the
+        // third account's first use is the only login left.
+        for _ in 0..6 {
+            client.get_game_api(PROFILE, None).await.unwrap();
+        }
+        assert_eq!(
+            game.logins() - logins_before,
+            3,
+            "restart {restart}: each account logged in exactly once"
+        );
+        assert!(!client.egress.is_gated());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    provider_task.abort();
+    game.task.abort();
 }

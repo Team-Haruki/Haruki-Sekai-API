@@ -185,15 +185,16 @@ pub fn login_gate_rejection(region: ServerRegion) {
 }
 
 /// A login the region's login budget refused (nothing was sent). `kind`:
-/// `relogin` (a recovery or a login before first use) or `version_check`.
+/// `relogin` (a recovery or a login before first use; the only kind today,
+/// version checks are not rationed).
 pub fn login_throttled(region: ServerRegion, kind: &'static str) {
     counter!(names::LOGIN_THROTTLED, "region" => region.as_str(), "kind" => kind).increment(1);
 }
 
 /// A version-check login (producer, `/internal/login-probe`), which never
 /// feeds the egress verdicts. `result`: `ok`, `failed`, `gated` (the login
-/// gate was closed, so no login was attempted), `throttled` (the login budget
-/// was spent, so no login was attempted).
+/// gate was closed, so no login was attempted). The login budget never
+/// refuses one.
 pub fn version_probe_login(region: ServerRegion, result: &'static str) {
     counter!(names::VERSION_PROBE_LOGINS, "region" => region.as_str(), "result" => result)
         .increment(1);

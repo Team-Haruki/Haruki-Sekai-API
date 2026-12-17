@@ -80,11 +80,12 @@ fn envelope_response(envelope: &InternalApiResponse) -> Response {
 
 /// The error envelope of a call this node relayed for a peer
 /// (`sekai-api`, `sekai-image`), with the region's login gate verdict in
-/// `x-haruki-gate` while the gate is closed: the peer's router fails over
-/// on it unless the verdict is `identity` (`sekai_internal::gate`).
+/// `x-haruki-gate` while the gate is closed and the error is login-class
+/// (`SekaiClient::gate_reason_for`): the peer's router fails over on it
+/// unless the verdict is `identity` (`sekai_internal::gate`).
 fn relayed_error_response(client: &SekaiClient, e: &AppError) -> Response {
     let mut response = envelope_response(&error_envelope(e));
-    if let Some(reason) = client.gate_reason() {
+    if let Some(reason) = client.gate_reason_for(e) {
         response.headers_mut().insert(
             sekai_internal::GATE_HEADER,
             axum::http::HeaderValue::from_static(reason.as_str()),

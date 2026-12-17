@@ -19,9 +19,11 @@
 //!
 //! A closed gate carries the verdict's [`GateReason`], which the node tells
 //! peers relaying calls through it (`sekai_internal::GATE_HEADER`):
-//! `Identity` only when a standby route reached the game and was refused as
-//! well (the cause is what every node shares), `Route` otherwise (no other
-//! route to compare with, none reached the game, or futile relogins).
+//! `Identity` only when a standby route reached the game and was refused
+//! with 426 (the app identity every node shares is stale), `Route` otherwise
+//! (no other route to compare with, none reached the game, a 403 through
+//! another route, which an IP ban shared by the relays explains as well, or
+//! futile relogins).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +39,16 @@ use crate::error::AppError;
 use crate::telemetry;
 
 pub use sekai_internal::GateReason;
+
+/// Whether a gate verdict speaks for `error`: a login-class rejection
+/// (`SessionError`, `UpgradeRequired`), the class a closed gate refuses
+/// calls with. Any other error (a network error on a still-valid session,
+/// `Internal`, `NoAccountError`, ...) is not the gate's doing, so a peer
+/// relaying it is told nothing and fails over as before; a router ignores
+/// a verdict sent with one.
+pub fn gate_verdict_applies(error: &AppError) -> bool {
+    matches!(error, AppError::SessionError | AppError::UpgradeRequired)
+}
 
 /// Consecutive route-level failures (no success in between) before the active
 /// route is evaluated.
@@ -186,7 +198,7 @@ pub struct EgressPool {
 pub struct Evaluation<'a> {
     pool: &'a EgressPool,
     standbys: Vec<(usize, EgressRoute)>,
-    /// A standby route reached the game and was refused as well.
+    /// A standby route reached the game and was refused with 426 as well.
     refused_elsewhere: bool,
 }
 
@@ -195,9 +207,8 @@ impl Evaluation<'_> {
         &self.standbys
     }
 
-    /// A standby's probe login was refused by the game (an answer, not a
-    /// network failure): the evidence that makes a [`Self::reject`] an
-    /// identity verdict.
+    /// A standby's probe login was refused by the game for the app identity
+    /// (426): the evidence that makes a [`Self::reject`] an identity verdict.
     pub fn note_refused_elsewhere(&mut self) {
         self.refused_elsewhere = true;
     }

@@ -31,8 +31,6 @@ pub(super) enum LoginCause {
 
 /// The `kind` label of a relogin the budget refused.
 const THROTTLED_RELOGIN: &str = "relogin";
-/// The `kind` label of a version-check login the budget refused.
-const THROTTLED_VERSION_CHECK: &str = "version_check";
 
 impl SekaiClient {
     /// Log `session` in through the active egress route (an account load:
@@ -152,9 +150,10 @@ impl SekaiClient {
     /// the half-open probe, which re-arms the gate with a doubled backoff, so
     /// a route that keeps rejecting sees at most one login per backoff (up to
     /// 5 min) from version checks, however quiet serving traffic is. The
-    /// login budget rations it like a relogin (spent: the check fails at once
-    /// and the next one comes within a minute). A
-    /// success is reported like any login: it proves logins work on the
+    /// login budget does not ration it and it takes no token: its own
+    /// schedule (one check a minute per region) already bounds it, and
+    /// serving relogins that spend every token as it refills must not starve
+    /// the producer's check. A success is reported like any login: it proves logins work on the
     /// route, and a login-caused gate reopens (a futility gate does not). A
     /// Provider account the game rejects ambiguously (403/500) after its
     /// credential re-read is deferred like on a serving login. The outcome
@@ -167,10 +166,6 @@ impl SekaiClient {
         if let Err(gated) = self.egress.check_gate() {
             telemetry::version_probe_login(self.region, "gated");
             return Err(gated);
-        }
-        if !self.take_login_budget(THROTTLED_VERSION_CHECK) {
-            telemetry::version_probe_login(self.region, "throttled");
-            return Err(AppError::SessionError);
         }
         let (epoch, route) = self.egress.active_route();
         let mut result = self.login_rereading_credential(api, route).await;

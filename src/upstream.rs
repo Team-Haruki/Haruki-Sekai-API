@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tracing::{info, warn};
 
+use crate::client::egress::gate_verdict_applies;
 use crate::client::SekaiClient;
 use crate::config::{ServerRegion, UpstreamConfig};
 use crate::error::AppError;
@@ -118,9 +119,11 @@ impl From<AppError> for Failure {
 
 impl Failure {
     /// The target's login gate is closed for a cause every target shares
-    /// (`identity`): the call is not handed on.
+    /// (`identity`) and the error is the login-class refusal that verdict
+    /// speaks for (`egress::gate_verdict_applies`): the call is not handed
+    /// on. Any other error fails over whatever the header says.
     fn shared_cause(&self) -> bool {
-        self.gate == Some(GateReason::Identity) && is_target_fault(&self.error)
+        self.gate == Some(GateReason::Identity) && gate_verdict_applies(&self.error)
     }
 
     /// Whether the next target may do better ([`is_target_fault`]), unless
@@ -1326,8 +1329,11 @@ mod tests {
     // The peer's gate verdict decides whether its target fault is handed
     // on: `identity` (refused through other IPs too) ends the request at
     // the peer, untouched breaker included; `route`, no header or a value
-    // this build does not know fail over exactly as before. A game-level
-    // error stays a game error whatever the header says.
+    // this build does not know fail over exactly as before. The verdict
+    // speaks only for a login-class error (403/426): any other target fault
+    // (a network error on a still-valid session, `internal`, `no_account`,
+    // `crypto`) fails over even with `identity`. A game-level error stays a
+    // game error whatever the header says.
     #[tokio::test]
     async fn an_identity_gate_is_not_handed_to_the_next_target() {
         use crate::telemetry::{names, testing};
@@ -1338,6 +1344,10 @@ mod tests {
             ("upgrade_required", Some("route"), true),
             ("upgrade_required", None, true),
             ("upgrade_required", Some("unknown-verdict"), true),
+            ("network", Some("identity"), true),
+            ("internal", Some("identity"), true),
+            ("no_account", Some("identity"), true),
+            ("crypto", Some("identity"), true),
         ];
         for (kind, gate, fails_over) in cases {
             let (peer_url, peer_hits) = gated_peer(kind, gate).await;
@@ -1393,7 +1403,7 @@ mod tests {
                 names::ROUTER_REQUESTS,
                 &[cn, ("target", "master"), ("outcome", "target_fault")]
             ),
-            6
+            14
         );
 
         // Maintenance is a game outcome with or without a verdict.

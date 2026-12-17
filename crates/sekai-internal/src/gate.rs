@@ -6,16 +6,20 @@
 //! router uses it to decide whether its next target can do better:
 //!
 //! - [`GateReason::Identity`]: the node's egress failover logged the same
-//!   account in through other routes (other IPs) and the game refused it
-//!   there too. The cause is what every node shares (the app identity or
-//!   the accounts), not the node's IP: a next target with the same accounts
+//!   account in through another route (another IP) and the game refused it
+//!   there with 426. The cause is what every node shares (the app
+//!   identity), not the node's IP: a next target with the same accounts
 //!   would be refused the same way, and its logins would displace the
 //!   node's sessions. Not a target fault.
 //! - [`GateReason::Route`]: anything else (no other route to compare with,
-//!   no other route reached the game, repeated futile relogins). The node's
-//!   IP may be the problem, so the answer stays a target fault and the
+//!   no other route reached the game, a 403 through another route, which
+//!   an IP ban shared by the relays explains too, repeated futile
+//!   relogins). The node's IP may be the problem, so the answer stays a target fault and the
 //!   caller fails over as it does without the header.
 //!
+//! The node sends it only on a login-class error (`session_error`,
+//! `upgrade_required`, the class a closed gate refuses with), and a router
+//! honours `identity` only on those: any other error fails over as before.
 //! The header is additive: a caller that does not know it (or a value it
 //! does not know) fails over as before.
 
@@ -25,7 +29,7 @@ pub const GATE_HEADER: &str = "x-haruki-gate";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateReason {
-    /// Refused through other routes as well: the identity (or the accounts)
+    /// Refused with 426 through another route as well: the app identity
     /// every node shares is stale.
     Identity,
     /// No evidence beyond the node's own route.

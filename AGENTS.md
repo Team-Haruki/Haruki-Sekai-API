@@ -520,17 +520,24 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   doubling to 6 h; `PUT /internal/egress {server, egress?, hold?}` switches or holds a
   route without a restart, `GET /internal/egress` reports every region
 - A closed gate carries a `GateReason`: `Identity` only when a standby route's probe login
-  was refused by the game too (403/426: `Evaluation::note_refused_elsewhere`), `Route`
-  otherwise (single route, standbys unreachable or resting, futility). It only moves from
-  `Route` to `Identity` while the gate stays closed. `gate_reason()` is `None` once the gate
-  refuses nothing; `/health` and `/internal/egress` show it as `gateReason`
+  was refused by the game with 426 (`Evaluation::note_refused_elsewhere`), `Route`
+  otherwise (single route, standbys unreachable or resting, a 403 through another route,
+  futility). A 403 is never identity evidence: the game refuses an egress IP with 403 too,
+  and relays can share a ban a standby node's IP does not. It only moves from `Route` to
+  `Identity` while the gate stays closed. `gate_reason()` is `None` once the gate refuses
+  nothing; `GET /internal/egress` shows it as `gateReason` (`/health` does not).
+  `gate_reason_for(error)` is what a relayed error's `x-haruki-gate` carries: the verdict
+  only for a login-class error (`SessionError`, `UpgradeRequired`), the class the gate
+  refuses with; any other error fails over at the peer as before
 - Relogins are rationed by the region's `LoginBudget` (`servers.<region>.login_rate`, on by
-  default: burst 2 × accounts (at least 10), 6 per minute). `login_locked(api, LoginCause)`:
+  default: burst 2 × accounts (at least 10), 6 per minute; `per_minute: 0` turns it off with a
+  startup warning, a negative or non-finite value fails config loading). `login_locked(api, LoginCause)`:
   `Relogin` (recoveries, logins before first use, the Provider first use) takes a token after
   the gate check and, with none left, fails with `SessionError` without sending or judging
   anything; `Load` (`login`: startup, reloads, witnesses) is never refused. Version checks
-  (`probe_login_locked`) take a token too. Standby and failback probes (`login_via`) are not
-  rationed. Never add a login path that bypasses both the gate and the budget
+  (`probe_login_locked`) take no token: their every-minute schedule bounds them and serving
+  relogins draining the bucket must not starve the producer. Standby and failback probes
+  (`login_via`) are not rationed. Never add a login path that bypasses both the gate and the budget
 - `/health` lists local regions (`sessions`, `egress`, `primary`, `gated`,
   `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated.
   It also lists each region router's targets (`routers`: name, priority, kind, breaker,
