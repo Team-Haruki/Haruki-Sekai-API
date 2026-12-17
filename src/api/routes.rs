@@ -5,7 +5,7 @@ use std::time::Instant;
 use axum::{
     extract::State,
     middleware,
-    routing::{get, post},
+    routing::{get, post, put, MethodRouter},
     Json, Router,
 };
 use serde::Serialize;
@@ -140,6 +140,29 @@ fn compression_predicate() -> impl Predicate {
     DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream"))
 }
 
+/// The handler of one [`paths::ENDPOINTS`] entry. `None` only for
+/// `/metrics`, which `create_router` serves through `telemetry`; any other
+/// entry without a handler is a bug (and panics when the router is built).
+fn internal_handler(method: &str, path: &str) -> Option<MethodRouter<Arc<MainAppState>>> {
+    let handler = match (method, path) {
+        ("POST", paths::SEKAI_API) => post(internal::post_sekai_api),
+        ("POST", paths::SEKAI_IMAGE) => post(internal::post_sekai_image),
+        ("POST", paths::LOGIN_PROBE) => post(internal::post_login_probe),
+        ("POST", paths::GAME_STREAM) => post(internal::post_game_stream),
+        ("POST", paths::ACCOUNTS) => post(internal::post_accounts),
+        ("POST", paths::APP_IDENTITY) => post(internal::post_app_identity),
+        ("GET", paths::MASTER_VERSION) => get(internal::get_master_version),
+        ("GET", paths::MASTER_BUNDLE) => get(internal::get_master_bundle),
+        ("GET", paths::MASTER_MANIFEST) => get(internal::get_master_manifest),
+        ("POST", paths::MASTER_UPDATED) => post(internal::post_master_updated),
+        ("GET", paths::EGRESS) => get(internal::get_egress),
+        ("PUT", paths::EGRESS) => put(internal::put_egress),
+        ("GET", paths::METRICS) => return None,
+        _ => panic!("{method} {path} is in sekai_internal::paths::ENDPOINTS but has no handler"),
+    };
+    Some(handler)
+}
+
 pub fn create_router(state: Arc<MainAppState>) -> Router {
     START_TIME.get_or_init(Instant::now);
 
@@ -209,52 +232,28 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
             auth_middleware,
         ));
 
-    // Node-to-node endpoints, each group behind the capability it needs
-    // (`sekai_internal::paths::ENDPOINTS`). The check is a route layer, so
-    // it runs before a handler extracts its body; a capability without a
-    // token answers 404, like an unknown route.
+    // Node-to-node endpoints, built from `sekai_internal::paths::ENDPOINTS`:
+    // one group per capability, each behind that capability's check. The
+    // check is a route layer, so it runs before a handler extracts its body;
+    // a capability without a token answers 404, like an unknown route.
+    // `/metrics` is served separately below.
     let internal_auth = Arc::new(state.config.backend.internal_auth());
-    let require =
-        |capability| sekai_internal::RequireCapability::new(internal_auth.clone(), capability);
-    let internal_routes = Router::new()
-        .merge(
-            Router::new()
-                .route(paths::SEKAI_API, post(internal::post_sekai_api))
-                .route(paths::SEKAI_IMAGE, post(internal::post_sekai_image))
-                .route(paths::LOGIN_PROBE, post(internal::post_login_probe))
-                .route(paths::GAME_STREAM, post(internal::post_game_stream))
-                .route_layer(require(Capability::GameRelay)),
-        )
-        .merge(
-            Router::new()
-                .route(paths::ACCOUNTS, post(internal::post_accounts))
-                .route_layer(require(Capability::AccountPush)),
-        )
-        .merge(
-            Router::new()
-                .route(paths::APP_IDENTITY, post(internal::post_app_identity))
-                .route_layer(require(Capability::AppIdentity)),
-        )
-        .merge(
-            Router::new()
-                .route(paths::MASTER_VERSION, get(internal::get_master_version))
-                .route(paths::MASTER_BUNDLE, get(internal::get_master_bundle))
-                .route(paths::MASTER_MANIFEST, get(internal::get_master_manifest))
-                .route_layer(require(Capability::MasterRead)),
-        )
-        .merge(
-            Router::new()
-                .route(paths::MASTER_UPDATED, post(internal::post_master_updated))
-                .route_layer(require(Capability::MasterNotify)),
-        )
-        .merge(
-            Router::new()
-                .route(
-                    paths::EGRESS,
-                    get(internal::get_egress).put(internal::put_egress),
-                )
-                .route_layer(require(Capability::EgressAdmin)),
-        );
+    let mut internal_routes = Router::new();
+    for capability in Capability::ALL {
+        let mut group = Router::new();
+        let mut routed = false;
+        for (method, path, _) in paths::ENDPOINTS.iter().filter(|(_, _, c)| *c == capability) {
+            if let Some(handler) = internal_handler(method, path) {
+                group = group.route(path, handler);
+                routed = true;
+            }
+        }
+        if routed {
+            internal_routes = internal_routes.merge(group.route_layer(
+                sekai_internal::RequireCapability::new(internal_auth.clone(), capability),
+            ));
+        }
+    }
 
     // Prometheus scrape endpoint, gated like the internal routes: the
     // `metrics` capability token or the legacy internal token (404 when

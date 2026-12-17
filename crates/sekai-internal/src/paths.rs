@@ -34,8 +34,10 @@ pub fn master_manifest(server: &str) -> String {
 
 /// Every endpoint of an API node gated by [`crate::InternalAuth`]: method,
 /// route template and the capability whose token (or the legacy
-/// `internal_token`) it accepts. The single source for the router and the
-/// documentation table in `docs/internal-protocol.md`.
+/// `internal_token`) it accepts. The API router builds its `/internal`
+/// routes and their capability groups from this list (`/metrics` is served
+/// separately but gated the same way); the table in
+/// `docs/internal-protocol.md` mirrors it.
 pub const ENDPOINTS: &[(&str, &str, Capability)] = &[
     ("POST", SEKAI_API, Capability::GameRelay),
     ("POST", SEKAI_IMAGE, Capability::GameRelay),

@@ -345,15 +345,19 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `app_identity`, `master_read`, `master_notify`, `egress_admin`, `metrics`). A node accepts
   the capability's own token (`backend.internal_tokens.<capability>`, optional) and the legacy
   `backend.internal_token`, which grants every capability; with neither the endpoints answer
-  an empty 404, a wrong bearer an empty 401. The check is the `RequireCapability` route
-  layer per capability group in `api/routes.rs`: it runs before body extraction, and
+  an empty 404, a wrong bearer an empty 401. `api/routes.rs` builds the `/internal` routes
+  from `paths::ENDPOINTS` (handler per entry in `internal_handler`), one group per
+  capability behind its `RequireCapability` route layer: it runs before body extraction, and
   handlers never check tokens themselves. Comparisons are constant time
 - Every node-to-node call goes through `sekai_internal::InternalClient` (never a hand-built
   URL): it sets the bearer (none for an empty token) and `x-haruki-internal-proto: 1`;
   receivers accept requests without that header. Callers map its `CallError` onto the
   `AppError` and wording they used before (`Remote` → the peer's kind via
   `From<RemoteError>`). A peer entry's `token` is the token of the one capability that entry
-  is used for
+  is used for (no client-side fallback to the legacy token). Capabilities apply only to API
+  nodes: a `master_sync.notify` / `registry.subscribers` entry pointing at a registry
+  carries `registry.token`, at an ingest `ingest.webhook_token`. `InternalClient`'s `Debug`
+  never prints the token
 - `GET /internal/master/{server}/version` answers the bare version file on success (bytes
   unchanged) and the error envelope on failure; read it with `decode_master_version`. Byte
   endpoints (image, game stream, bundle) answer an envelope as `application/json`, which

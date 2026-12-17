@@ -93,11 +93,21 @@ pub struct GameStream {
 }
 
 /// A peer node's `/internal` API.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct InternalClient {
     http: reqwest::Client,
     base_url: String,
     token: String,
+}
+
+/// Never prints the bearer, only whether one is set.
+impl std::fmt::Debug for InternalClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalClient")
+            .field("base_url", &self.base_url)
+            .field("token", &!self.token.is_empty())
+            .finish_non_exhaustive()
+    }
 }
 
 fn is_json(response: &Response) -> bool {
@@ -344,5 +354,22 @@ impl InternalClient {
         )
         .await
         .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_contains_a_token() {
+        let client =
+            InternalClient::new(reqwest::Client::new(), "http://peer:9999/", "s3cret-bearer");
+        let debug = format!("{client:?} {client:#?}");
+        assert!(!debug.contains("s3cret-bearer"), "{debug}");
+        assert!(debug.contains("http://peer:9999"), "{debug}");
+        assert!(debug.contains("token: true"), "{debug}");
+        let anonymous = InternalClient::new(reqwest::Client::new(), "http://peer:9999", "");
+        assert!(format!("{anonymous:?}").contains("token: false"));
     }
 }

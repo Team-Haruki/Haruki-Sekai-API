@@ -752,6 +752,30 @@ async fn internal_success_bodies_are_exact() {
 
 // ------------------------------------------------------- capability tokens
 
+// `ROUTES` (which the auth tests walk) is exactly the router's `/internal`
+// endpoints, i.e. `sekai_internal::paths::ENDPOINTS` minus `/metrics`
+// (tested on its own): a new endpoint cannot skip the auth tests.
+#[test]
+fn routes_cover_every_internal_endpoint() {
+    let mut tested: Vec<(String, String)> = ROUTES
+        .iter()
+        .map(|(method, path, _)| {
+            (
+                method.to_string(),
+                path.replace("/master/jp/", "/master/{server}/"),
+            )
+        })
+        .collect();
+    tested.sort();
+    let mut endpoints: Vec<(String, String)> = sekai_internal::paths::ENDPOINTS
+        .iter()
+        .filter(|(_, path, _)| *path != sekai_internal::paths::METRICS)
+        .map(|(method, path, _)| (method.to_string(), path.to_string()))
+        .collect();
+    endpoints.sort();
+    assert_eq!(tested, endpoints);
+}
+
 /// The capability `sekai_internal` assigns to one of [`ROUTES`].
 fn route_capability(method: &str, path: &str) -> sekai_internal::Capability {
     let template = path.replace("/master/jp/", "/master/{server}/");
