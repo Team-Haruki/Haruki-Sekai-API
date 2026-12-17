@@ -2019,6 +2019,8 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
+    mod protocol_wire;
+
     const KEY: &str = "00112233445566778899aabbccddeeff";
     const IV: &str = "ffeeddccbbaa99887766554433221100";
 
