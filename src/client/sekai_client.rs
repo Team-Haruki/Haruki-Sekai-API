@@ -27,11 +27,12 @@ use crate::config::{ServerConfig, ServerRegion};
 use crate::error::AppError;
 use sekai_crypto::SekaiCryptor;
 
+use super::context::RegionContext;
 use super::credentials::{self, CredentialSource};
 use super::egress::{EgressPool, EgressRoute};
 use super::helper::CookieHelper;
 use super::nuverse_schema::NuverseSchemaStore;
-use super::protocol::{self, Protocol};
+use super::protocol::Protocol;
 use super::session::AccountSession;
 use super::transport::GameTransport;
 use super::version_state::VersionState;
@@ -46,26 +47,21 @@ mod login;
 mod recovery;
 
 pub struct SekaiClient {
-    pub region: ServerRegion,
-    pub config: ServerConfig,
-    pub cookie_helper: Option<Arc<CookieHelper>>,
-    pub nuverse_schema_store: Option<Arc<NuverseSchemaStore>>,
-    pub proxy: Option<String>,
-    pub cryptor: SekaiCryptor,
+    /// What the region is apart from its accounts: settings, protocol,
+    /// cipher, schema bundle, the default HTTP client and the version state.
+    ctx: Arc<RegionContext>,
+    /// `ctx.region()`, for the many log and metric labels.
+    region: ServerRegion,
+    cookie_helper: Option<Arc<CookieHelper>>,
+    /// The node-wide proxy (cookie service requests).
+    proxy: Option<String>,
     /// Request headers other than the identity ones: the region's configured
     /// `headers` and the JP `Cookie`. The identity headers (`X-App-Version`,
     /// `X-App-Hash`, `X-Data-Version`, `X-Asset-Version`) are owned by
     /// [`Self::version_state`] and added to every request from there.
-    pub headers: Arc<Mutex<HashMap<String, String>>>,
-    /// The node's default HTTP client (top-level `proxy`), used for traffic
-    /// that is not the game API: CDN master downloads, public thumbnails.
-    pub http_client: Client,
+    headers: Arc<Mutex<HashMap<String, String>>>,
     /// Routes to the game API host; requests go out through the active one.
-    pub egress: Arc<EgressPool>,
-
-    /// The region's version identity: version file, applied state and the
-    /// identity headers. Every version write goes through it.
-    version_state: Arc<VersionState>,
+    egress: Arc<EgressPool>,
     sessions: Arc<RwLock<Vec<Arc<AccountSession>>>>,
     /// Where the accounts come from (local files, the standby's pushed set,
     /// the account provider): loading, login credentials, login failures.
@@ -224,7 +220,14 @@ impl SekaiClient {
         nuverse_schema_store: Option<Arc<NuverseSchemaStore>>,
         version_state: Arc<VersionState>,
     ) -> Result<Self, AppError> {
-        let cryptor = SekaiCryptor::from_hex(&config.aes_key_hex, &config.aes_iv_hex)?;
+        let ctx = RegionContext::new(
+            region,
+            config,
+            http_client,
+            nuverse_schema_store,
+            version_state,
+        )?;
+        let config = ctx.config();
         let mut headers = HashMap::new();
         for (k, v) in &config.headers {
             headers.insert(k.clone(), v.clone());
@@ -236,9 +239,10 @@ impl SekaiClient {
         } else {
             None
         };
-        let egress = Arc::new(Self::build_egress_pool(region, &config, &http_client)?);
-        let credentials = credentials::for_server(region, &config)?;
+        let egress = Arc::new(Self::build_egress_pool(region, config, ctx.http_client())?);
+        let credentials = credentials::for_server(region, config)?;
         let sessions = credentials.initial_sessions();
+        let version_state = ctx.version_state();
         // Last, once nothing else can fail: the state is bound to this client.
         if !version_state.attach_gate(egress.clone()) {
             return Err(AppError::Internal(format!(
@@ -248,16 +252,12 @@ impl SekaiClient {
         }
         version_state.take_configured_headers(&mut headers);
         let client = Self {
+            ctx: Arc::new(ctx),
             region,
-            config,
             cookie_helper,
-            nuverse_schema_store,
             proxy,
-            cryptor,
             headers: Arc::new(Mutex::new(headers)),
-            http_client,
             egress,
-            version_state,
             sessions: Arc::new(RwLock::new(sessions)),
             credentials,
             reload_lock: tokio::sync::Mutex::new(()),
@@ -274,12 +274,7 @@ impl SekaiClient {
         &self,
         body: &[u8],
     ) -> Result<IndexMap<String, serde_json::Value>, AppError> {
-        if let Some(store) = &self.nuverse_schema_store {
-            let msgpack = self.cryptor.decrypt_msgpack(body)?;
-            store.restore_master_msgpack(&msgpack)
-        } else {
-            Ok(self.cryptor.unpack_ordered(body)?)
-        }
+        self.ctx.restore_nuverse_master(body)
     }
 
     pub fn restore_nuverse_api_response(
@@ -287,11 +282,7 @@ impl SekaiClient {
         path: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, AppError> {
-        if let Some(store) = &self.nuverse_schema_store {
-            store.restore_api_json(path, body)
-        } else {
-            Ok(body)
-        }
+        self.ctx.restore_nuverse_api_response(path, body)
     }
 
     pub async fn init(&self) -> Result<(), AppError> {
@@ -318,7 +309,7 @@ impl SekaiClient {
                 ),
             }
         }
-        self.version_state.load().await?;
+        self.version_state().load().await?;
         self.credentials.prepare().await?;
         self.reload_accounts().await
     }
@@ -326,13 +317,45 @@ impl SekaiClient {
     /// The protocol the region's game server speaks (from its family): every
     /// family-specific decision of the client asks it.
     pub fn protocol(&self) -> &'static dyn Protocol {
-        protocol::for_region(self.region)
+        self.ctx.protocol()
+    }
+
+    /// What the region is apart from its accounts (shared with the region's
+    /// master producer).
+    pub fn context(&self) -> &Arc<RegionContext> {
+        &self.ctx
+    }
+
+    pub fn region(&self) -> ServerRegion {
+        self.region
+    }
+
+    /// The region's `servers.<region>` settings.
+    pub fn config(&self) -> &ServerConfig {
+        self.ctx.config()
+    }
+
+    /// The API cipher.
+    pub fn cryptor(&self) -> &SekaiCryptor {
+        self.ctx.cryptor()
     }
 
     /// The region's version identity (`VersionState`): every version write
     /// goes through its `apply`.
     pub fn version_state(&self) -> &Arc<VersionState> {
-        &self.version_state
+        self.ctx.version_state()
+    }
+
+    /// Whether the scheduled cookie refresh applies: the region requires
+    /// cookies and has a cookie service.
+    pub fn refreshes_cookies(&self) -> bool {
+        self.config().require_cookies && self.cookie_helper.is_some()
+    }
+
+    /// The settings, for a test that changes them after construction.
+    #[cfg(test)]
+    pub(crate) fn config_mut(&mut self) -> &mut ServerConfig {
+        self.ctx.config_mut()
     }
 
     /// The request funnel over this client's current state: every request to
@@ -340,9 +363,9 @@ impl SekaiClient {
     fn transport(&self) -> GameTransport<'_> {
         GameTransport {
             region: self.region,
-            api_url: &self.config.api_url,
+            api_url: &self.config().api_url,
             headers: &self.headers,
-            version_state: &self.version_state,
+            version_state: self.version_state(),
             egress: &self.egress,
         }
     }

@@ -13,25 +13,25 @@ impl SekaiClient {
     /// The version-file state last applied (what the client logs in with,
     /// apart from login-supplied data/asset versions).
     pub fn version(&self) -> VersionInfo {
-        self.version_state.current()
+        self.version_state().current()
     }
 
     /// The identity headers as they are sent now.
     pub fn identity_headers(&self) -> IdentityHeaders {
-        self.version_state.headers()
+        self.version_state().headers()
     }
 
     /// A request header as the next game call sends it: an identity header
     /// from the version state, anything else from [`Self::headers`].
     pub fn wire_header(&self, name: &str) -> Option<String> {
         let identity = self
-            .version_state
+            .version_state()
             .with_headers(|headers| headers.get(name).map(str::to_string));
         identity.or_else(|| self.headers.lock().get(name).cloned())
     }
 
     pub(super) fn data_version_header(&self) -> Option<String> {
-        self.version_state.data_version_header()
+        self.version_state().data_version_header()
     }
 
     /// Snapshot what the next call on `session` will be sent with.
@@ -48,7 +48,7 @@ impl SekaiClient {
     /// app-identity push and the registry write: an appVersion reported by a
     /// game server is never adopted.
     pub(super) fn update_version_headers_from_login(&self, login: &LoginResponse) {
-        self.version_state.apply_login_supplied(&DataVersions {
+        self.version_state().apply_login_supplied(&DataVersions {
             data_version: login.data_version.clone(),
             asset_version: login.asset_version.clone(),
         });
@@ -58,7 +58,7 @@ impl SekaiClient {
     /// the app identity follows the file, the data/asset headers only when
     /// the file's values changed since they were last applied.
     pub async fn refresh_version(&self) -> Result<(), AppError> {
-        self.version_state.reread().await.map(|_| ())
+        self.version_state().reread().await.map(|_| ())
     }
 
     pub async fn refresh_cookies(&self) -> Result<(), AppError> {

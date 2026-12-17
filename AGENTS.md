@@ -102,8 +102,14 @@ src/
                              src/testdata/wire/ (DTOs, envelopes, handler responses), plus
                              capability tokens, auth-before-body and the protocol header
   client/
+    context.rs             – RegionContext: a region apart from its accounts (settings,
+                             protocol, API and master cipher, schema bundle, default HTTP
+                             client, VersionState); a SekaiClient is built on one, the
+                             master producer takes one instead of a client
     sekai_client.rs        – SekaiClient: the struct, its construction and accessors; one
-                             module per concern below (fields stay private to these)
+                             module per concern below (fields stay private to these;
+                             outside the client use the accessors: `region()`, `config()`,
+                             `context()`, `cryptor()`, `egress_status()`, ...)
     sekai_client/identity.rs – The identity/cookie headers a call is sent with
     sekai_client/accounts.rs – Session pool: account reloads, account watcher/pollers,
                              session selection

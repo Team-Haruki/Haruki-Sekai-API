@@ -231,7 +231,7 @@ async fn make_provider_client(
         .lock()
         .insert("Device_Id".into(), "static-device".into());
     *client.sessions.write() = client.credentials.initial_sessions();
-    client.config.account_provider = crate::config::AccountProviderConfig::External(config);
+    client.config_mut().account_provider = crate::config::AccountProviderConfig::External(config);
     (client, root)
 }
 
@@ -579,7 +579,7 @@ async fn provider_cn_account_uses_its_device_header_for_login_metadata_and_game_
             .with_state(game)).await;
     let (mut client, root) =
         make_provider_client(region, &game_url, &provider_url, &["cn-account"]).await;
-    client.config.account_sync.receive = true;
+    client.config_mut().account_sync.receive = true;
     assert_eq!(client.session_count(), 0);
     client.init().await.unwrap();
     assert_eq!(client.session_count(), 1);
@@ -694,7 +694,7 @@ async fn constructs_initializes_and_refreshes_client_state() {
     assert_eq!(client.wire_header("X-App-Version").unwrap(), "6.0.2");
 
     std::fs::write(
-        &client.config.version_path,
+        &client.config().version_path,
         r#"{"appVersion":"6.1.9","appHash":"h2","dataVersion":"d2","assetVersion":"a2"}"#,
     )
     .unwrap();
@@ -704,7 +704,7 @@ async fn constructs_initializes_and_refreshes_client_state() {
     assert_eq!(client.version().app_version, "6.1.9");
     // The opt-in pin cuts it to major.minor.0 (a region's version state
     // takes the pin from its config).
-    let mut pinned_config = client.config.clone();
+    let mut pinned_config = client.config().clone();
     pinned_config.pin_app_version_patch_to_zero = true;
     let pinned = SekaiClient::new(
         ServerRegion::Cn,
@@ -733,7 +733,7 @@ async fn parses_account_files_and_preserves_pool_on_all_invalid_files() {
         )
         .unwrap();
     std::fs::write(cp_root.join("accounts/ignored.txt"), "ignored").unwrap();
-    let (accounts, count) = AccountFiles::new(ServerRegion::En, &cp.config.account_dir)
+    let (accounts, count) = AccountFiles::new(ServerRegion::En, &cp.config().account_dir)
         .parse(None)
         .unwrap();
     assert_eq!(count, 1);
@@ -746,7 +746,7 @@ async fn parses_account_files_and_preserves_pool_on_all_invalid_files() {
         r#"{"userId":12,"deviceId":null,"accessToken":"bad"}"#,
     )
     .unwrap();
-    let (accounts, count) = AccountFiles::new(ServerRegion::Tw, &nuverse.config.account_dir)
+    let (accounts, count) = AccountFiles::new(ServerRegion::Tw, &nuverse.config().account_dir)
         .parse(None)
         .unwrap();
     assert_eq!(count, 1);
@@ -2838,7 +2838,13 @@ async fn classifies_binary_and_text_responses() {
         })
         .await;
         let (client, root) = make_client(ServerRegion::En, &url).await;
-        let response = client.http_client.get(&url).send().await.unwrap();
+        let response = client
+            .context()
+            .http_client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
         let error = client
             .handle_response::<serde_json::Value>(response)
             .await
@@ -2864,7 +2870,13 @@ async fn classifies_binary_and_text_responses() {
         })
         .await;
         let (client, root) = make_client(ServerRegion::En, &url).await;
-        let response = client.http_client.get(&url).send().await.unwrap();
+        let response = client
+            .context()
+            .http_client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
         let (value, actual) = client.handle_response_value(response).await.unwrap();
         assert_eq!(actual, status);
         assert_eq!(value["status"], status);
@@ -2961,7 +2973,7 @@ async fn server_reported_app_versions_are_never_adopted() {
     for region in [ServerRegion::Jp, ServerRegion::Tw, ServerRegion::Cn] {
         let (client, root) = make_client(region, &url).await;
         client.refresh_version().await.unwrap();
-        let file_before = std::fs::read(&client.config.version_path).unwrap();
+        let file_before = std::fs::read(&client.config().version_path).unwrap();
         let account = session(region, "12");
         let login = client.login(&account).await.unwrap();
         assert_eq!(login.data_version, "d9");
@@ -2979,7 +2991,7 @@ async fn server_reported_app_versions_are_never_adopted() {
         assert_eq!(headers.get("X-Data-Version").unwrap(), "d9", "{region:?}");
         assert_eq!(client.version().app_version, "6.0.2");
         assert_eq!(
-            std::fs::read(&client.config.version_path).unwrap(),
+            std::fs::read(&client.config().version_path).unwrap(),
             file_before
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -3183,7 +3195,7 @@ async fn handles_empty_pools_network_errors_and_restore_fallbacks() {
             .unwrap(),
         value
     );
-    let packed = client.cryptor.pack(&json!({"master": 1})).unwrap();
+    let packed = client.cryptor().pack(&json!({"master": 1})).unwrap();
     assert_eq!(client.restore_nuverse_master(&packed).unwrap()["master"], 1);
 
     let bad_session = session(ServerRegion::Tw, "1");

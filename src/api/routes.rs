@@ -65,7 +65,7 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
         .clients
         .iter()
         .map(|(region, client)| {
-            let egress = client.egress.status();
+            let egress = client.egress_status();
             (
                 region.as_str(),
                 RegionHealth {
@@ -125,7 +125,7 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
 pub fn refresh_metrics(state: &MainAppState) {
     for (region, client) in &state.clients {
         crate::telemetry::sessions(*region, client.session_count());
-        client.egress.publish_metrics();
+        client.publish_egress_metrics();
     }
     for router in state.routers.values() {
         router.publish_metrics();

@@ -115,7 +115,8 @@ impl SekaiClient {
         url: &str,
     ) -> Result<Vec<u8>, AppError> {
         let response = self
-            .http_client
+            .ctx
+            .http_client()
             .get(url)
             .send()
             .await

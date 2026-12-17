@@ -40,13 +40,14 @@ impl SekaiClient {
                 // instead of swapping in an empty one.
                 error!(
                     "{} All {} account file(s) in {} failed to parse; keeping {} existing session(s)",
-                    region, json_file_count, self.config.account_dir, current.len()
+                    region, json_file_count, self.config().account_dir, current.len()
                 );
                 return Ok(());
             }
             warn!(
                 "{} No accounts found in {}",
-                region, self.config.account_dir
+                region,
+                self.config().account_dir
             );
         }
 
@@ -336,7 +337,7 @@ impl SekaiClient {
         use notify::{Config, PollWatcher, RecursiveMode, Watcher};
         use std::sync::mpsc::channel;
 
-        let account_dir = self.config.account_dir.clone();
+        let account_dir = self.config().account_dir.clone();
         if account_dir.is_empty() || !Path::new(&account_dir).exists() {
             warn!(
                 "{} Account directory not found: {}, skipping file watcher",

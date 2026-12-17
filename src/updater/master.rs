@@ -647,7 +647,7 @@ impl MasterUpdater {
         let Some(git_helper) = self.git_helper.clone() else {
             return;
         };
-        let master_dir = self.client.config.master_dir.clone();
+        let master_dir = self.client.config().master_dir.clone();
         let data_version = data_version.to_string();
         let region = self.region.as_str().to_uppercase();
         let push = tokio::task::spawn_blocking(move || {
@@ -706,7 +706,7 @@ treating difference as an update",
     fn login_app_version(&self, remote_app: Option<&AppIdentity>) -> String {
         match remote_app {
             Some(app) if !app.app_version.trim().is_empty() => effective_app_version(
-                self.client.config.pin_app_version_patch_to_zero,
+                self.client.config().pin_app_version_patch_to_zero,
                 app.app_version.trim(),
             ),
             Some(_) => String::new(),
@@ -838,7 +838,7 @@ treating difference as an update",
             "{} Downloading master data...",
             self.region.as_str().to_uppercase()
         );
-        let master_dir = &self.client.config.master_dir;
+        let master_dir = &self.client.config().master_dir;
         tokio::fs::create_dir_all(master_dir).await?;
         let produced = self
             .download_master_files(session, login, master_dir)
@@ -868,7 +868,7 @@ treating difference as an update",
         let payloads = self
             .client
             .protocol()
-            .master_payloads(login, &self.client.config.nuverse_master_data_url);
+            .master_payloads(login, &self.client.config().nuverse_master_data_url);
         for (index, payload) in payloads.iter().enumerate() {
             match payload {
                 MasterPayload::ApiPath(api_path) => {
@@ -908,20 +908,11 @@ treating difference as an update",
         cipher_path: &Path,
         master_dir: &str,
     ) -> Result<std::collections::HashSet<String>, AppError> {
-        let config = &self.client.config;
-        let cryptor = if config.master_aes_key_hex.is_empty() && config.master_aes_iv_hex.is_empty()
-        {
-            self.client.cryptor.clone()
-        } else {
-            sekai_crypto::SekaiCryptor::from_hex(
-                &config.master_aes_key_hex,
-                &config.master_aes_iv_hex,
-            )?
-        };
+        let cryptor = self.client.context().master_cryptor()?;
         let schema = self
             .client
             .protocol()
-            .master_schema(self.client.nuverse_schema_store.as_ref());
+            .master_schema(self.client.context().schema());
         let cipher_path = cipher_path.to_path_buf();
         let master_dir = PathBuf::from(master_dir);
         let region_upper = self.region.as_str().to_uppercase();
@@ -960,9 +951,9 @@ treating difference as an update",
         master_dir: &str,
         produced: std::collections::HashSet<String>,
     ) -> Result<(), AppError> {
-        let policy = super::prune::PrunePolicy::for_producer(&self.client.config, self.region);
+        let policy = super::prune::PrunePolicy::for_producer(self.client.config(), self.region);
         let master_dir = PathBuf::from(master_dir);
-        let version_path = self.client.config.version_path.clone();
+        let version_path = self.client.config().version_path.clone();
         let region_upper = self.region.as_str().to_uppercase();
         tokio::task::spawn_blocking(move || {
             super::prune::prune_stale_master_files(
@@ -1033,7 +1024,7 @@ treating difference as an update",
     /// body streams to disk; decoding happens in `decode_master_payload`.
     async fn download_nuverse_master(&self, url: &str, dest: &Path) -> Result<u64, AppError> {
         let region = self.region.as_str().to_uppercase();
-        let http_client = &self.client.http_client;
+        let http_client = self.client.context().http_client();
         let mut last_err = AppError::NetworkError("Nuverse master download failed".to_string());
         for attempt in 1..=CP_MASTER_SPLIT_MAX_RETRIES {
             // The client's own total timeout suits API calls, not a blob of
@@ -1207,7 +1198,7 @@ treating difference as an update",
         notify_sync_peers(
             &self.http_client,
             self.region,
-            &self.client.config.master_sync.notify,
+            &self.client.config().master_sync.notify,
             data_version,
         )
         .await;
@@ -2100,13 +2091,13 @@ mod tests {
         let mut updater =
             make_updater(ServerRegion::Tw, "http://127.0.0.1:1", &root, Vec::new()).await;
         let client = Arc::get_mut(&mut updater.client).unwrap();
-        client.config.master_aes_key_hex = IV.to_string();
-        client.config.master_aes_iv_hex = KEY.to_string();
+        client.config_mut().master_aes_key_hex = IV.to_string();
+        client.config_mut().master_aes_iv_hex = KEY.to_string();
         let master_cipher = sekai_crypto::SekaiCryptor::from_hex(IV, KEY).unwrap();
         let body = master_cipher
             .pack(&serde_json::json!({"cards": [{"id": 640}]}))
             .unwrap();
-        assert!(client.cryptor.unpack::<serde_json::Value>(&body).is_err());
+        assert!(client.cryptor().unpack::<serde_json::Value>(&body).is_err());
         let cipher = root.join("master.bin");
         std::fs::write(&cipher, body).unwrap();
         let master = root.join("master");
@@ -2120,7 +2111,7 @@ mod tests {
         assert_eq!(cards[0]["id"], 640);
         Arc::get_mut(&mut updater.client)
             .unwrap()
-            .config
+            .config_mut()
             .master_aes_iv_hex
             .clear();
         assert!(matches!(
@@ -2363,7 +2354,7 @@ mod tests {
                 make_updater(ServerRegion::Jp, "http://127.0.0.1:1", &root, Vec::new()).await;
             Arc::get_mut(&mut updater.client)
                 .unwrap()
-                .config
+                .config_mut()
                 .master_sync
                 .notify
                 .push(crate::config::MasterSyncPeer {
@@ -2728,7 +2719,7 @@ mod tests {
         let capture = crate::telemetry::testing::capture();
         let updater = make_updater(ServerRegion::Jp, "http://127.0.0.1:1", &root, Vec::new()).await;
         updater.check_update().await;
-        std::fs::remove_file(&updater.client.config.version_path).unwrap();
+        std::fs::remove_file(&updater.client.config().version_path).unwrap();
         updater.check_update().await;
         let jp = ("region", "jp");
         assert_eq!(

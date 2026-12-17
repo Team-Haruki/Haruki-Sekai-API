@@ -307,7 +307,7 @@ async fn run_e2e_benchmark(
         };
         let body_elapsed = body_started.elapsed();
         let cpu_started = Instant::now();
-        let value = client.cryptor.unpack_value(&body)?;
+        let value = client.cryptor().unpack_value(&body)?;
         let value = client.restore_nuverse_api_response(path, value)?;
         let _json = sonic_rs::to_string(&value)?;
         let cpu_elapsed = cpu_started.elapsed();
@@ -400,7 +400,7 @@ BENCH_ASSET_VERSION, or run inside the cluster where the updaters keep them fres
 
     // Inspect raw (pre-restore) vs restored shape to show exactly what restore does.
     let raw_imap = client
-        .cryptor
+        .cryptor()
         .unpack_ordered(&body)
         .context("unpack_ordered failed (non-200 / non-octet-stream body?)")?;
     let raw_value = serde_json::to_value(&raw_imap)?;
@@ -412,7 +412,7 @@ BENCH_ASSET_VERSION, or run inside the cluster where the updaters keep them fres
     }
     // Prove the NEW path (unpack_value) yields byte-identical JSON to the OLD
     // path (unpack_ordered -> to_value) on the real payload.
-    let value_new_once = client.cryptor.unpack_value(&body)?;
+    let value_new_once = client.cryptor().unpack_value(&body)?;
     let decode_paths_match = value_new_once == raw_value;
     println!(
         "decode equivalence (unpack_value == unpack_ordered + to_value): {decode_paths_match}"
@@ -463,17 +463,17 @@ BENCH_ASSET_VERSION, or run inside the cluster where the updaters keep them fres
         let record = i >= warmup;
 
         let t = Instant::now();
-        let _msgpack = client.cryptor.decrypt_msgpack(&body)?;
+        let _msgpack = client.cryptor().decrypt_msgpack(&body)?;
         let d_decrypt = t.elapsed();
 
         // NEW path: decrypt + decode -> serde_json::Value directly (unpack_value)
         let t = Instant::now();
-        let value_new = client.cryptor.unpack_value(&body)?;
+        let value_new = client.cryptor().unpack_value(&body)?;
         let d_unpack_value = t.elapsed();
 
         // OLD path: decrypt + decode -> IndexMap, then IndexMap -> Value deep clone
         let t = Instant::now();
-        let imap = client.cryptor.unpack_ordered(&body)?;
+        let imap = client.cryptor().unpack_ordered(&body)?;
         let d_unpack_ordered = t.elapsed();
         let t = Instant::now();
         let _value_old = serde_json::to_value(&imap)?;

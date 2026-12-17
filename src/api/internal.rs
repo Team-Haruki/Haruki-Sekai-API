@@ -187,7 +187,7 @@ pub async fn post_sekai_api(
 pub use sekai_internal::EgressSwitchRequest;
 
 fn egress_report(client: &SekaiClient) -> JsonValue {
-    let mut report = serde_json::to_value(client.egress.status()).unwrap_or(JsonValue::Null);
+    let mut report = serde_json::to_value(client.egress_status()).unwrap_or(JsonValue::Null);
     if let Some(object) = report.as_object_mut() {
         object.insert("sessions".to_string(), client.session_count().into());
     }
@@ -230,7 +230,7 @@ pub async fn put_egress(
     let result = match (req.egress.as_deref(), req.hold) {
         (Some(name), hold) => client.switch_egress(name, hold),
         (None, Some(hold)) => {
-            client.egress.set_hold(hold);
+            client.hold_egress(hold);
             Ok(())
         }
         (None, None) => Err(AppError::ParseError(
@@ -1224,7 +1224,7 @@ mod tests {
         )
         .await;
         assert_eq!(switched["ok"], true, "{switched}");
-        assert!(client.egress.status().hold, "the switch was applied");
+        assert!(client.egress_status().hold, "the switch was applied");
         let report =
             json_body(call(&app, "GET", paths::EGRESS, serde_json::Value::Null).await).await;
         assert_eq!(report["ok"], true);

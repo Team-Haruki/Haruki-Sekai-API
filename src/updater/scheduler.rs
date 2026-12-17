@@ -67,7 +67,7 @@ async fn add_job(
 
 async fn schedule_cookie_refreshes(scheduler: &JobScheduler, clients: &ClientMap) {
     for (region, client) in clients {
-        if !client.config.require_cookies || client.cookie_helper.is_none() {
+        if !client.refreshes_cookies() {
             continue;
         }
         let region_name = region.as_str().to_uppercase();
@@ -106,7 +106,7 @@ async fn schedule_local_master_updates(
     proxy: &Option<String>,
 ) {
     for (region, client) in clients {
-        let server = &client.config;
+        let server = client.config();
         if !server.enable_master_updater || server.master_updater_cron.is_empty() {
             continue;
         }

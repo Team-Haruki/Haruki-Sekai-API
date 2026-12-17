@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tracing::warn;
 
-use crate::client::egress::{Evaluation, FailureKind};
+use crate::client::egress::{EgressStatus, Evaluation, FailureKind};
 use crate::client::session::{AccountSession, ApiGuard};
 use crate::error::AppError;
 use crate::telemetry;
@@ -84,6 +84,22 @@ impl SekaiClient {
         if let Err(evaluation) = self.probe_standbys(&api, evaluation, error).await {
             evaluation.rest();
         }
+    }
+
+    /// The region's egress state (`GET /internal/egress`, `/health`).
+    pub fn egress_status(&self) -> EgressStatus {
+        self.egress.status()
+    }
+
+    /// Operator hold of the active egress route without a switch
+    /// (`PUT /internal/egress` with only `hold`).
+    pub fn hold_egress(&self, hold: bool) {
+        self.egress.set_hold(hold);
+    }
+
+    /// Refresh the egress gate and route gauges (`/metrics`).
+    pub fn publish_egress_metrics(&self) {
+        self.egress.publish_metrics();
     }
 
     /// Operator switch to the named egress route (`PUT /internal/egress`).

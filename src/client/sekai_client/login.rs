@@ -264,7 +264,7 @@ impl SekaiClient {
         let session = api.session();
         let device_id = credential.device_id.as_deref();
         let by_credential = credential.style == LoginStyle::Credential;
-        let encrypted = Bytes::from(self.cryptor.pack_bytes(&credential.payload)?);
+        let encrypted = Bytes::from(self.cryptor().pack_bytes(&credential.payload)?);
         let transport = self.transport();
         let LoginRequest { method, path } = self.protocol().login_request(&session.user_id());
         let url = transport.url(&path);
@@ -374,7 +374,7 @@ impl SekaiClient {
             device_id: device_id.as_deref(),
             token: token.as_deref(),
             query: None,
-            body: Some(Bytes::from(self.cryptor.pack(&empty_payload)?)),
+            body: Some(Bytes::from(self.cryptor().pack(&empty_payload)?)),
             timeout: None,
             header_timeout: None,
         };

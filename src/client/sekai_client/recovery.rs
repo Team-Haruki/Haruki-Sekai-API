@@ -137,7 +137,7 @@ impl ResponseMode for Decoded {
         client: &'a SekaiClient,
         resp: Response,
     ) -> impl Future<Output = Result<Attempt<Self::Output>, AppError>> + Send + 'a {
-        client.read_game_response(resp, |body| Ok(client.cryptor.unpack_value(body)?))
+        client.read_game_response(resp, |body| Ok(client.cryptor().unpack_value(body)?))
     }
 
     fn gave_up(&self, attempts: u32) -> AppError {
@@ -391,7 +391,7 @@ impl SekaiClient {
     }
 
     pub(super) async fn recover_cookies(&self) -> Result<(), AppError> {
-        if !self.config.require_cookies {
+        if !self.config().require_cookies {
             return Err(AppError::CookieExpired);
         }
         warn!(

@@ -1,5 +1,6 @@
 mod account;
 mod account_provider;
+pub mod context;
 mod credentials;
 pub mod egress;
 pub mod helper;
@@ -15,6 +16,7 @@ pub mod version_state;
 
 #[cfg(test)]
 pub(crate) use account::{AccountType, SekaiAccountCP};
+pub use context::RegionContext;
 pub use sekai_client::{LoginResponse, RawTimeouts, SekaiClient};
 pub use session::{AccountSession, ApiGuard, LoginGuard};
 pub use version_state::{
