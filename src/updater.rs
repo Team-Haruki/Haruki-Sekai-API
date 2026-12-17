@@ -5,6 +5,7 @@ pub mod master;
 pub mod master_source;
 pub mod master_stream;
 pub mod prune;
+pub mod publish;
 pub mod scheduler;
 pub mod sync;
 
