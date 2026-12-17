@@ -18,8 +18,10 @@
     只增加字段（见 3.1）。
   - `x-haruki-sekai-token` 的语义不变（grant 模型、开放模式、Redis 缓存 300 秒）。
     唯一的变化是带 `exp` 的 token 会校验 `exp`；目前签发的 token 都不带 `exp`，不受影响。
-- 节点间协议 `/internal/*`：路径、envelope、`kind` 字符串、`x-haruki-game-status`、
-  按 content-type 的区分都不变（golden fixtures 逐字节锁定）。只增加了请求头和响应头。
+- 节点间协议 `/internal/*`：路径、envelope 格式、`kind` 字符串、`x-haruki-game-status`、
+  按 content-type 的区分都不变（golden fixtures 逐字节锁定），旧版本的对端照常互通。
+  有新增的请求头、响应头和响应字段，standby 会拒绝几类中继调用，未授权请求的状态码
+  也有变化，全部列在第 3.2 节。
 - Registry `/v1/*`：路径、contentHash 公式、ETag 与 Cache-Control 不变。
 - master 产物字节、文件名不变；数据库表名、列名、唯一键不变。
   `ENGINE_VERSION` 仍为 `"1"`，升级不会触发 ingest 全量重写。
@@ -230,7 +232,12 @@
 - 公开图片：
   - 并发请求合并为一次。
   - custom music score 60 秒内的重复请求直接从内存返回，字节完全相同。
-  - CP 图片会占账号的 api lock，不再重试，响应头超时 10 秒。
+  - CP 图片会占账号的 api lock，每个账号最多一张图片排队，响应头必须在 10 秒内返回
+    （6.35.0 是整次请求 45 秒）。仍然只尝试一次，和 6.35.0 一样。
+  - 用账号获取的 CP 图片和 blob 现在向出口池报告结果：没有得到响应（包括 10 秒内没有
+    响应头）会计入当前出口路由的连续失败。所以在配置了多条出口路由的 CP 区服上，图片
+    失败也可能触发路由评估和切换；只有一条路由的区服不受影响。见
+    [failover.md](failover.md)。
 - relogin 时遇到维护，返回 503 `under_maintenance`，以前是 403 或 426 类错误。
   router 不再因此回落到 standby。
 
@@ -413,10 +420,13 @@
 
 - 避开 SekaiColo 的禁止时段 **03:01–04:15 CST**。
 - 避开烤森窗口：
-  - 日服 04:00 / 16:00 CST
-  - 国服 05:00 / 17:00 CST
-  - TW、KR、EN 按各自本地时间的 05:00 / 17:00 换算（TW 为 05:00 / 17:00 CST，
-    KR 为 04:00 / 16:00 CST）
+  - 日服 04:00 / 16:00 CST（本地 05:00 / 17:00）
+  - 国服、TW 05:00 / 17:00 CST
+  - KR 04:00 / 16:00 CST（本地 05:00 / 17:00）
+  - EN 08:00 / 20:00 CST，全年不变。EN master `configs` 里的 `mysekai_refresh_hour`
+    是 12，按 UTC 计即 12:00 / 00:00 UTC（太平洋时间冬令时 04:00 / 16:00、夏令时
+    05:00 / 17:00），CST 时刻不跟随夏令时变化。
+    JP 的这个值是 5，即本地 05:00。如果 EN 的值变了，按新值重新换算。
 
   主控重启会有约 10 秒的游戏 API 中断。
 - 一次只动一个节点，前一个节点验证通过后再动下一个。
@@ -424,16 +434,17 @@
 - 首次部署时每个区服都写 `login_rate: {per_minute: 0}`（见第 4 节）。不要同时开启
   `internal_listen`、能力 token、`_env`/`_file` 或 `strict_config`。
 - **采集真实 master fixture**：建议在部署测试版之前，趁主控还在 6.35.0 时，按
-  [master-fixtures.md](master-fixtures.md) 在 CN09-SHA02 上为 JP 和 EN 各采集一个 case
+  [master-fixtures.md](master-fixtures.md) 在主控节点上为 JP 和 EN 各采集一个 case
   （只能在主控上采，不能在 standby 上采），然后在构建机上用 7.0.0 的代码跑一次 harness。
 
 ### 7.2 顺序
 
-所有节点都先部署测试版 `7.0.0-<sha7>`：
+所有节点都先部署测试版 `7.0.0-<sha7>`。下面按角色写，节点名与角色的对应记在私有的
+运维记录里：
 
-1. **CN04-SHA01（standby）**：先上 standby。它同时是 Cloud 和 Toolbox 的备用入口。
-2. **CN09-SHA02（主控）**：先上 API，再上 registry。
-3. **CN01-SZX01（master_ingest）**。
+1. **standby**：先上 standby。如果 standby 同时是其他服务的备用入口，一并验证这些入口。
+2. **主控**：先上 API，再上同一节点的 registry。
+3. **master_ingest 节点**。
 4. **出口中继（`egress_relay`）节点**：逐个重启。重启前先用 `GET /internal/egress`
    确认 CN 当前的活动路由不经过这个中继。
 
@@ -447,25 +458,29 @@
 - 启动日志：
   - `Deprecated:` 为零。
   - `Config problem:` 和 `is ignored` 的条目都是已知的。
-  - 每个区服都打印了 `Login budget off`。
   - 打印了能力摘要，且不包含 token 内容。
+- 只看 `haruki-sekai-api` 节点（主控和 standby；registry、ingest、出口中继不会打印）：
+  每个启用的区服都打印了一行
+  `<REGION> Login budget off (login_rate.per_minute: 0): relogins are not rationed`。
 - `/health` 返回 200，`status` 与升级前一致，Kuma 不用改。
 - `/metrics` 用已有的 internal token 经私网抓取返回 200。
 - `docker stop` 很快退出，不再等满 10 秒。
 
-CN04-SHA01（standby）：
+standby：
 
-- 启动日志里各区的 `Roles:` 显示 `serve: standby`。
+- 启动日志里各区的角色行以 `Roles: serve standby` 开头，完整格式是
+  `<REGION> Roles: serve standby (inferred), master <角色> (inferred)`（显式声明时括号里是
+  `declared`）。可以用 `grep 'Roles: serve standby'` 检查。
 - schema bundle 被识别为 6.4.0：`haruki_sekai_nuverse_schema_bundle_info{game_version="6.4.0"}`，
   且 `haruki_sekai_nuverse_schema_stale` 为 0。
 - `haruki_sekai_internal_standby_refusals_total` 恒为 0。
 - 主控上没有 `points at a node this node pushes the region's accounts to` 这条配置问题。
-- 上线前确认没有任何调用方对 CN04 调用 `/internal/sekai-api`、`sekai-image`、
+- 上线前确认没有任何调用方对 standby 调用 `/internal/sekai-api`、`sekai-image`、
   `login-probe`、`game-stream`。
 - `sync-version.py` 定时任务照常工作：app-identity 推送返回 200。
 - 主控维护期间，standby 不再替主控登录。
 
-CN09-SHA02 API（主控）：
+主控 API：
 
 - `/health.producers` 五个区都正常；`haruki_sekai_master_last_result` 正常。
 - 维护期间结果为 `maintenance`，`haruki_sekai_master_consecutive_failures` 不上涨。
@@ -479,13 +494,13 @@ CN09-SHA02 API（主控）：
 - 每个区服的第一次数据更新后，master git 仓库的提交 diff 只包含数据变化，没有整表的
   格式变化。
 
-CN09-SHA02 registry：
+主控 registry：
 
 - 启动时 `publish_missing` 预计不会触发发布。检查日志里有没有 `publishing again`。
 - 重启前后，`/v1/master/{region}/current` 的 ETag 不变。
 - 版本滞后监控保持安静。
 
-CN01-SZX01 ingest：
+master_ingest：
 
 - 保持默认的 `source: registry`。`/health` 除 `version` 外字节不变。
 - `ENGINE_VERSION` 仍为 `"1"`，不应出现整表重写：
@@ -569,7 +584,10 @@ CN01-SZX01 ingest：
     - MySQL/SQLite 的 in-sync 入库用户没有替代方案。
     - 没有 one-shot 模式。
 - `release.yml` 的 `Pre-release tag` 任务是本仓库的定制任务，因为共享的 `release-gate.yml`
-  只能要求 tag 等于 `v<版本>`。如果上游模板支持了预发布后缀，就可以删掉这个任务。
+  只能要求 tag 等于 `v<版本>`。按 AGENTS.md，模板缺的功能应在上游补：需要在
+  `seiunx-dev/ci-templates` 提 issue（尚未提），给 `release-gate.yml` 的版本检查加上
+  `v<版本>-<commit>` 预发布后缀的选项。上游支持并发布到 `@v1` 之后，删掉这个任务和
+  gate 的 `version-source` 条件。
 
 ---
 
@@ -652,14 +670,117 @@ The HTTP and configuration contracts are kept:
     CI fails on drift.
   - Nuverse schema bundles can be chosen by data version and are checked for staleness.
 
-Every intentional behaviour change is listed in section 3 of the Chinese text above. The
-ones external users are most likely to notice:
+### Intentional behaviour changes
 
-- A simple JWT carrying a past `exp` is refused with `401 Invalid token: ExpiredSignature`.
-- Unauthorized `/internal` requests get 401/404 before body parsing.
-- Relogin during maintenance answers 503 `under_maintenance`.
-- The login budget is on by default.
-- New startup log lines and log fields.
+This is the same list as section 3 of the Chinese text.
+
+**Public HTTP (`/api`, `/image`, `/health`, `/metrics`):**
+
+- `/health`: `version` is `7.0.0`. New fields: `routers`; `dependencies` (with
+  `degraded` until Redis or the master database answers); `producers` (`lastResult` can be
+  `maintenance` or `backoff`); `auth` in open mode or with Hydra (a node with only simple
+  JWT has no `auth` field). The rules for `status` are unchanged.
+- New `GET /metrics`: 404 when no token is configured, 401 on a wrong token.
+- Simple JWT: a token with a numeric `exp` more than 60 s in the past gets
+  `401 Invalid token: ExpiredSignature`. Tokens without `exp` are unaffected.
+- Hydra (new, off unless configured): ID tokens and tokens without `client_id` are refused;
+  `typ` must be `JWT` or `at+jwt`; the optional `allowed_client_ids` answers 403 to other
+  clients; 503 while the JWKS is unavailable.
+- With simple JWT and Hydra both on, a refused token is not retried against the other
+  scheme.
+- Public images: concurrent requests are coalesced, and a custom music score is served
+  from memory for 60 s (identical bytes).
+- CP images take the account's API lock, at most one image per account waits for it, and
+  the response headers are due within 10 s (6.35.0: 45 s for the whole request). They are
+  still tried once, as in 6.35.0.
+- CP images and blobs fetched with an account now report to the egress pool: a fetch that
+  gets no answer (including no headers within 10 s) counts toward the active route's
+  failure streak, so on a CP region with several egress routes an image failure can lead
+  to a route switch. Single-route regions are unaffected.
+- A relogin that hits maintenance answers 503 `under_maintenance` (previously a 403/426
+  style error), and the router no longer falls back to the standby for it.
+
+**Between nodes (`/internal`):**
+
+- Unauthorized requests are refused before the body is read: 401, or 404 when the
+  capability is not enabled (previously 400/415/422 were possible). A wrong method also
+  gets 401/404 first instead of 405.
+- Requests carry `x-haruki-internal-proto: 1`; an empty token no longer sends an empty
+  `Bearer `.
+- The syncer recognises an error envelope from `/version` and `/bundle` instead of
+  unpacking it as a tar.
+- A standby region refuses `sekai-api`, `sekai-image`, `login-probe` and `game-stream`
+  with `no_client`; the caller moves to its next target. `PUT /internal/egress` still
+  works.
+- `session_error` and `upgrade_required` envelopes from `sekai-api` and `sekai-image` carry
+  an `x-haruki-gate` response header while the gate is closed; a router that receives
+  `identity` does not fall back.
+- `GET /internal/egress` gains `gateReason` while the gate is closed.
+- Raw paths (CP master splits, `game-stream`): a 502/504/429 from a proxy is
+  `invalid_http_status` and triggers failover; a 426 waits 10 s and logs in once more; a
+  500's error message includes the response body.
+
+**Game client and logins:**
+
+- The login budget is on by default: with the budget spent a relogin fails at once and
+  counts in `login_throttled_total`. `per_minute: 0` restores the old behaviour.
+- A failed version check no longer moves the egress route, probes the standby or closes
+  the gate. Maintenance is recorded as `maintenance`.
+- After a 426 on a version check, a successful relogin adopts the new data/asset
+  versions; so does a Provider's first login after a 426 (one metadata request instead of
+  one more login).
+- An account reload keeps unchanged sessions and runs serially; only a changed account
+  set resets the gate and futility.
+- The `app_version` a producer sends to the asset updater, and the value login-probe
+  reports, are the applied identity. They differ from the version file only when an
+  external process writes that file directly.
+- A remote-account producer no longer validates provider and egress settings it does not
+  use; a producer skipped for that reason before now runs.
+
+**Master, registry, ingest:**
+
+- The registry retries a failed publish with backoff from 1 to 30 minutes and, at
+  startup, publishes regions whose version is ahead of `current`. A manual
+  `POST /publish` clears the retry mark.
+- A producer backs off a version that keeps failing; metrics gain a `backoff` result.
+- The two-dump prune rule is keyed by dump version. The pending file gains an optional
+  `dump` key that older versions ignore.
+- Asset-updater calls run in the background; downloads and publishing no longer wait for
+  them, and the same payload is not sent twice.
+- `Master data updated` is logged after the whole pipeline finishes.
+- A syncer that also serves the region updates the data/asset request headers right after
+  a sync.
+- `ingest.registry_url` has a default, so a missing one is a validation problem instead of
+  a parse error. `ingest.source: local` is new.
+
+**Startup, configuration and logs:**
+
+- New startup lines: `Config problem: ...`, `Config key ... is ignored`, `Roles: ...`,
+  `Deprecated: ...`, `Login budget off`, a capability summary, the schema bundle version
+  and the open-mode warning.
+- `X_env` / `X_file` keys are now read. They used to be ignored as unknown keys; a value
+  that cannot be resolved now stops the program that reads that setting.
+- `egress_relay.token`, `ingest.targets[].dsn` and `account_provider.token_env` may be
+  omitted in favour of `_env` / `_file` or `token_file`; an empty value still stops the
+  program.
+- A negative or non-finite `login_rate.per_minute` fails config loading.
+- `serve` and `master` are now settings; an invalid value fails parsing.
+- The external provider's error text changed from `missing field token_env` to
+  `needs token_env or token_file`.
+- An unresolvable public host/port exits with code 1 instead of panicking. Both listen
+  addresses are bound before any login.
+- Logs show span fields: HTTP requests carry `path=<route template>`, game calls
+  `endpoint=<kind>`. The DEBUG TraceLayer span became an INFO `request` span; the server
+  loop logs under `sekai_http::server`; a producer logs the start and end of maintenance
+  instead of an error every minute.
+- An unmapped Nuverse key is warned about once per process.
+
+**Release artifacts and CI:**
+
+- Release archives include `egress_relay` and `Data/structures/`.
+- The User-Agent of asset-updater and music_metas requests reports `7.0.0`.
+- Pre-release tags `v<version>-<commit>` publish test builds. Formal tags behave as
+  before.
 
 ### Upgrading
 
