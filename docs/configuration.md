@@ -1,0 +1,146 @@
+# Configuration: loading, secrets, region roles and startup checks
+
+Every binary (`haruki-sekai-api`, `master_registry`, `master_ingest`, `egress_relay`, `run_ingest`)
+reads one YAML file: `CONFIG_PATH`, default `haruki-sekai-configs.yaml` in the working directory.
+`haruki-sekai-configs.example.yaml` documents every setting. This page covers what happens to the
+file at startup (`src/config/`).
+
+## Loading
+
+1. The file is parsed into the typed config exactly as before (same deserializer, same values,
+   same error messages with line and column). A parse error stops the start.
+2. Keys that no setting reads (typos, keys of another version, the old Go server's `ssl`,
+   `access_log`, ...) are collected with their dotted path (`servers.jp.upstreams.0.prioirty`)
+   and logged as a warning after logging starts:
+
+   ```text
+   Config key backend.ssl is not a setting haruki-sekai-api reads; it is ignored (...)
+   ```
+
+   They are never refused, also not with `strict_config`.
+3. Secret indirections (`X_env`, `X_file`, below) are resolved.
+4. Each binary runs the startup check for itself (`ConfigFile::startup_check(Program)`): the API
+   logs every region's roles, then every binary logs its config problems.
+
+## Secrets: `X_env` and `X_file`
+
+Every secret field `X` may be given inline (`X: "..."`), as `X_env: "VAR"` (the value of the
+environment variable `VAR`) or as `X_file: "/path"` (the file's content without trailing line
+breaks, e.g. a Docker or Kubernetes secret). Rules:
+
+- Set only one of `X`, `X_env` and `X_file`. An empty inline value (`X: ""`, as in the template)
+  counts as unset, so it can stay next to `X_env`.
+- An unset or empty environment variable, and an unreadable or empty file, stop the start with
+  an error naming the setting, the variable or the file, never the value. A missing secret must
+  not silently become an empty token: for several settings empty means "off" (an empty
+  `sekai_user_jwt_signing_key` runs the API without authentication).
+- `_env` / `_file` keys next to a field that is not a secret are unknown keys (a warning).
+
+The secret fields (`src/config/secrets.rs`, `visit`; a test pins the list):
+
+| Section | Fields |
+|---|---|
+| top level | `proxy` |
+| `redis` | `password` |
+| `git` | `password`, `proxy` |
+| `backend` | `sekai_user_jwt_signing_key`, `internal_token`, `internal_tokens.<capability>` |
+| `database`, `master_database` | `dsn` |
+| `asset_updater_servers[]` | `authorization` |
+| `servers.<region>` | `aes_key_hex`, `aes_iv_hex`, `master_aes_key_hex`, `master_aes_iv_hex`, `upstreams[].token`, `egress[].url`, `account_sync.peers[].token`, `master_sync.source_token`, `master_sync.notify[].token`, `master_remote_source.token` |
+| `registry` | `token`, `state_dsn`, `music_metas.proxy`, `subscribers[].token`, `account_nodes[].token` |
+| `ingest` | `webhook_token`, `targets[].dsn` |
+| `egress_relay` | `token` |
+
+The external account provider already reads its project token indirectly:
+`account_provider.token_env` names the variable, and `account_provider.token_file` is the file
+alternative (set one of the two).
+
+`egress_relay.token` and `ingest.targets[].dsn` may now be left out of the file in favour of
+`token_env` / `dsn_env`; an empty value still refuses to start (`egress_relay.token must be set`,
+`ingest target <name>: dsn is empty`).
+
+## Region roles (`haruki-sekai-api`)
+
+Each region has two roles on an API node. They come from the settings below, exactly as the API
+has always run them, and the startup log shows them:
+
+```text
+JP Roles: serve account (inferred), master owner (inferred)
+```
+
+| `serve` | when |
+|---|---|
+| `account` | `enabled: true` and not a standby: logs in with its own accounts (local files or an external `account_provider`) |
+| `standby` | `enabled: true`, `account_sync.receive: true` and local accounts: holds the accounts its master pushes, logs in only for its own router's fallback, refuses relays from peers |
+| `router_only` | `enabled: false` with `upstreams`: calls go to the upstreams only |
+| `none` | `enabled: false`, no upstreams: not served here |
+
+| `master` | when |
+|---|---|
+| `owner` | `enabled: true`, `enable_master_updater: true` and a `master_updater_cron`: the master producer runs with this node's accounts |
+| `remote_producer` | `enabled: false`, `master_remote_source.url`, `enable_master_updater: true` and a cron: the producer runs here on a peer's accounts |
+| `syncer` | `master_sync.source_url` set (and no producer): the owner's bundle is pulled |
+| `none` | none of the above |
+
+A region may declare its roles (`servers.<region>.serve`, `servers.<region>.master`). In this
+release a declaration does not change what the node does: the settings above still decide, and a
+declared role that disagrees with them is a config problem (`declared standby, but the other
+settings make this region account, which is how it runs: ...`). Declaring the roles a node
+already runs documents the intent and makes `strict_config` catch a later edit that silently
+changes it.
+
+## Startup checks and `strict_config`
+
+`Config::validate(Program)` lists every problem a binary would run into, at once, each with the
+dotted path of its setting. By default each is logged as a warning and the binary starts exactly
+as before. With `strict_config: true` (top level) any problem stops the start, listing all of
+them; the API checks before it binds or logs in.
+
+Checks per binary:
+
+- **haruki-sekai-api**
+  - auth: `database.enabled` without a `dsn`; the users database without
+    `backend.sekai_user_jwt_signing_key`, or the key without the database (either way the public
+    API runs open); `master_database.enabled` without a `dsn`
+  - roles: a declared `serve` / `master` that disagrees with the settings
+  - a standby that also runs the master producer (every run logs in with the pushed accounts)
+  - a region that both produces master data and pulls it (`master_sync.source_url`)
+  - an invalid `master_updater_cron` on a running producer, or `master_sync.poll_cron` on a syncer
+    (parsed exactly like the scheduler: 6 fields with seconds)
+  - a producer or syncer without `master_dir` / `version_path`
+  - a standby without an upstream ranked above itself (priority below `local_priority`), or with
+    `account_sync.peers`
+  - `account_sync.receive` with an external `account_provider` (no effect)
+  - `master_remote_source.url` on a region with its own accounts (ignored)
+  - an enabled region without `api_url`, with an invalid AES key/IV pair (also the optional master
+    pair), or without `account_dir` for local accounts; a remote producer's AES pair
+  - an external account provider on a region that does not support one, without a valid
+    `base_url`, a `group`, distinct nonempty `account_keys`, or exactly one of `token_env` /
+    `token_file`
+  - a node-to-node URL (upstreams, egress routes, account and master sync peers, remote source)
+    that is `http://` to a public IP literal: its token travels in clear (host names are not
+    judged)
+  - an upstream or remote source that points at this node's own standby (`account_sync.peers`;
+    before this release a separate startup warning with the same wording)
+- **master_registry**: `master_database.enabled` without a `dsn`; `blob_store: pg` without
+  `state_dsn`; an invalid `music_metas.cron`; `subscribers` / `account_nodes` in clear to a public
+  IP; for every region with `master_sync.source_url`: `master_dir`, `version_path`, `poll_cron`
+- **master_ingest**: no `ingest` section; an invalid `reconcile_cron`
+- **egress_relay**: no `egress_relay` section; a `listen` that is not an `ip:port` on a private
+  address (loopback, RFC 1918, 100.64.0.0/10 tailnet, link-local, IPv6 ULA); an empty `token` or
+  `allow_hosts`
+
+Private means loopback, RFC 1918, CGNAT 100.64.0.0/10 (tailnet), link-local and IPv6 unique-local
+(fc00::/7, tailnet) addresses.
+
+### Rolling out `strict_config`
+
+1. Deploy the release and read each node's startup log: `Config problem: ...` lines and the
+   closing `N config problem(s) found` line, plus `Config key ... is ignored` lines.
+2. Fix every problem (or accept it knowingly) and drop unknown keys.
+3. Set `strict_config: true` on that node; from then on an edit that introduces a problem fails
+   the restart instead of running degraded.
+
+`src/testdata/config/` holds production-shaped configs (primary, standby, registry, ingest,
+relay) reconstructed from the 2026-12-17 audit with placeholder values; a test requires zero
+problems and zero unknown keys for each, and for the example config.

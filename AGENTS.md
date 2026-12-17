@@ -59,7 +59,16 @@ src/
   main.rs                  – App bootstrap (config, public + optional internal listener,
                              graceful shutdown)
   lib.rs                   – Public modules, AppState struct, RequestCoalescer alias
-  config.rs                – YAML config structs with serde defaults
+  config.rs                – YAML config structs with serde defaults (docs/configuration.md)
+  config/
+    load.rs                – Config::load / load_file / from_yaml: the typed parse, the keys
+                             no setting reads (ConfigFile::unknown_keys, via serde_ignored)
+    secrets.rs             – `X_env` / `X_file` indirection for every secret field (`visit`
+                             lists them)
+    roles.rs               – ServeRole / MasterRole: a region's roles inferred from the legacy
+                             fields (what the API runs), declared `serve` / `master`
+    validate.rs            – Config::validate(Program) (every problem, with its path),
+                             ConfigFile::startup_check (logs; strict_config fails the start)
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
   image_cache.rs           – Single-flight (+ 60 s memory for content-hashed paths) for the public image routes
   utils.rs                 – retry_async(), CachedResource<T>
@@ -231,6 +240,8 @@ tools/
   nuverse_schema_generator/ – C# (Mono.Cecil) tool that reads Assembly-CSharp.dll from an
                              Il2Cpp DummyDll dump and emits Data/structures/nuverse_schema_bundle.json
 docs/
+  configuration.md         – Config loading, unknown keys, secret indirection, region roles,
+                             startup checks and strict_config
   nuverse-schema-guide.md  – Nuverse schema assets: layout, field naming, update workflow
   metrics.md               – Every Prometheus metric, its labels, access and suggested alerts
   internal-protocol.md     – /internal conventions, endpoint→capability table, tokens and
@@ -246,6 +257,8 @@ Data/registry/             – Default `registry.state_dir` (runtime, git-ignore
                              JSON state (per-region manifests); music_metas blobs
 Data/structures/           – Committed Nuverse schema assets (nuverse_schema_bundle.json,
                              *.avsc; versioned copies under 6.0.0/ and 6.4.0/)
+src/testdata/config/       – Production-shaped configs (primary, standby, registry, ingest,
+                             relay; placeholder values) that must validate with zero problems
 src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
                              kind table (kind, message, HTTP status, failover class)
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
@@ -586,8 +599,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
   outcome `identity_gate`), so a standby stays out while the master is gated for a shared
   cause. `route`, no header, and an unreachable master fail over as before (the standby also
   covers master IP bans): never widen `identity` beyond refusals seen through another route. Check new `/internal` endpoints that log in or touch sessions against it.
-  `Config::forwarding_to_standby` warns at startup when a master's `upstreams` or
-  `master_remote_source` points at its own `account_sync.peers`
+  `Config::forwarding_to_standby` (a `Config::validate` problem at startup) reports a master
+  whose `upstreams` or `master_remote_source` points at its own `account_sync.peers`
 - A session records the egress epoch of its last login (`mark_logged_in(epoch)`);
   `needs_login_on` is true when that is not the current epoch, which covers a login that
   was still in flight when the region switched
@@ -1031,9 +1044,33 @@ background reconnect, the master pool connects lazily with a background ping
 unreachable one stops the server, because `db: None` is open mode. `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
 `app_hash_updater_cron` are deprecated and ignored (a startup warning names them).
 
+Loading and checks (`src/config/`, `docs/configuration.md`):
+
+- Every binary loads with `Config::load_file()` and calls `ConfigFile::startup_check(Program)`
+  right after logging starts (the API before it binds or logs in). Keys no setting reads are
+  warned about with their path, never refused. `Config::load()` (secrets resolved, unknown keys
+  dropped) stays for tools
+- The typed parse goes straight from the YAML text (`serde_ignored` over
+  `serde_yaml::Deserializer`). Never round-trip the config through `serde_yaml::Value`: an
+  unquoted all-digit AES key would come back as a float, and errors would lose their location
+- A secret setting (token, password, key, DSN, URL with credentials) goes into
+  `secrets::visit` so it accepts `X_env` / `X_file`; `every_secret_field_is_covered` and the
+  table in `docs/configuration.md` list them
+- A setting that can contradict another, be unusable or be silently ignored gets a check in
+  `config/validate.rs` for the binaries that read it (`Program`), with its dotted path and a test.
+  Checks only report: by default the binary starts as before, `strict_config: true` refuses.
+  The example config and every file in `src/testdata/config/` must keep validating with zero
+  problems and zero unknown keys (update a fixture only when production changes)
+- Region roles are derived (`ServerConfig::inferred_serve` / `inferred_master`) from the same
+  conditions `main` and the scheduler act on; keep them in step when either changes. A declared
+  `serve` / `master` is checked against them and changes nothing yet
+
+Adding a setting:
+
 1. Add field to relevant struct in `src/config.rs` with `#[serde(default = "...")]`
 2. Add default function if needed
 3. Update `haruki-sekai-configs.example.yaml`
+4. Secret: add it to `secrets::visit`; cross-field rules: add a check to `validate.rs`
 
 ## Git commits
 
