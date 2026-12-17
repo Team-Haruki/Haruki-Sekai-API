@@ -602,6 +602,54 @@ async fn a_fetch_running_before_the_token_arrived_is_not_its_own() {
     assert_eq!(issuer.hits(), 3);
 }
 
+// A token that waited for a running fetch which then failed must not start
+// a second one: with no key loaded, the 503 would otherwise take two fetch
+// timeouts. It does not use up the unknown-kid window either.
+#[tokio::test]
+async fn a_token_that_waited_for_a_failed_fetch_does_not_fetch_again() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    issuer.set(500, "down".to_string());
+    let mut limited = settings(issuer.jwks_url());
+    limited.jwks_min_refresh_interval = Duration::from_secs(3600);
+    let hydra = Arc::new(hydra(limited).await);
+    assert_eq!(issuer.hits(), 1, "the startup fetch");
+    assert!(!hydra.jwks().has_keys());
+    // A scheduled fetch is running (slowly) and will fail.
+    *issuer.delay.lock() = Duration::from_millis(400);
+    let scheduled = tokio::spawn({
+        let hydra = hydra.clone();
+        async move { hydra.jwks().refresh().await }
+    });
+    while issuer.hits() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let token = rsa_a().sign(&claims(serde_json::json!({})));
+    let waiting = tokio::spawn({
+        let hydra = hydra.clone();
+        let token = token.clone();
+        async move { check(&hydra, &token, "jp").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(scheduled.await.unwrap().is_err());
+    assert_eq!(
+        id(waiting.await.unwrap()),
+        refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Token signing keys unavailable"
+        )
+    );
+    assert_eq!(issuer.hits(), 2, "no second fetch after the failed one");
+    // The window is still open: once the issuer answers, the next token
+    // fetches and passes.
+    *issuer.delay.lock() = Duration::ZERO;
+    issuer.set(200, jwks(&[rsa_a()]));
+    assert_eq!(
+        id(check(&hydra, &token, "jp").await).unwrap(),
+        "portal-user"
+    );
+    assert_eq!(issuer.hits(), 3);
+}
+
 #[tokio::test]
 async fn a_failed_fetch_keeps_the_keys_in_use() {
     let issuer = issuer_with(&[rsa_a()]).await;

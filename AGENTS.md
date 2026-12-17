@@ -716,7 +716,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   say: a non-empty `client_id` is required, `nonce` / `at_hash` / `c_hash` refuse, a header
   `typ` other than `JWT` / `at+jwt` refuses; `allowed_client_ids` (when set) is enforced (403). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
   at most once per `jwks_min_refresh_secs` (single flight), a window only those fetches use (the
-  startup and scheduled fetches never consume it, or a rotated key is refused until it reopens); the disk cache is loaded before the
+  startup and scheduled fetches never consume it, or a rotated key is refused until it reopens;
+  a token whose waited-for fetch failed does not fetch again, or the refusal takes two fetch
+  timeouts); the disk cache is loaded before the
   first fetch and a failed startup fetch is never fatal. Only asymmetric algorithms
 - `AppState::auth` is built in `main` (`Auth::from_settings`); `AppState::jwt_secret` is kept for
   library users only. Test `AppState`s ask for open mode explicitly (`Auth::open()`)

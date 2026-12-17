@@ -6,7 +6,9 @@
 //! The rate limit covers only the fetches unknown key ids trigger: the
 //! startup and scheduled fetches never use up its window, so a token with
 //! a key the issuer just rotated in triggers a fetch even right after a
-//! scheduled one.
+//! scheduled one. A token that waited for a fetch which then failed does
+//! not start another (the issuer just failed to answer; a second try would
+//! only double its wait).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -94,6 +96,9 @@ pub struct JwksStore {
     /// Fetches started (bumped under the single-flight lock before the
     /// download), to tell a waiter that a fetch began after it arrived.
     fetch_starts: AtomicU64,
+    /// Fetches failed (bumped under the single-flight lock), to tell a
+    /// waiter that the fetch it waited for failed.
+    fetch_failures: AtomicU64,
     last_refresh_at: RwLock<Option<u64>>,
     last_failure_at: RwLock<Option<u64>>,
 }
@@ -118,6 +123,7 @@ impl JwksStore {
             })),
             fetch: tokio::sync::Mutex::new(FetchLog::default()),
             fetch_starts: AtomicU64::new(0),
+            fetch_failures: AtomicU64::new(0),
             last_refresh_at: RwLock::new(None),
             last_failure_at: RwLock::new(None),
         }
@@ -192,15 +198,24 @@ impl JwksStore {
     /// unless another such fetch started less than the minimum interval ago.
     /// The startup and scheduled fetches do not count against that
     /// interval. Returns whether a fetch ran, or one that started after
-    /// this call arrived ran while it waited (single flight).
+    /// this call arrived ran while it waited (single flight). A fetch that
+    /// was already running when this call arrived and failed ends the call
+    /// without another fetch.
     pub async fn refresh_if_due(&self) -> bool {
         let seen = self.fetch_starts.load(Ordering::Acquire);
+        let failed = self.fetch_failures.load(Ordering::Acquire);
         let mut log = self.fetch.lock().await;
         // A fetch that started after this call arrived (and so may have
         // seen the new key) counts as this call's: the caller looks the key
         // up again. One already running when it arrived does not.
         if self.fetch_starts.load(Ordering::Acquire) != seen {
             return true;
+        }
+        // The fetch this call waited for failed: the issuer is not
+        // answering now, and fetching again would only make the token wait
+        // a second fetch timeout for the same refusal.
+        if self.fetch_failures.load(Ordering::Acquire) != failed {
+            return false;
         }
         if log
             .last_on_demand
@@ -252,6 +267,7 @@ impl JwksStore {
             }
             Err(e) => {
                 *self.last_failure_at.write() = Some(unix_ms());
+                self.fetch_failures.fetch_add(1, Ordering::AcqRel);
                 let kept = self.keys.read().keys.len();
                 warn!(
                     "Hydra JWKS fetch from {} failed: {}; keeping the {} key(s) in use",
