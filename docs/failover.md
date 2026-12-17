@@ -116,14 +116,14 @@ servers:
       peers:
         - name: standby-a
           url: "http://<standby private ip>:9999"
-          token: "<standby's backend.internal_token>"
+          token: "<standby's internal_tokens.account_push, or its backend.internal_token>"
 ```
 
 On the standby:
 
 ```yaml
 backend:
-  internal_token: "<token the master pushes with>"
+  internal_token: "<token the master pushes with>" # or internal_tokens.account_push
 servers:
   cn:
     enabled: true
@@ -134,7 +134,7 @@ servers:
     upstreams:
       - name: master
         url: "http://<master private ip>:9999"
-        token: "<master's backend.internal_token>"
+        token: "<master's internal_tokens.game_relay, or its backend.internal_token>"
         priority: 0
 ```
 

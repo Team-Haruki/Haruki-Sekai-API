@@ -157,7 +157,9 @@ pub struct GitConfig {
 pub struct UpstreamConfig {
     /// Base URL of the remote node, e.g. `http://<remote-node>:9999`.
     pub url: String,
-    /// Bearer token matching the remote node's `backend.internal_token`.
+    /// Bearer for the remote node's `/internal/sekai-api` and
+    /// `/internal/sekai-image`: its `backend.internal_tokens.game_relay`, or
+    /// its legacy `backend.internal_token`.
     #[serde(default)]
     pub token: String,
     #[serde(default = "default_upstream_priority")]
@@ -209,7 +211,13 @@ pub enum EgressFailback {
 pub struct MasterSyncPeer {
     /// Base URL of the peer node, e.g. `http://<peer-node>:9999`.
     pub url: String,
-    /// Bearer token matching the peer's `backend.internal_token`.
+    /// Bearer the receiver checks, which depends on what it is (see
+    /// `docs/internal-protocol.md`): a haruki-sekai-api node takes its
+    /// `backend.internal_tokens.<capability>` or its legacy
+    /// `backend.internal_token` (`master_notify` for `master_sync.notify` and
+    /// `registry.subscribers`, `app_identity` for `registry.account_nodes`);
+    /// a master_registry takes its `registry.token`; a master_ingest its
+    /// `ingest.webhook_token`.
     #[serde(default)]
     pub token: String,
 }
@@ -219,7 +227,9 @@ pub struct MasterSyncPeer {
 pub struct AccountSyncPeer {
     /// Base URL of the standby node, e.g. `http://<standby-node>:9999`.
     pub url: String,
-    /// Bearer token matching the standby's `backend.internal_token`.
+    /// Bearer for the standby's `/internal/accounts`: its
+    /// `backend.internal_tokens.account_push`, or its legacy
+    /// `backend.internal_token`.
     #[serde(default)]
     pub token: String,
     /// Optional display name for logs; defaults to the URL.
@@ -261,7 +271,9 @@ pub struct MasterRemoteSourceConfig {
     /// disables remote-source mode.
     #[serde(default)]
     pub url: String,
-    /// Bearer token matching the account node's `backend.internal_token`.
+    /// Bearer for the account node's `/internal/login-probe` and
+    /// `/internal/game-stream`: its `backend.internal_tokens.game_relay`, or
+    /// its legacy `backend.internal_token`.
     #[serde(default)]
     pub token: String,
 }
@@ -276,7 +288,9 @@ pub struct MasterSyncConfig {
     /// disables pulling on this node.
     #[serde(default)]
     pub source_url: String,
-    /// Bearer token matching the owner's `backend.internal_token`.
+    /// Bearer for the owner's `/internal/master/{server}/*`: its
+    /// `backend.internal_tokens.master_read`, or its legacy
+    /// `backend.internal_token`.
     #[serde(default)]
     pub source_token: String,
     /// Cron for fallback version polling against the owner (6-field). Empty

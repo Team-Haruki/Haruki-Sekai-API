@@ -39,7 +39,7 @@ peer URL says otherwise, and some carry credentials (`POST /internal/accounts`).
 | GET | `/internal/master/{server}/version` | `master_read` | syncers, the registry (`master_sync.source_token`) |
 | GET | `/internal/master/{server}/bundle` | `master_read` | syncers, the registry (`master_sync.source_token`) |
 | GET | `/internal/master/{server}/manifest` | `master_read` | consumers pinning a version |
-| POST | `/internal/master-updated` | `master_notify` | the owner (`master_sync.notify`) |
+| POST | `/internal/master-updated` | `master_notify` | the owner (`master_sync.notify`), the registry (`registry.subscribers`) |
 | GET, PUT | `/internal/egress` | `egress_admin` | operators |
 | GET | `/metrics` | `metrics` | Prometheus |
 
@@ -78,8 +78,20 @@ never a token.
 On the calling side nothing new is configured: every peer entry is used for exactly one
 capability (table above), so its existing `token` field is that capability's token. Set it to
 the receiver's `internal_tokens.<capability>` value, or to the receiver's legacy
-`internal_token` while that is still in use. An empty peer token sends no `Authorization`
-header.
+`internal_token` while that is still in use. There is no client-side choice between a
+capability token and the legacy one: each entry sends the one token it holds. An empty peer
+token sends no `Authorization` header.
+
+The capability tokens apply only when the receiver is a haruki-sekai-api node. A
+`POST /internal/master-updated` notice can also go to a `master_registry` or a
+`master_ingest`, which check their own token (next paragraph), so the token of a
+`master_sync.notify` or `registry.subscribers` entry depends on what the entry points at:
+
+| Entry points at | Its `token` |
+|---|---|
+| a haruki-sekai-api node | that node's `internal_tokens.master_notify` (or its legacy `internal_token`) |
+| a `master_registry` | that registry's `registry.token` |
+| a `master_ingest` | that ingest's `ingest.webhook_token` |
 
 `master_registry` and `master_ingest` started with the same file accept the `metrics`
 token and the legacy token on their `/metrics` too; with neither set they keep using
@@ -92,14 +104,22 @@ webhooks are gated by `registry.token` / `ingest.webhook_token`, unchanged.
    token is the only token and grants everything, as before.
 2. On each receiving node, add `backend.internal_tokens` (keep `internal_token`). Both are
    now accepted. Restart.
-3. On each calling node, switch every peer entry's `token` to the receiver's capability token:
-   `upstreams[].token` and `master_remote_source.token` to `game_relay`,
-   `account_sync.peers[].token` to `account_push`, `registry.account_nodes[].token` and the
-   sekai-apphash timer to `app_identity`, `master_sync.source_token` to `master_read`,
-   `master_sync.notify[].token` to `master_notify`, Prometheus to `metrics`, operator tooling
-   to `egress_admin`. Watch for 401s (`... returned 401` in the callers' logs).
-4. Only when every caller uses capability tokens: remove `backend.internal_token` from the
-   receivers. A capability you did not give a token is then disabled (404).
+3. On each calling node, switch every peer entry **that points at a haruki-sekai-api node**
+   to that node's capability token:
+   - `upstreams[].token` and `master_remote_source.token` to `game_relay`,
+   - `account_sync.peers[].token` to `account_push`,
+   - `registry.account_nodes[].token` and the sekai-apphash timer to `app_identity`,
+   - `master_sync.source_token` (on API nodes and on the registry) to `master_read`,
+   - `master_sync.notify[].token` and `registry.subscribers[].token` to `master_notify`,
+   - Prometheus to `metrics`, operator tooling to `egress_admin`.
+
+   Leave entries that point at a `master_registry` or a `master_ingest` alone: a
+   `master_sync.notify` entry for the registry keeps `registry.token`, a
+   `registry.subscribers` entry for the ingest keeps `ingest.webhook_token` (table above).
+   Watch for 401s (`... returned 401` in the callers' logs).
+4. Only when every caller of a node uses capability tokens (including the registry's
+   `subscribers` and `account_nodes` entries for it): remove `backend.internal_token` from
+   it. A capability you did not give a token is then disabled (404).
 
 Rolling back a step means restoring the previous token values; no step changes a wire body.
 
@@ -117,7 +137,10 @@ with the file as `data`), so a syncer whose owner cannot read its version file n
 
 1. DTOs in `crates/sekai-internal/src/dto.rs`, path and capability in `paths.rs`
    (`ENDPOINTS`), a method on `InternalClient`.
-2. The handler in `src/api/internal.rs`, routed in `src/api/routes.rs` inside the group of
-   its capability (the group's `route_layer` does the auth; handlers never check tokens).
-3. A golden fixture in `src/testdata/wire/` and a test in `src/api/wire_tests.rs`.
+2. The handler in `src/api/internal.rs`, mapped in `internal_handler` in
+   `src/api/routes.rs`. The router adds every `ENDPOINTS` entry to the group of its
+   capability (the group's `route_layer` does the auth; handlers never check tokens); an
+   entry without a handler panics when the router is built.
+3. A golden fixture in `src/testdata/wire/`, a test in `src/api/wire_tests.rs`, and the
+   route in its `ROUTES` list (a test checks `ROUTES` covers `ENDPOINTS`).
 4. This table.

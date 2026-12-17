@@ -43,8 +43,12 @@
 //!   SekaiAPI peer accepts, so an owner's `master_sync.notify` can point here)
 //!
 //! `GET /metrics` (Prometheus) takes `Authorization: Bearer` with
-//! `backend.internal_token`, or `registry.token` when that is unset; 404 when
-//! neither is set.
+//! `backend.internal_tokens.metrics` or `backend.internal_token`, or
+//! `registry.token` when both are unset; 404 when none is set.
+//!
+//! The owner webhook is gated by `registry.token` only, never by the
+//! `backend.internal_tokens` capabilities: an owner's `master_sync.notify`
+//! entry pointing here carries `registry.token`.
 
 use std::sync::Arc;
 
@@ -1813,7 +1817,7 @@ mod tests {
             .to_string()
     }
 
-    // `/metrics` takes backend.internal_token, else the registry token; a
+    // `/metrics` takes the metrics/legacy internal tokens, else the registry token; a
     // publish is counted with its outcome.
     #[tokio::test]
     async fn metrics_are_gated_and_publishes_counted() {
