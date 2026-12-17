@@ -25,6 +25,10 @@ peer URL says otherwise, and some carry credentials (`POST /internal/accounts`).
   `game-stream` carries the game's own HTTP status in `x-haruki-game-status`. Its error
   envelopes use the same kinds as `sekai-api` for the same game answer (one status table
   and one recovery for both; a proxy's 502/504/429 is `invalid_http_status`).
+- **Gate verdict header.** An error envelope from `sekai-api` or `sekai-image` carries
+  `x-haruki-gate: identity|route` while the answering node's login gate for the region is
+  closed (see "Login gate verdict" below). Callers that do not know the header, or a value,
+  ignore it.
 - **Protocol header.** Callers send `x-haruki-internal-proto: 1`. Receivers accept requests
   without it (nodes older than the `sekai-internal` crate do not send it).
 - **Additive changes only.** Receivers ignore unknown fields and default missing optional
@@ -159,6 +163,28 @@ A master must therefore never send game calls to its standby. At startup a node 
 every `upstreams` entry and `master_remote_source` whose URL is one of the same region's
 `account_sync.peers`. Each refusal is logged (warn) and counted in
 `haruki_sekai_internal_standby_refusals_total{region,endpoint}`.
+
+## Login gate verdict
+
+A node whose login gate for a region is closed (`client::egress`) fails the calls it relays
+for peers with the gate's cached error, which is a target fault: on its own that sends the
+caller's router to its next target, a standby that logs the same accounts in. When the
+cause is what every node shares, the standby is refused the same way and its logins
+displace the node's sessions. So the relayed error envelope (`POST /internal/sekai-api`,
+`POST /internal/sekai-image`, body unchanged) carries the gate's verdict in a response
+header, `x-haruki-gate` (`sekai_internal::GATE_HEADER`), while the gate refuses logins:
+
+| Value | When | A router receiving it |
+|---|---|---|
+| `identity` | The node's egress failover logged the same account in through another route (another IP) and the game refused it there too (403 or 426) | Returns the error to its caller: not handed to the next target, not counted by the breaker (`haruki_sekai_router_requests_total{outcome="identity_gate"}`) |
+| `route` | Any other closure: a region without egress routes, standby routes that never reached the game (or were resting), futile relogins | Fails over, as without the header |
+
+The verdict moves from `route` to `identity` while the gate stays closed and the evidence
+comes in, never back; it disappears with the gate. Without the header (gate open, an older
+node, a node that is down or unreachable) a target fault fails over exactly as before, so a
+standby still covers a primary whose own IP is refused, and a primary that is down. A
+game-level error (maintenance, 404) stays a game error whatever the header says. `/health`
+and `GET /internal/egress` show the same verdict as `gateReason`.
 
 ## Separate internal listener
 

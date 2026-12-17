@@ -369,7 +369,9 @@ pub const BREAKER_CLOSED: f64 = 0.0;
 pub const BREAKER_OPEN: f64 = 1.0;
 pub const BREAKER_HALF_OPEN: f64 = 2.0;
 
-/// `kind`: `api` or `image`; `outcome`: `ok`, `target_fault`, `game_error`.
+/// `kind`: `api` or `image`; `outcome`: `ok`, `target_fault`, `game_error`,
+/// `identity_gate` (a target fault the target's login gate verdict says the
+/// next target shares: not handed on).
 pub fn router_request(
     region: ServerRegion,
     target: &str,

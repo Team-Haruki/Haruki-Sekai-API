@@ -90,7 +90,7 @@ splits), `login_metadata`, `other`.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `haruki_sekai_router_requests_total` | counter | `region`, `target`, `kind`, `outcome` | Attempts per target. `kind`: `api` / `image`; `outcome`: `ok`, `target_fault` (failed over, counts toward the breaker), `game_error` (returned as is) |
+| `haruki_sekai_router_requests_total` | counter | `region`, `target`, `kind`, `outcome` | Attempts per target. `kind`: `api` / `image`; `outcome`: `ok`, `target_fault` (failed over, counts toward the breaker), `game_error` (returned as is), `identity_gate` (a target fault the peer answered with `x-haruki-gate: identity`: returned as is, not handed to the next target, not counted by the breaker) |
 | `haruki_sekai_router_fallbacks_total` | counter | `region`, `target` | Calls served by a target other than the top-priority one (it failed over, or its breaker was open). On a standby node whose master is the top target this is the local serving rate |
 | `haruki_sekai_router_breaker_state` | gauge | `region`, `target` | 0 closed, 1 open, 2 half-open (cooldown over, the next call probes it) |
 | `haruki_sekai_router_breaker_opens_total` | counter | `region`, `target` | Breaker (re-)openings |

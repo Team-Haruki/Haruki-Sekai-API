@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tracing::warn;
 
-use crate::client::egress::{EgressStatus, Evaluation, FailureKind};
+use crate::client::egress::{EgressStatus, Evaluation, FailureKind, GateReason};
 use crate::client::session::{AccountSession, ApiGuard};
 use crate::error::AppError;
 use crate::telemetry;
@@ -17,16 +17,22 @@ impl SekaiClient {
     /// Log `session` in through each standby route of `evaluation`. The first
     /// one that accepts the login becomes the active route; otherwise the
     /// evaluation is handed back for the caller's verdict.
+    ///
+    /// A probe the game refused (403 or 426: an answer, not a network
+    /// failure) is the evidence that the cause is not this node's route but
+    /// what every route shares (`Evaluation::note_refused_elsewhere`): a gate
+    /// closed on it tells peers `identity` (`client::egress`).
     pub(super) async fn probe_standbys<'a>(
         &self,
         api: &ApiGuard<'_>,
-        evaluation: Evaluation<'a>,
+        mut evaluation: Evaluation<'a>,
         cause: &AppError,
     ) -> Result<LoginResponse, Evaluation<'a>> {
         let session = api.session();
         let region = self.region.as_str().to_uppercase();
         let from = self.egress.active_name().to_string();
         let mut found = None;
+        let mut refused = false;
         for (index, route) in evaluation.standbys() {
             let probe = self.login_via(api, route, Some(EGRESS_PROBE_TIMEOUT)).await;
             telemetry::egress_probe(self.region, &route.name, "standby", probe.is_ok());
@@ -35,11 +41,17 @@ impl SekaiClient {
                     found = Some((*index, route.name.clone(), login));
                     break;
                 }
-                Err(e) => warn!(
-                    "{} Egress probe through '{}' failed as well: {}",
-                    region, route.name, e
-                ),
+                Err(e) => {
+                    refused |= refused_by_the_game(&e);
+                    warn!(
+                        "{} Egress probe through '{}' failed as well: {}",
+                        region, route.name, e
+                    )
+                }
             }
+        }
+        if refused {
+            evaluation.note_refused_elsewhere();
         }
         match found {
             Some((index, name, login)) => {
@@ -89,6 +101,12 @@ impl SekaiClient {
     /// The region's egress state (`GET /internal/egress`, `/health`).
     pub fn egress_status(&self) -> EgressStatus {
         self.egress.status()
+    }
+
+    /// Why the region's login gate is closed, while it is (what a relayed
+    /// call's error tells the peer, `sekai_internal::GATE_HEADER`).
+    pub fn gate_reason(&self) -> Option<GateReason> {
+        self.egress.gate_reason()
     }
 
     /// Operator hold of the active egress route without a switch
@@ -156,6 +174,13 @@ impl SekaiClient {
             }
         });
     }
+}
+
+/// Whether a probe login's failure is the game refusing the login itself
+/// (the session or the app identity), as opposed to a route that never
+/// reached the game, maintenance, or a local error.
+fn refused_by_the_game(error: &AppError) -> bool {
+    matches!(error, AppError::SessionError | AppError::UpgradeRequired)
 }
 
 /// Per-route timeout of an egress probe login: a dead standby must not hold

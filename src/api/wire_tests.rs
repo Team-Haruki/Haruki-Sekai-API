@@ -239,6 +239,7 @@ fn egress_status_serializes_every_field_in_order() {
         hold: true,
         gated: true,
         gate_secs_left: Some(42),
+        gate_reason: Some("identity"),
         last_success_at: Some(1_700_000_000_000),
         last_error: Some("login refused".to_string()),
         switches: 3,

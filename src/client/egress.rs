@@ -16,6 +16,12 @@
 //! Standby probing is budgeted (`MAX_STANDBY_PROBES` routes, then
 //! `STANDBY_PROBE_COOLDOWN`), so a real forced-upgrade window does not turn
 //! into logins from every standby IP.
+//!
+//! A closed gate carries the verdict's [`GateReason`], which the node tells
+//! peers relaying calls through it (`sekai_internal::GATE_HEADER`):
+//! `Identity` only when a standby route reached the game and was refused as
+//! well (the cause is what every node shares), `Route` otherwise (no other
+//! route to compare with, none reached the game, or futile relogins).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -29,6 +35,8 @@ use tracing::{info, warn};
 use crate::config::{EgressFailback, ServerRegion};
 use crate::error::AppError;
 use crate::telemetry;
+
+pub use sekai_internal::GateReason;
 
 /// Consecutive route-level failures (no success in between) before the active
 /// route is evaluated.
@@ -81,6 +89,9 @@ struct Gate {
     backoff: Duration,
     error: AppError,
     cause: GateCause,
+    /// What the evidence says about the cause (see the module docs). Only
+    /// ever moves from `Route` to `Identity` while the gate stays closed.
+    reason: GateReason,
 }
 
 #[derive(Default)]
@@ -139,6 +150,9 @@ pub struct EgressStatus {
     pub gated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_secs_left: Option<u64>,
+    /// `identity` or `route` while gated (`GateReason`; what peers are told).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_success_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,11 +186,20 @@ pub struct EgressPool {
 pub struct Evaluation<'a> {
     pool: &'a EgressPool,
     standbys: Vec<(usize, EgressRoute)>,
+    /// A standby route reached the game and was refused as well.
+    refused_elsewhere: bool,
 }
 
 impl Evaluation<'_> {
     pub fn standbys(&self) -> &[(usize, EgressRoute)] {
         &self.standbys
+    }
+
+    /// A standby's probe login was refused by the game (an answer, not a
+    /// network failure): the evidence that makes a [`Self::reject`] an
+    /// identity verdict.
+    pub fn note_refused_elsewhere(&mut self) {
+        self.refused_elsewhere = true;
     }
 
     /// A standby worked where the active route did not: move to it.
@@ -191,7 +214,13 @@ impl Evaluation<'_> {
         if !self.standbys.is_empty() {
             state.standby_probe_after = Some(Instant::now() + STANDBY_PROBE_COOLDOWN);
         }
-        self.pool.close_gate(&mut state, error, GateCause::Login);
+        let reason = if self.refused_elsewhere {
+            GateReason::Identity
+        } else {
+            GateReason::Route
+        };
+        self.pool
+            .close_gate(&mut state, error, GateCause::Login, reason);
     }
 
     /// No standby reached the game either, and the trigger was not a login
@@ -321,6 +350,17 @@ impl EgressPool {
             .is_some_and(|gate| Instant::now() < gate.until)
     }
 
+    /// Why the login gate is closed, while it refuses logins (as
+    /// [`Self::is_gated`]); `None` when it does not.
+    pub fn gate_reason(&self) -> Option<GateReason> {
+        self.state
+            .lock()
+            .gate
+            .as_ref()
+            .filter(|gate| Instant::now() < gate.until)
+            .map(|gate| gate.reason)
+    }
+
     /// Fail fast while the login gate is closed. When the backoff has run
     /// out, the caller that sees it becomes the probe: the gate is re-armed
     /// with a doubled backoff first, so concurrent callers stay blocked and a
@@ -339,7 +379,13 @@ impl EgressPool {
         Ok(())
     }
 
-    fn close_gate(&self, state: &mut State, error: &AppError, cause: GateCause) {
+    fn close_gate(
+        &self,
+        state: &mut State,
+        error: &AppError,
+        cause: GateCause,
+        reason: GateReason,
+    ) {
         state.last_error = Some(error.to_string());
         if let Some(gate) = state.gate.as_mut() {
             // Already closed (a half-open probe failed): the backoff was
@@ -348,14 +394,20 @@ impl EgressPool {
             if cause == GateCause::Futile {
                 gate.cause = GateCause::Futile;
             }
+            // New evidence of an identity fault stands; a verdict without
+            // evidence (rested standbys) does not take it back.
+            if reason == GateReason::Identity {
+                gate.reason = GateReason::Identity;
+            }
             gate.error = error.clone();
             return;
         }
         warn!(
-            "{} Login gate closed for {} s on egress '{}': {}",
+            "{} Login gate closed for {} s on egress '{}' ({}): {}",
             self.region_tag(),
             GATE_BACKOFF_MIN.as_secs(),
             self.active_name(),
+            reason.as_str(),
             error
         );
         state.gate = Some(Gate {
@@ -363,6 +415,7 @@ impl EgressPool {
             backoff: GATE_BACKOFF_MIN,
             error: error.clone(),
             cause,
+            reason,
         });
         telemetry::egress_gate_closed(
             self.region,
@@ -513,6 +566,7 @@ impl EgressPool {
         Some(Evaluation {
             pool: self,
             standbys,
+            refused_elsewhere: false,
         })
     }
 
@@ -529,7 +583,10 @@ impl EgressPool {
         let accounts_needed = SUSPECT_ACCOUNTS.min(pool_len.max(1));
         if state.futile_streak >= SUSPECT_FAILURES && state.futile_accounts.len() >= accounts_needed
         {
-            self.close_gate(&mut state, error, GateCause::Futile);
+            // Logins work on this route, so the route was never compared
+            // with another: no evidence that a peer would do better or
+            // worse (a standby node keeps covering, as without the gate).
+            self.close_gate(&mut state, error, GateCause::Futile, GateReason::Route);
         }
     }
 
@@ -614,6 +671,7 @@ impl EgressPool {
             Evaluation {
                 pool: self,
                 standbys: Vec::new(),
+                refused_elsewhere: false,
             },
         ))
     }
@@ -624,11 +682,8 @@ impl EgressPool {
         let now = Instant::now();
         // A gate whose backoff has run out no longer refuses anything: the
         // next login is let through as the probe.
-        let gate_left = state
-            .gate
-            .as_ref()
-            .filter(|gate| now < gate.until)
-            .map(|gate| gate.until.saturating_duration_since(now).as_secs());
+        let refusing = state.gate.as_ref().filter(|gate| now < gate.until);
+        let gate_left = refusing.map(|gate| gate.until.saturating_duration_since(now).as_secs());
         EgressStatus {
             active: self.routes[active].name.clone(),
             primary: active == 0,
@@ -636,6 +691,7 @@ impl EgressPool {
             hold: state.hold,
             gated: gate_left.is_some(),
             gate_secs_left: gate_left,
+            gate_reason: refusing.map(|gate| gate.reason.as_str()),
             last_success_at: nonzero(state.last_success_ms),
             last_error: state.last_error.clone(),
             switches: state.switches,
@@ -732,6 +788,65 @@ mod tests {
             capture.counter(names::EGRESS_SWITCHES, &[cn, ("route", "r1")]),
             1
         );
+    }
+
+    // A gate says `identity` only on evidence that another route reached
+    // the game and was refused too; that evidence stands while the gate
+    // stays closed. Everything else (no evidence, futility) is `route`, and
+    // a gate that refuses nothing reports no reason.
+    #[test]
+    fn the_gate_reason_needs_a_refusal_through_another_route() {
+        let pool = pool(2, EgressFailback::Auto);
+        let epoch = pool.epoch();
+        let error = AppError::UpgradeRequired;
+        assert_eq!(pool.gate_reason(), None);
+        pool.note_failure(epoch, FailureKind::Login, 1, &error, 2);
+        pool.note_failure(epoch, FailureKind::Login, 2, &error, 2)
+            .expect("evaluation")
+            .reject(&error);
+        assert_eq!(pool.gate_reason(), Some(GateReason::Route));
+        assert_eq!(pool.status().gate_reason, Some("route"));
+
+        // The half-open probe fails, and this time a standby was refused.
+        pool.expire_timers_for_test();
+        pool.check_gate().unwrap();
+        let mut evaluation = pool
+            .note_failure(epoch, FailureKind::Login, 1, &error, 2)
+            .expect("behind a closed gate one failure evaluates");
+        assert_eq!(standby_names(&evaluation), ["r1"]);
+        evaluation.note_refused_elsewhere();
+        evaluation.reject(&error);
+        assert_eq!(pool.gate_reason(), Some(GateReason::Identity));
+        assert_eq!(pool.status().gate_reason, Some("identity"));
+        // A later verdict without evidence (standbys resting) keeps it.
+        pool.note_failure(epoch, FailureKind::Login, 2, &error, 2)
+            .expect("evaluation")
+            .reject(&error);
+        assert_eq!(pool.gate_reason(), Some(GateReason::Identity));
+
+        // Backoff over: nothing is refused, so nothing is reported.
+        pool.expire_timers_for_test();
+        assert_eq!(
+            (pool.gate_reason(), pool.status().gate_reason),
+            (None, None)
+        );
+        pool.note_login_success(epoch);
+
+        // Futility never compared routes.
+        pool.note_futile(epoch, 1, &error, 1);
+        pool.note_futile(epoch, 1, &error, 1);
+        assert_eq!(pool.gate_reason(), Some(GateReason::Route));
+        pool.note_api_success(epoch);
+        assert_eq!(pool.gate_reason(), None);
+
+        // A fresh closure with evidence is `identity` from the start.
+        pool.note_failure(epoch, FailureKind::Login, 1, &error, 2);
+        let mut evaluation = pool
+            .note_failure(epoch, FailureKind::Login, 2, &error, 2)
+            .expect("evaluation");
+        evaluation.note_refused_elsewhere();
+        evaluation.reject(&error);
+        assert_eq!(pool.gate_reason(), Some(GateReason::Identity));
     }
 
     // One bad account must not indict the route while the pool has others;

@@ -14,7 +14,7 @@ use crate::dto::{
     GameStreamRequest, InternalApiRequest, InternalApiResponse, InternalImageRequest,
     LoginProbeRequest, LoginProbeResponse, VersionBodyError, VersionInfo,
 };
-use crate::{paths, GAME_STATUS_HEADER, PROTO_HEADER, PROTO_VERSION};
+use crate::{paths, GateReason, GAME_STATUS_HEADER, PROTO_HEADER, PROTO_VERSION};
 
 /// Body excerpt kept from a non-2xx answer of the game-call endpoints.
 const STATUS_BODY_EXCERPT_CHARS: usize = 200;
@@ -26,6 +26,9 @@ pub struct RemoteError {
     pub kind: String,
     pub status: Option<u16>,
     pub message: Option<String>,
+    /// The peer's login gate verdict ([`crate::GATE_HEADER`]) on a relayed
+    /// game call (`sekai-api`, `sekai-image`); `None` when it sent none.
+    pub gate: Option<GateReason>,
 }
 
 impl RemoteError {
@@ -34,7 +37,13 @@ impl RemoteError {
             kind: envelope.kind.unwrap_or_default(),
             status: envelope.status,
             message: envelope.message,
+            gate: None,
         }
+    }
+
+    fn with_gate(mut self, gate: Option<GateReason>) -> Self {
+        self.gate = gate;
+        self
     }
 }
 
@@ -119,8 +128,13 @@ fn is_json(response: &Response) -> bool {
 }
 
 fn envelope_error(bytes: &[u8]) -> CallError {
+    gated_envelope_error(bytes, None)
+}
+
+/// [`envelope_error`] carrying the peer's gate verdict.
+fn gated_envelope_error(bytes: &[u8], gate: Option<GateReason>) -> CallError {
     match serde_json::from_slice::<InternalApiResponse>(bytes) {
-        Ok(envelope) => CallError::Remote(RemoteError::from_envelope(envelope)),
+        Ok(envelope) => CallError::Remote(RemoteError::from_envelope(envelope).with_gate(gate)),
         Err(e) => CallError::Decode(e.to_string()),
     }
 }
@@ -183,11 +197,14 @@ impl InternalClient {
         Ok(response)
     }
 
-    /// `POST /internal/sekai-api`: the game's JSON answer and status.
+    /// `POST /internal/sekai-api`: the game's JSON answer and status. An
+    /// error envelope carries the peer's gate verdict
+    /// ([`RemoteError::gate`]).
     pub async fn sekai_api(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), CallError> {
         let response = self
             .send_with_excerpt(self.request(Method::POST, paths::SEKAI_API).json(req))
             .await?;
+        let gate = GateReason::from_headers(response.headers());
         let bytes = response.bytes().await.map_err(CallError::Body)?;
         // serde_json (preserve_order) keeps the game's key order intact.
         let envelope: InternalApiResponse =
@@ -198,20 +215,23 @@ impl InternalClient {
                 envelope.status.unwrap_or(200),
             ))
         } else {
-            Err(CallError::Remote(RemoteError::from_envelope(envelope)))
+            Err(CallError::Remote(
+                RemoteError::from_envelope(envelope).with_gate(gate),
+            ))
         }
     }
 
     /// `POST /internal/sekai-image`: the image bytes. An `application/json`
-    /// body on 200 is an error envelope.
+    /// body on 200 is an error envelope, with the peer's gate verdict.
     pub async fn sekai_image(&self, req: &InternalImageRequest) -> Result<Vec<u8>, CallError> {
         let response = self
             .send_with_excerpt(self.request(Method::POST, paths::SEKAI_IMAGE).json(req))
             .await?;
         let json = is_json(&response);
+        let gate = GateReason::from_headers(response.headers());
         let bytes = response.bytes().await.map_err(CallError::Body)?;
         if json {
-            return Err(envelope_error(&bytes));
+            return Err(gated_envelope_error(&bytes, gate));
         }
         Ok(bytes.to_vec())
     }
@@ -235,6 +255,7 @@ impl InternalClient {
                 kind: probe.kind.unwrap_or_default(),
                 status: None,
                 message: probe.message,
+                gate: None,
             }));
         }
         Ok(probe)
@@ -302,6 +323,7 @@ impl InternalClient {
                 .get("message")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            gate: None,
         }))
     }
 
@@ -322,6 +344,7 @@ impl InternalClient {
                 kind,
                 status,
                 message,
+                gate: None,
             }),
         })
     }

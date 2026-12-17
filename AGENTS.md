@@ -52,6 +52,8 @@ crates/
                              RequireCapability tower layer (runs before body extraction)
     client.rs              – InternalClient: the only way a node calls a peer's /internal
                              (bearer, x-haruki-internal-proto header, typed CallError)
+    gate.rs                – GateReason (identity / route) and GATE_HEADER (x-haruki-gate):
+                             the login gate verdict on a relayed call's error envelope
     tests/client.rs        – The client against a stand-in peer (sent bytes, every reply shape)
 src/
   main.rs                  – App bootstrap (config, public + optional internal listener,
@@ -133,7 +135,7 @@ src/
                              version metadata, master source, API paths, images, restore,
                              account format, empty assetHash)
     egress.rs              – EgressPool: per-region egress routes, differential
-                             standby probe, login gate, failback
+                             standby probe, login gate (and its GateReason), failback
     login_budget.rs        – LoginBudget: the per-region token bucket rationing relogins
                              (`servers.<region>.login_rate`)
     transport.rs           – GameTransport: the one place a request to the game API host
@@ -514,6 +516,11 @@ thumbnails keep the node's default client. Rules to keep when touching this code
 - Failback (`egress_failback: auto`) probes the primary with one login every 30 min,
   doubling to 6 h; `PUT /internal/egress {server, egress?, hold?}` switches or holds a
   route without a restart, `GET /internal/egress` reports every region
+- A closed gate carries a `GateReason`: `Identity` only when a standby route's probe login
+  was refused by the game too (403/426: `Evaluation::note_refused_elsewhere`), `Route`
+  otherwise (single route, standbys unreachable or resting, futility). It only moves from
+  `Route` to `Identity` while the gate stays closed. `gate_reason()` is `None` once the gate
+  refuses nothing; `/health` and `/internal/egress` show it as `gateReason`
 - Relogins are rationed by the region's `LoginBudget` (`servers.<region>.login_rate`, on by
   default: burst 2 × accounts (at least 10), 6 per minute). `login_locked(api, LoginCause)`:
   `Relogin` (recoveries, logins before first use, the Provider first use) takes a token after
@@ -563,7 +570,12 @@ See `docs/failover.md` for the three roles and their config. Rules:
   in, and the standby may need it while it serves through a primary IP ban).
   `is_standby` is false on an external `account_provider` (receive has no effect there). The standby's own fallback is its router's
   `TargetKind::Local`, which calls the client directly and never passes the guard; keep it
-  that way. Check new `/internal` endpoints that log in or touch sessions against it.
+  that way. A relayed call's error envelope (`sekai-api`, `sekai-image`) carries the
+  answering node's gate verdict in `x-haruki-gate` (`api::internal::relayed_error_response`);
+  a router does not hand a target fault on when the verdict is `identity` (`upstream::Failure`,
+  outcome `identity_gate`), so a standby stays out while the master is gated for a shared
+  cause. `route`, no header, and an unreachable master fail over as before (the standby also
+  covers master IP bans): never widen `identity` beyond refusals seen through another route. Check new `/internal` endpoints that log in or touch sessions against it.
   `Config::forwarding_to_standby` warns at startup when a master's `upstreams` or
   `master_remote_source` points at its own `account_sync.peers`
 - A session records the egress epoch of its last login (`mark_logged_in(epoch)`);

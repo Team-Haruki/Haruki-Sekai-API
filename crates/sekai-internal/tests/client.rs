@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use sekai_internal::{
-    AccountPushRequest, AppIdentityRequest, CallError, GameStreamRequest, ImageKind,
-    InternalApiRequest, InternalClient, InternalImageRequest, RemoteError,
+    AccountPushRequest, AppIdentityRequest, CallError, GameStreamRequest, GateReason, ImageKind,
+    InternalApiRequest, InternalClient, InternalImageRequest, RemoteError, GATE_HEADER,
 };
 
 /// What the stand-in received: path, Authorization, protocol header, body.
@@ -104,6 +104,7 @@ async fn envelopes_statuses_and_garbage_become_typed_errors() {
                 kind: "invalid_http_status".to_string(),
                 status: Some(418),
                 message: Some("m".to_string()),
+                gate: None,
             }
         ),
         other => panic!("{other:?}"),
@@ -133,6 +134,60 @@ async fn envelopes_statuses_and_garbage_become_typed_errors() {
         client("http://127.0.0.1:1", "t").master_version("jp").await,
         Err(CallError::Send(_))
     ));
+}
+
+// A relayed call's error envelope carries the peer's login gate verdict
+// from its header; other endpoints and an unknown value carry none.
+#[tokio::test]
+async fn relayed_errors_carry_the_peers_gate_verdict() {
+    let (url, _) = peer(|path| {
+        let envelope = r#"{"ok":false,"kind":"upgrade_required","message":"Upgrade required"}"#;
+        let gate = match path {
+            "/internal/sekai-api" => "identity",
+            "/internal/sekai-image" => "route",
+            _ => "something-new",
+        };
+        (
+            [("content-type", "application/json"), (GATE_HEADER, gate)],
+            envelope,
+        )
+            .into_response()
+    })
+    .await;
+    let request = InternalApiRequest {
+        server: "cn".to_string(),
+        method: "GET".to_string(),
+        path: "/x".to_string(),
+        params: None,
+        body: None,
+    };
+    match client(&url, "t").sekai_api(&request).await {
+        Err(CallError::Remote(remote)) => {
+            assert_eq!(remote.kind, "upgrade_required");
+            assert_eq!(remote.gate, Some(GateReason::Identity));
+        }
+        other => panic!("{other:?}"),
+    }
+    let image = InternalImageRequest {
+        server: "cn".to_string(),
+        kind: ImageKind::CpMysekai,
+        param1: "a".to_string(),
+        param2: "b".to_string(),
+    };
+    match client(&url, "t").sekai_image(&image).await {
+        Err(CallError::Remote(remote)) => assert_eq!(remote.gate, Some(GateReason::Route)),
+        other => panic!("{other:?}"),
+    }
+    match client(&url, "t")
+        .game_stream(&GameStreamRequest {
+            server: "cn".to_string(),
+            path: "/x".to_string(),
+        })
+        .await
+    {
+        Err(CallError::Remote(remote)) => assert_eq!(remote.gate, None),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

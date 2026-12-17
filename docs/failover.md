@@ -87,6 +87,10 @@ request sent to the game per route (`docs/metrics.md`).
   account-watcher reload right after a push) leaves the gate and its verdict as they are.
 - An account reload (an account-file change) keeps the session of every unchanged account,
   login included. Only new and changed accounts, and sessions that lost their login, log in.
+- A gate closed after the standby routes were refused as well (403/426 through another IP)
+  is an `identity` verdict; any other closure is `route`. The verdict shows as `gateReason`
+  in `/health` and `GET /internal/egress`, and peers relaying calls through this node get it
+  in `x-haruki-gate` (see "Layer 2" and `docs/internal-protocol.md`, "Login gate verdict").
 
 ### Login budget
 
@@ -197,6 +201,13 @@ servers:
   the caller, also when the master ran into it while logging in again, because the
   standby would be in maintenance too. When the master
   is back, calls go to it again and its sessions log in again on their next use.
+- Nor is a master whose login gate is closed with the `identity` verdict
+  (`x-haruki-gate: identity`): its egress failover saw the game refuse the same account
+  through other IPs too, so the standby would be refused alike and its logins would
+  displace the master's sessions. The standby returns the master's error instead. A gate
+  closed with `route` (the master's IP may be the problem: no egress relays, or none
+  reached the game), no header, and a master that is down still fail over to the standby
+  exactly as before; that is the standby's job for regions without egress relays.
 - The standby serves only its own callers. For a region it receives, it refuses peers'
   `/internal/sekai-api`, `sekai-image`, `login-probe` and `game-stream` with a
   `no_client` envelope, which a peer's router treats as a target fault and moves past.
