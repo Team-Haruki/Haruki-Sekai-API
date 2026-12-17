@@ -113,7 +113,8 @@ src/
                              session token, token rotation, route-alive report, the
                              per-route request metric)
     account.rs             – CP and Nuverse account types, SekaiAccount trait
-    session.rs             – AccountSession with per-account API locking
+    session.rs             – AccountSession with per-account locking: ApiGuard (proof the
+                             api lock is held) and LoginGuard (login lock, api lock under it)
     helper.rs              – CookieHelper, VersionHelper (standalone file reader kept for lib
                              users; unused by the service), response body streaming; re-exports
                              the version types and AppError wrappers of the version comparison
@@ -281,7 +282,7 @@ standby/failback probes, the Nuverse login metadata, CP images and blobs. Rules:
   the account's api lock is held from before the token is read (`Sent`) until the response
   headers are in, so the token the response rotates is stored before the next call on the
   account reads it; a game-call GET is retried once on a network failure. Logins and metadata
-  reads require the caller to hold the api lock
+  reads take an `ApiGuard` (the proof the caller holds the api lock) and read the session from it
 - CP images are reachable without auth (the public image routes), so they must never crowd
   out game calls: `get_cp_image` takes the account's image slot (`AccountSession::lock_image`)
   before queueing for the api lock (at most one image in front of a game call per account), is
@@ -385,8 +386,9 @@ thumbnails keep the node's default client. Rules to keep when touching this code
 - Call failures (no HTTP response) and login failures are separate streaks. Any HTTP
   answer clears the call streak; a login that never reached the game (`NetworkError`)
   never closes the gate; on a single-route region call failures are not counted at all
-- Version-check logins (the producer's `login_with_version_refresh`, `/internal/login-probe`) go
-  through `probe_login_locked`, never `login_locked`: a failure is logged and counted
+- Version checks (the producer's every-minute check, `/internal/login-probe`) call
+  `SekaiClient::probe_login`, never `login` (`login_locked` is private): it holds the api lock
+  for the whole check and logs in through `probe_login_locked`. A failure is logged and counted
   (`haruki_sekai_version_probe_logins_total`) but never enters the failure streak, probes no
   standby and never closes the gate. The gate rations them like any login (`check_gate`): closed,
   it fails them fast; expired, the check is the half-open probe and re-arms it with a doubled
@@ -394,8 +396,18 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   success is reported like any login (a login-caused gate reopens, a futility gate does not); a
   Provider account rejected with 403/500 after its re-read is deferred (`defer_provider_login`)
   as on a serving login
-- Lock order is `login_lock` then `api_lock` wherever both are held (`egress_tick`, the
-  metadata fetch inside a recovery). No parking_lot guard is held across an `.await`
+- A check login refused with 426 recovers inside `probe_login` (never re-implement it in a
+  caller): re-read the version file, log in once more and adopt that login's data/asset versions
+  (a CP login's own, a Nuverse one's from the login metadata read the check does anyway), so
+  serving calls do not each hit the same 426. It counts no futility and never waits
+  `UPGRADE_RETRY_WAIT`: a second 426 fails the check, and the next one comes within a minute
+- Lock order is `login_lock` then `api_lock` wherever both are held (`ensure_logged_in`, the
+  recoveries, `handle_route_failure`, `egress_tick`, the metadata fetch inside a recovery). The
+  types carry it: both are taken as `session.lock_login()` then `LoginGuard::lock_api()`, the
+  api guard borrows the login guard (so it is released first), and every login or metadata read
+  takes an `&ApiGuard` and reads its session from it. Never call `lock_login` while holding an
+  `ApiGuard`. The Provider first-use login in `send_api` and the version check hold only the api
+  lock. No parking_lot guard is held across an `.await`
 - A switch invalidates every other session (`needs_login`); they log in through the
   new route before their next call. Tokens are never reused across routes
 - `reload_accounts` drops an account only when another account logged in and its own

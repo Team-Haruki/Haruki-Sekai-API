@@ -302,27 +302,13 @@ pub async fn post_login_probe(
     let Some(session) = client.get_session() else {
         return envelope_response(&error_envelope(&AppError::NoAccountError));
     };
-    // Hold the account's api lock for the whole login: the probe rotates the
-    // one-time session token, so racing an in-flight serving request on the
-    // same account would invalidate that request's token mid-call and force a
-    // relogin retry. Serializing here keeps probe ticks invisible to serving.
-    let _api_guard = session.lock_api().await;
-    // Mirror the master updater's own login recovery: a 426 means the version
-    // file moved on, so refresh it and retry once.
-    // A version-check login: it never counts against this node's serving
-    // egress route or closes its login gate (`probe_login_locked`).
-    let login = match client.probe_login_locked(&session).await {
-        Ok(r) => Ok(r),
-        Err(AppError::UpgradeRequired) => match client.refresh_version().await {
-            Ok(()) => client.probe_login_locked(&session).await,
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
-    };
-    let login = match login {
-        Ok(login) => client.resolve_login_version_metadata(&session, login).await,
-        Err(e) => Err(e),
-    };
+    // The client's version check: the account's api lock is held for the
+    // whole check (it rotates the one-time session token, so this keeps probe
+    // ticks invisible to serving requests on the same account), a 426
+    // re-reads the version file and logs in once more, and a failure never
+    // counts against this node's serving egress route or closes its login
+    // gate.
+    let login = client.probe_login(&session).await;
     let probe = match login {
         Ok(login) => {
             // Report the identity this login actually used (post-426 refresh

@@ -20,8 +20,8 @@
 //! or a standby / the primary for a probe): the verdicts that need logins
 //! through other routes (`SekaiClient::login_locked`,
 //! `SekaiClient::handle_route_failure`) stay with the client. So does the
-//! account's api lock: callers hold it around every exchange that spends or
-//! rotates the session token.
+//! account's api lock: callers hold it (an `ApiGuard`) around every exchange
+//! that spends or rotates the session token.
 //!
 //! The transport is a borrowed view of the client's state, built per call
 //! (`SekaiClient::transport`), so it always sees the client's current egress

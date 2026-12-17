@@ -19,7 +19,7 @@ use serde_json::Value as JsonValue;
 use tracing::{error, warn};
 
 use super::{SekaiClient, SendTimeouts, Sent, Target};
-use crate::client::session::AccountSession;
+use crate::client::session::{AccountSession, ApiGuard, LoginGuard};
 use crate::client::RawTimeouts;
 use crate::error::{AppError, SekaiHttpStatus};
 use crate::telemetry::{self, ReloginTrigger};
@@ -369,8 +369,8 @@ impl SekaiClient {
         session: &AccountSession,
         sent: &Sent,
     ) -> Result<bool, AppError> {
-        let _login_guard = session.lock_login().await;
-        let _api_guard = session.lock_api().await;
+        let login_guard = session.lock_login().await;
+        let api = login_guard.lock_api().await;
         if session.get_session_token() != sent.token {
             return Ok(false);
         }
@@ -379,7 +379,7 @@ impl SekaiClient {
             self.region.as_str().to_uppercase()
         );
         telemetry::relogin(self.region, ReloginTrigger::Session);
-        self.login_locked(session).await.map(|_| true).map_err(|e| {
+        self.login_locked(&api).await.map(|_| true).map_err(|e| {
             error!(
                 "{} Re-login failed: {}",
                 self.region.as_str().to_uppercase(),
@@ -418,9 +418,9 @@ impl SekaiClient {
         session: &AccountSession,
         sent: &Sent,
     ) -> Result<bool, AppError> {
-        let _guard = session.lock_login().await;
+        let login_guard = session.lock_login().await;
         let login = {
-            let _api_guard = session.lock_api().await;
+            let api = login_guard.lock_api().await;
             if self.data_version_header() != sent.data_version
                 || session.get_session_token() != sent.token
             {
@@ -432,16 +432,16 @@ impl SekaiClient {
             );
             telemetry::relogin(self.region, ReloginTrigger::Upgrade);
             self.refresh_version().await?;
-            self.login_locked(session).await
+            self.login_locked(&api).await
         };
         match login {
-            Ok(login) => self.adopt_login_versions(session, login).await,
+            Ok(login) => self.adopt_login_versions(&login_guard, login).await,
             // With the gate closed the login was not attempted, so waiting
             // for an app version update here would only stall the request.
             Err(AppError::UpgradeRequired) if self.egress.is_gated() => {
                 return Err(AppError::UpgradeRequired);
             }
-            Err(AppError::UpgradeRequired) => self.retry_upgrade_login(session).await?,
+            Err(AppError::UpgradeRequired) => self.retry_upgrade_login(&login_guard).await?,
             Err(e) => {
                 error!(
                     "{} Re-login after version refresh failed: {}",
@@ -459,21 +459,34 @@ impl SekaiClient {
     /// the login metadata endpoint instead. Without this a data update leaves
     /// the headers stale: the game answers 426, the relogin succeeds, the
     /// retry is 426 again, and every request repeats that.
+    ///
+    /// For a caller holding only the account's login lock: the metadata
+    /// read takes the api lock under it.
     pub(super) async fn adopt_login_versions(
         &self,
-        session: &AccountSession,
+        login_guard: &LoginGuard<'_>,
         login: super::LoginResponse,
     ) {
-        let complete = !login.data_version.is_empty() && !login.asset_version.is_empty();
-        if self.region.is_cp_server() || complete {
+        if self.login_carries_versions(&login) {
             self.update_version_headers_from_login(&login);
             return;
         }
         // The fetch spends the session's one-time token like any call, so it
         // takes the account's api lock (callers hold only the login lock).
         // It updates the headers itself.
-        let _api_guard = session.lock_api().await;
-        if let Err(e) = self.fetch_nuverse_version_metadata(session).await {
+        let api = login_guard.lock_api().await;
+        self.read_versions_after_relogin(&api).await;
+    }
+
+    /// Whether a login reports the data/asset versions itself: every CP
+    /// login; a Nuverse login only before 6.4.
+    pub(super) fn login_carries_versions(&self, login: &super::LoginResponse) -> bool {
+        self.region.is_cp_server()
+            || (!login.data_version.is_empty() && !login.asset_version.is_empty())
+    }
+
+    async fn read_versions_after_relogin(&self, api: &ApiGuard<'_>) {
+        if let Err(e) = self.fetch_nuverse_version_metadata(api).await {
             warn!(
                 "{} Could not read versions after re-login: {}",
                 self.region.as_str().to_uppercase(),
@@ -482,7 +495,7 @@ impl SekaiClient {
         }
     }
 
-    async fn retry_upgrade_login(&self, session: &AccountSession) -> Result<(), AppError> {
+    async fn retry_upgrade_login(&self, login_guard: &LoginGuard<'_>) -> Result<(), AppError> {
         warn!(
             "{} Login returned 426, waiting for app version update...",
             self.region.as_str().to_uppercase()
@@ -490,9 +503,13 @@ impl SekaiClient {
         tokio::time::sleep(self.upgrade_retry_wait).await;
         self.refresh_version().await?;
         telemetry::relogin(self.region, ReloginTrigger::Upgrade);
-        match self.login(session).await {
+        let login = {
+            let api = login_guard.lock_api().await;
+            self.login_locked(&api).await
+        };
+        match login {
             Ok(login) => {
-                self.adopt_login_versions(session, login).await;
+                self.adopt_login_versions(login_guard, login).await;
                 Ok(())
             }
             Err(e) => {

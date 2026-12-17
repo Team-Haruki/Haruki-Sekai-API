@@ -530,64 +530,21 @@ impl MasterUpdater {
             );
             None
         })?;
-        let _api_guard = session.lock_api().await;
-        let login = self.login_with_version_refresh(&session).await?;
-        let metadata = match self
-            .client
-            .resolve_login_version_metadata(&session, login)
-            .await
-        {
+        // The version check (`SekaiClient::probe_login`): its failures never
+        // judge the serving egress route, and a 426 re-reads the version file
+        // and logs in once more inside the client.
+        let metadata = match self.client.probe_login(&session).await {
             Ok(metadata) => metadata,
             Err(e) => {
                 error!(
-                    "{} Failed to fetch login metadata: {}",
+                    "{} Version-check login failed: {}",
                     self.region.as_str().to_uppercase(),
                     e
                 );
                 return None;
             }
         };
-        drop(_api_guard);
         Some((Some(session), metadata, None))
-    }
-
-    async fn login_with_version_refresh(&self, session: &AccountSession) -> Option<LoginResponse> {
-        match self.client.probe_login_locked(session).await {
-            Ok(response) => Some(response),
-            Err(AppError::UpgradeRequired) => {
-                warn!(
-                    "{} Server upgrade required during check_update login, refreshing version...",
-                    self.region.as_str().to_uppercase()
-                );
-                if let Err(e) = self.client.refresh_version().await {
-                    error!(
-                        "{} Failed to refresh version: {}",
-                        self.region.as_str().to_uppercase(),
-                        e
-                    );
-                    return None;
-                }
-                self.client
-                    .probe_login_locked(session)
-                    .await
-                    .map_err(|e| {
-                        error!(
-                            "{} Failed to login after version refresh: {}",
-                            self.region.as_str().to_uppercase(),
-                            e
-                        );
-                    })
-                    .ok()
-            }
-            Err(e) => {
-                error!(
-                    "{} Failed to login: {}",
-                    self.region.as_str().to_uppercase(),
-                    e
-                );
-                None
-            }
-        }
     }
 
     fn required_updates(&self, login: &LoginResponse, current: &VersionInfo) -> (bool, bool, bool) {

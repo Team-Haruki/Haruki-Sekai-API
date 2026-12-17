@@ -112,14 +112,22 @@ impl AccountSession {
             .is_none_or(|account| account.state.lock().usable(now))
     }
 
-    pub async fn lock_api(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.api_lock.lock().await
+    /// Take the account's api lock alone: a game call (`send_api`, which
+    /// logs a Provider account in under it), a version-check login, a
+    /// Provider credential swap. Code that needs both locks takes the login
+    /// lock first and the api lock from it ([`LoginGuard::lock_api`]); never
+    /// take the login lock while holding an [`ApiGuard`].
+    pub async fn lock_api(&self) -> ApiGuard<'_> {
+        ApiGuard {
+            session: self,
+            _guard: self.api_lock.lock().await,
+        }
     }
 
     /// Non-blocking hint for session selection: true if this account's api_lock is
     /// currently free (no in-flight call). The guard is dropped immediately, so this
     /// only biases routing toward idle accounts; the real lock is taken in
-    /// call_api_with_timeout.
+    /// `send_api`.
     #[must_use]
     pub fn try_reserve(&self) -> bool {
         self.api_lock.try_lock().is_ok()
@@ -128,9 +136,13 @@ impl AccountSession {
     /// Serializes re-login for a single account so concurrent in-flight requests
     /// that all observe an expired token do not each issue their own login. This
     /// is a dedicated lock (not `api_lock`) because `tokio::sync::Mutex` is not
-    /// reentrant and `call_api_with_timeout` re-acquires `api_lock`.
-    pub async fn lock_login(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.login_lock.lock().await
+    /// reentrant and the call being recovered re-acquires `api_lock`. Take the
+    /// api lock under it with [`LoginGuard::lock_api`].
+    pub async fn lock_login(&self) -> LoginGuard<'_> {
+        LoginGuard {
+            session: self,
+            _guard: self.login_lock.lock().await,
+        }
     }
 
     /// The account's image slot: a CP image fetch holds it while it waits
@@ -160,6 +172,46 @@ impl AccountSession {
                 .account
                 .dump(),
         }
+    }
+}
+
+/// Proof that the api lock of [`Self::session`] is held: every login, the
+/// login metadata read and anything else that spends or rotates the
+/// account's one-time session token takes one, and reads the session from it
+/// (so a guard of another account cannot be passed). It is made only by
+/// [`AccountSession::lock_api`] (the api lock alone) and
+/// [`LoginGuard::lock_api`] (under the login lock), so wherever both locks
+/// are held the login lock was taken first, and the api guard, borrowing the
+/// login guard, is released first.
+pub struct ApiGuard<'a> {
+    session: &'a AccountSession,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> ApiGuard<'a> {
+    /// The account whose api lock this is.
+    pub fn session(&self) -> &'a AccountSession {
+        self.session
+    }
+}
+
+/// The account's login lock (see [`AccountSession::lock_login`]). The api
+/// lock is taken under it with [`Self::lock_api`].
+pub struct LoginGuard<'a> {
+    session: &'a AccountSession,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl LoginGuard<'_> {
+    /// Take the api lock of the same account under this login lock: the
+    /// one lock order (`login_lock`, then `api_lock`) wherever both are held.
+    pub async fn lock_api(&self) -> ApiGuard<'_> {
+        self.session.lock_api().await
+    }
+
+    /// The account whose login lock this is.
+    pub fn session(&self) -> &AccountSession {
+        self.session
     }
 }
 
@@ -201,11 +253,21 @@ mod tests {
         session.set_session_token(None);
         assert_eq!(session.get_session_token(), None);
 
-        let api_guard = session.lock_api().await;
         let login_guard = session.lock_login().await;
+        assert!(
+            session.try_reserve(),
+            "the login lock leaves the api lock free"
+        );
+        let api_guard = login_guard.lock_api().await;
         assert!(!session.try_reserve());
-        drop(login_guard);
+        assert_eq!(api_guard.session().key(), session.key());
+        assert_eq!(login_guard.session().key(), session.key());
         drop(api_guard);
+        assert!(
+            session.try_reserve(),
+            "dropping the api guard frees the api lock"
+        );
+        drop(login_guard);
 
         assert_eq!(session.key(), session.clone().key());
         assert_ne!(session.key(), dummy_session().key());

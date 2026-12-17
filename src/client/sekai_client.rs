@@ -24,7 +24,7 @@ use super::account_provider::{AccountProvider, ProviderCredential, POLL_INTERVAL
 use super::egress::{EgressPool, EgressRoute, Evaluation, FailureKind};
 use super::helper::CookieHelper;
 use super::nuverse_schema::NuverseSchemaStore;
-use super::session::AccountSession;
+use super::session::{AccountSession, ApiGuard};
 use super::token_utils;
 use super::transport::{Exchange, GameRequest, GameTransport, SendFailure};
 use super::version_state::{DataVersions, IdentityHeaders, VersionState};
@@ -923,13 +923,13 @@ impl SekaiClient {
         if !session.needs_login_on(self.egress.epoch()) {
             return Ok(());
         }
-        let _login_guard = session.lock_login().await;
-        let _api_guard = session.lock_api().await;
+        let login_guard = session.lock_login().await;
+        let api = login_guard.lock_api().await;
         if !session.needs_login_on(self.egress.epoch()) {
             return Ok(());
         }
         telemetry::relogin(self.region, ReloginTrigger::FirstUse);
-        self.login_locked(session).await.map(|_| ()).map_err(|e| {
+        self.login_locked(&api).await.map(|_| ()).map_err(|e| {
             error!(
                 "{} Login before first use failed: {}",
                 self.region.as_str().to_uppercase(),
@@ -991,11 +991,11 @@ impl SekaiClient {
             }
             if session.needs_login_on(self.egress.epoch()) {
                 telemetry::relogin(self.region, ReloginTrigger::FirstUse);
-                match self.login_locked(session).await {
+                match self.login_locked(&guard).await {
                     Ok(_) => {}
                     Err(AppError::UpgradeRequired) if !self.egress.is_gated() => {
                         self.refresh_version().await?;
-                        let login = self.login_locked(session).await?;
+                        let login = self.login_locked(&guard).await?;
                         self.update_version_headers_from_login(&login);
                     }
                     Err(error) => return Err(error),
@@ -1088,10 +1088,7 @@ impl SekaiClient {
 
     /// Take the account's api lock for a game call, recording the wait and
     /// the queue in front of it.
-    async fn lock_api_timed<'a>(
-        &self,
-        session: &'a AccountSession,
-    ) -> tokio::sync::MutexGuard<'a, ()> {
+    async fn lock_api_timed<'a>(&self, session: &'a AccountSession) -> ApiGuard<'a> {
         let wait = telemetry::LockWait::start(self.region);
         let guard = session.lock_api().await;
         wait.acquired();
@@ -1207,28 +1204,28 @@ impl SekaiClient {
     /// through standby routes, and the region moves to the first one that
     /// accepts it; if none does, the gate closes.
     pub async fn login(&self, session: &AccountSession) -> Result<LoginResponse, AppError> {
-        let _guard = session.lock_api().await;
-        self.login_locked(session).await
+        let api = session.lock_api().await;
+        self.login_locked(&api).await
     }
 
-    /// Run login while the caller holds the account's API lock.
-    pub(crate) async fn login_locked(
-        &self,
-        session: &AccountSession,
-    ) -> Result<LoginResponse, AppError> {
+    /// A serving login of the account whose api lock `api` holds (see
+    /// [`Self::login`]). Private: outside the client, log in with
+    /// [`Self::login`] (serving) or [`Self::probe_login`] (version check).
+    async fn login_locked(&self, api: &ApiGuard<'_>) -> Result<LoginResponse, AppError> {
+        let session = api.session();
         if let Err(gated) = self.egress.check_gate() {
             telemetry::login_gate_rejection(self.region);
             return Err(gated);
         }
         let (epoch, route) = self.egress.active_route();
-        let mut result = match self.login_via(session, route, None).await {
+        let mut result = match self.login_via(api, route, None).await {
             Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
-                self.retry_provider_login(session, route, error).await
+                self.retry_provider_login(api, route, error).await
             }
             result => result,
         };
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
-            result = self.login_via(session, route, None).await;
+            result = self.login_via(api, route, None).await;
         }
         let error = match result {
             Ok(login) => {
@@ -1264,7 +1261,7 @@ impl SekaiClient {
             }
             return Err(error);
         };
-        match self.probe_standbys(session, evaluation, &error).await {
+        match self.probe_standbys(api, evaluation, &error).await {
             Ok(login) => Ok(login),
             Err(evaluation) => {
                 if ambiguous_provider_rejection {
@@ -1286,9 +1283,8 @@ impl SekaiClient {
         }
     }
 
-    /// A version-check login (the producer's every-minute check, or
-    /// `/internal/login-probe` on behalf of a remote producer), with the
-    /// caller holding the account's API lock.
+    /// One version-check login attempt of the account whose api lock `api`
+    /// holds (see [`Self::probe_login`]).
     ///
     /// It logs in like [`Self::login_locked`] (same route, cookie and
     /// provider recovery) but stays out of the serving route's verdicts: a
@@ -1304,23 +1300,21 @@ impl SekaiClient {
     /// Provider account the game rejects ambiguously (403/500) after its
     /// credential re-read is deferred like on a serving login. The outcome
     /// is logged and counted in `haruki_sekai_version_probe_logins_total`.
-    pub(crate) async fn probe_login_locked(
-        &self,
-        session: &AccountSession,
-    ) -> Result<LoginResponse, AppError> {
+    async fn probe_login_locked(&self, api: &ApiGuard<'_>) -> Result<LoginResponse, AppError> {
+        let session = api.session();
         if let Err(gated) = self.egress.check_gate() {
             telemetry::version_probe_login(self.region, "gated");
             return Err(gated);
         }
         let (epoch, route) = self.egress.active_route();
-        let mut result = match self.login_via(session, route, None).await {
+        let mut result = match self.login_via(api, route, None).await {
             Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
-                self.retry_provider_login(session, route, error).await
+                self.retry_provider_login(api, route, error).await
             }
             result => result,
         };
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
-            result = self.login_via(session, route, None).await;
+            result = self.login_via(api, route, None).await;
         }
         match &result {
             Ok(_) => {
@@ -1349,22 +1343,64 @@ impl SekaiClient {
         result
     }
 
+    /// The version check: log `session` in without letting the outcome judge
+    /// the serving egress route, and return the version metadata the game
+    /// reports. The one entry point for the producer's every-minute check
+    /// and `/internal/login-probe`; never build this from [`Self::login`].
+    ///
+    /// The account's api lock is held for the whole check (logins and the
+    /// metadata read rotate its one-time token, so racing a serving call on
+    /// the same account would spoil that call's token). Each login is a
+    /// version-check login (see `probe_login_locked`): a failure is
+    /// counted in `haruki_sekai_version_probe_logins_total` but never enters
+    /// the failure streak, probes no standby and never closes the login gate.
+    ///
+    /// A login refused with 426 recovers like a game call's 426 does, minus
+    /// what would let a probe judge the route: the version file is re-read,
+    /// the account logs in once more, and a successful relogin's data/asset
+    /// versions are adopted into the headers (`adopt_login_versions`), so the
+    /// serving calls that follow do not each run into the same 426. Nothing
+    /// here counts toward futility (a probe makes no game call that a relogin
+    /// could fail to cure), and a relogin refused with 426 again fails the
+    /// check at once instead of waiting for an app update: the next check
+    /// comes within a minute.
+    pub async fn probe_login(&self, session: &AccountSession) -> Result<LoginResponse, AppError> {
+        let api = session.lock_api().await;
+        let login = match self.probe_login_locked(&api).await {
+            Err(AppError::UpgradeRequired) => {
+                warn!(
+                    "{} Server upgrade required during the version-check login, refreshing version...",
+                    self.region.as_str().to_uppercase()
+                );
+                self.refresh_version().await?;
+                let login = self.probe_login_locked(&api).await?;
+                if self.login_carries_versions(&login) {
+                    self.update_version_headers_from_login(&login);
+                }
+                // An incomplete Nuverse login: the metadata read below moves
+                // the headers.
+                login
+            }
+            result => result?,
+        };
+        self.resolve_login_version_metadata(&api, login).await
+    }
+
     /// Log `session` in through each standby route of `evaluation`. The first
     /// one that accepts the login becomes the active route; otherwise the
     /// evaluation is handed back for the caller's verdict.
     async fn probe_standbys<'a>(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
         evaluation: Evaluation<'a>,
         cause: &AppError,
     ) -> Result<LoginResponse, Evaluation<'a>> {
+        let session = api.session();
         let region = self.region.as_str().to_uppercase();
         let from = self.egress.active_name().to_string();
         let mut found = None;
         for (index, route) in evaluation.standbys() {
-            let probe = self
-                .login_via(session, route, Some(EGRESS_PROBE_TIMEOUT))
-                .await;
+            let probe = self.login_via(api, route, Some(EGRESS_PROBE_TIMEOUT)).await;
             telemetry::egress_probe(self.region, &route.name, "standby", probe.is_ok());
             match probe {
                 Ok(login) => {
@@ -1410,9 +1446,9 @@ impl SekaiClient {
         if evaluation.standbys().is_empty() {
             return;
         }
-        let _login_guard = session.lock_login().await;
-        let _api_guard = session.lock_api().await;
-        if let Err(evaluation) = self.probe_standbys(session, evaluation, error).await {
+        let login_guard = session.lock_login().await;
+        let api = login_guard.lock_api().await;
+        if let Err(evaluation) = self.probe_standbys(&api, evaluation, error).await {
             evaluation.rest();
         }
     }
@@ -1438,10 +1474,10 @@ impl SekaiClient {
         // The probe rotates the session token, so keep serving calls off this
         // account until it is done. Lock order is login, then api, everywhere
         // both are held.
-        let _login_guard = session.lock_login().await;
-        let _api_guard = session.lock_api().await;
+        let login_guard = session.lock_login().await;
+        let api = login_guard.lock_api().await;
         let probe = self
-            .login_via(&session, &primary, Some(EGRESS_PROBE_TIMEOUT))
+            .login_via(&api, &primary, Some(EGRESS_PROBE_TIMEOUT))
             .await;
         telemetry::egress_probe(self.region, &primary.name, "failback", probe.is_ok());
         match probe {
@@ -1475,13 +1511,14 @@ impl SekaiClient {
     /// One login attempt through `route`, with no gate and no failover.
     async fn login_via(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
         route: &EgressRoute,
         timeout: Option<Duration>,
     ) -> Result<LoginResponse, AppError> {
+        let session = api.session();
         let Some(account) = session.provider() else {
             return self
-                .send_login(session, route, timeout, &session.dump_account()?, None)
+                .send_login(api, route, timeout, &session.dump_account()?, None)
                 .await;
         };
         let credential = {
@@ -1492,16 +1529,17 @@ impl SekaiClient {
                 .cloned()
                 .ok_or(AppError::NoAccountError)?
         };
-        self.login_with_provider_credential(session, route, timeout, &credential)
+        self.login_with_provider_credential(api, route, timeout, &credential)
             .await
     }
 
     async fn retry_provider_login(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
         route: &EgressRoute,
         original: AppError,
     ) -> Result<LoginResponse, AppError> {
+        let session = api.session();
         let (Some(provider), Some(account)) = (&self.account_provider, session.provider()) else {
             return Err(original);
         };
@@ -1533,7 +1571,7 @@ impl SekaiClient {
             current
         };
         telemetry::relogin(self.region, ReloginTrigger::Provider);
-        self.login_with_provider_credential(session, route, None, &replacement)
+        self.login_with_provider_credential(api, route, None, &replacement)
             .await
     }
 
@@ -1547,13 +1585,13 @@ impl SekaiClient {
 
     async fn login_with_provider_credential(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
         route: &EgressRoute,
         timeout: Option<Duration>,
         credential: &ProviderCredential,
     ) -> Result<LoginResponse, AppError> {
         self.send_login(
-            session,
+            api,
             route,
             timeout,
             &credential.account.dump()?,
@@ -1566,7 +1604,7 @@ impl SekaiClient {
     /// login rate an egress IP shows.
     async fn send_login(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
         route: &EgressRoute,
         timeout: Option<Duration>,
         payload: &[u8],
@@ -1574,7 +1612,7 @@ impl SekaiClient {
     ) -> Result<LoginResponse, AppError> {
         telemetry::login_attempt(self.region);
         let result = self
-            .send_login_request(session, route, timeout, payload, device_id)
+            .send_login_request(api, route, timeout, payload, device_id)
             .await;
         telemetry::login_result(self.region, &result.as_ref().map(|_| ()));
         result
@@ -1585,12 +1623,13 @@ impl SekaiClient {
     /// login takes its token from the response below.
     async fn send_login_request(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
         route: &EgressRoute,
         timeout: Option<Duration>,
         payload: &[u8],
         device_id: Option<&str>,
     ) -> Result<LoginResponse, AppError> {
+        let session = api.session();
         let encrypted = Bytes::from(self.cryptor.pack_bytes(payload)?);
         let transport = self.transport();
         let (url, method) = if self.region.is_cp_server() {
@@ -1660,9 +1699,13 @@ impl SekaiClient {
         Ok(login_resp)
     }
 
-    pub async fn resolve_login_version_metadata(
+    /// The version metadata of a version-check login: the login itself when
+    /// it carries it (CP, or a Nuverse login with data, asset and CDN
+    /// versions), otherwise the Nuverse login metadata endpoint (which also
+    /// moves the data/asset headers).
+    async fn resolve_login_version_metadata(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
         login: LoginResponse,
     ) -> Result<LoginResponse, AppError> {
         if self.region.is_cp_server()
@@ -1672,17 +1715,19 @@ impl SekaiClient {
         {
             return Ok(login);
         }
-        self.fetch_nuverse_version_metadata(session).await
+        self.fetch_nuverse_version_metadata(api).await
     }
 
     /// Fetch the Nuverse login metadata used by the master updater. CN/TW 6.4 moved
     /// data/asset/CDN versions out of the access-token response and into this
     /// endpoint. This is a metadata probe, not an additional authentication
-    /// step, so normal account login and game API calls do not use it.
-    pub async fn fetch_nuverse_version_metadata(
+    /// step, so normal account login and game API calls do not use it. It
+    /// spends the session's one-time token like any call, hence the api lock.
+    async fn fetch_nuverse_version_metadata(
         &self,
-        session: &AccountSession,
+        api: &ApiGuard<'_>,
     ) -> Result<LoginResponse, AppError> {
+        let session = api.session();
         if self.region.is_cp_server() {
             return Err(AppError::InvalidServerRegion(
                 self.region.as_str().to_string(),
@@ -2623,9 +2668,9 @@ mod tests {
         let session = client.get_session().unwrap();
         let reads = provider.reads.lock().len();
         {
-            let _api = session.lock_api().await;
+            let api = session.lock_api().await;
             assert!(matches!(
-                client.probe_login_locked(&session).await,
+                client.probe_login_locked(&api).await,
                 Err(AppError::InvalidHttpStatus(403))
             ));
         }
@@ -2639,8 +2684,8 @@ mod tests {
             Err(AppError::NoAccountError)
         ));
         {
-            let _api = session.lock_api().await;
-            assert!(client.probe_login_locked(&session).await.is_err());
+            let api = session.lock_api().await;
+            assert!(client.probe_login_locked(&api).await.is_err());
         }
         assert_eq!(game.logins.lock().len(), 1, "no second login within 60 s");
         assert_eq!(provider.reads.lock().len(), reads + 1);
@@ -2712,12 +2757,12 @@ mod tests {
         assert_eq!(standby.logins.lock().len(), 1);
         assert_eq!(session.get_session_token().as_deref(), Some("game-session"));
 
-        let _guard = session.lock_api().await;
+        let api = session.lock_api().await;
         let primary_route = EgressRoute {
             name: "primary".into(),
             client: primary_http.clone(),
         };
-        let probe = client.login_via(&session, &primary_route, None).await;
+        let probe = client.login_via(&api, &primary_route, None).await;
         assert!(matches!(probe, Err(AppError::InvalidHttpStatus(403))));
         assert_eq!(session.get_session_token().as_deref(), Some("game-session"));
         assert!(!session.needs_login_on(client.egress.epoch()));
@@ -2781,10 +2826,10 @@ mod tests {
             .unwrap();
         assert_eq!((profile, status), (json!({"profile": true}), 200));
         let session = client.get_session().unwrap();
-        let _guard = session.lock_api().await;
-        let login = client.login_locked(&session).await.unwrap();
+        let api = session.lock_api().await;
+        let login = client.login_locked(&api).await.unwrap();
         let metadata = client
-            .resolve_login_version_metadata(&session, login)
+            .resolve_login_version_metadata(&api, login)
             .await
             .unwrap();
         assert_eq!(metadata.cdn_version, 5);
@@ -3649,8 +3694,8 @@ mod tests {
         primary.set_login_status(403);
         for _ in 0..4 {
             let session = client.get_session().unwrap();
-            let _api = session.lock_api().await;
-            assert!(client.probe_login_locked(&session).await.is_err());
+            let api = session.lock_api().await;
+            assert!(client.probe_login_locked(&api).await.is_err());
         }
         let status = client.egress.status();
         assert_eq!(status.active, "primary");
@@ -3673,8 +3718,8 @@ mod tests {
         assert_eq!(client.egress.active_name(), "standby");
         assert_eq!(standby.logins(), 1);
         let session = client.get_session().unwrap();
-        let _api = session.lock_api().await;
-        client.probe_login_locked(&session).await.unwrap();
+        let api = session.lock_api().await;
+        client.probe_login_locked(&api).await.unwrap();
         assert_eq!(
             standby.logins(),
             2,
@@ -3710,8 +3755,8 @@ mod tests {
         let logins = game.logins();
         let probe = || async {
             let session = client.get_session().unwrap();
-            let _api = session.lock_api().await;
-            client.probe_login_locked(&session).await
+            let api = session.lock_api().await;
+            client.probe_login_locked(&api).await
         };
 
         for _ in 0..3 {
@@ -3760,6 +3805,183 @@ mod tests {
         probe().await.unwrap();
         assert!(!client.egress.is_gated());
         client.get_game_api(PROFILE, None).await.unwrap();
+        game.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A game for the version check: logins answer with the queued
+    /// statuses (then 200) and, when they succeed, carry `login_versions`;
+    /// the Nuverse login metadata endpoint reports `meta-data` /
+    /// `meta-asset`; a game call is answered only when it carries the data
+    /// version `serving_version`, and refused with 426 otherwise.
+    struct VersionCheckGame {
+        url: String,
+        statuses: Arc<Mutex<std::collections::VecDeque<u16>>>,
+        logins: Arc<AtomicUsize>,
+        metadata_reads: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl VersionCheckGame {
+        fn logins(&self) -> usize {
+            self.logins.load(Ordering::SeqCst)
+        }
+
+        fn metadata_reads(&self) -> usize {
+            self.metadata_reads.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn spawn_version_check_game(
+        login_versions: serde_json::Value,
+        serving_version: &'static str,
+    ) -> VersionCheckGame {
+        let statuses = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let logins = Arc::new(AtomicUsize::new(0));
+        let metadata_reads = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let (statuses, logins, metadata_reads) =
+                (statuses.clone(), logins.clone(), metadata_reads.clone());
+            Router::new().fallback(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                    let path = uri.path().to_string();
+                    let response = if path.ends_with("/auth") {
+                        logins.fetch_add(1, Ordering::SeqCst);
+                        let status = statuses.lock().pop_front().unwrap_or(200);
+                        let mut body = login_versions.clone();
+                        body["sessionToken"] = json!("token");
+                        scripted(status, body)
+                    } else if path.ends_with("/login") {
+                        metadata_reads.fetch_add(1, Ordering::SeqCst);
+                        scripted(
+                            200,
+                            json!({"dataVersion": "meta-data", "assetVersion": "meta-asset", "cdnVersion": 7}),
+                        )
+                    } else if headers
+                        .get("x-data-version")
+                        .is_some_and(|value| value == serving_version)
+                    {
+                        scripted(200, json!({"result": "ok"}))
+                    } else {
+                        scripted(426, json!({}))
+                    };
+                    async move { response }
+                },
+            )
+        };
+        let (url, task) = spawn_app(app).await;
+        VersionCheckGame {
+            url,
+            statuses,
+            logins,
+            metadata_reads,
+            task,
+        }
+    }
+
+    // `probe_login` (the producer's check, `/internal/login-probe`) recovers
+    // a login refused with 426 inside the client: it re-reads the version
+    // file, logs in once more and adopts that login's data/asset versions,
+    // as a game call's 426 recovery does, so the serving calls that follow
+    // do not each run into the same 426 (they used to: the check left the
+    // headers alone). None of it judges the serving route: no futility, no
+    // standby probe, no gate; a relogin refused with 426 again fails the
+    // check at once instead of waiting for an app update.
+    #[tokio::test]
+    async fn the_version_check_recovers_a_426_without_judging_the_route() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let primary = spawn_version_check_game(
+            json!({"dataVersion": "d-new", "assetVersion": "a-new"}),
+            "d-new",
+        )
+        .await;
+        let standby = spawn_route(200, 200).await;
+        let (mut client, root) =
+            make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+        client.upgrade_retry_wait = Duration::from_secs(60);
+        write_accounts(&root, &["10", "11"]);
+        client.init().await.unwrap();
+        assert_eq!(primary.logins(), 2);
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "data");
+
+        primary.statuses.lock().push_back(426);
+        let session = client.get_session().unwrap();
+        let metadata = client.probe_login(&session).await.unwrap();
+        assert_eq!(
+            (
+                metadata.data_version.as_str(),
+                metadata.asset_version.as_str()
+            ),
+            ("d-new", "a-new")
+        );
+        assert_eq!(primary.logins(), 4, "the refused login and one more");
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "d-new");
+        assert_eq!(client.wire_header("X-Asset-Version").unwrap(), "a-new");
+        assert_eq!(primary.metadata_reads(), 0, "a CP login carries them");
+        for _ in 0..2 {
+            client.get_game_api(PROFILE, None).await.unwrap();
+        }
+        assert_eq!(primary.logins(), 4, "serving calls need no relogin");
+
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            primary.statuses.lock().extend([426, 426]);
+            let session = client.get_session().unwrap();
+            assert!(matches!(
+                client.probe_login(&session).await,
+                Err(AppError::UpgradeRequired)
+            ));
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "no wait");
+        assert_eq!(primary.logins(), 12, "two logins per check, no more");
+        let status = client.egress.status();
+        assert_eq!(status.active, "primary");
+        assert!(!status.gated, "version checks never close the gate");
+        assert_eq!(status.switches, 0);
+        assert_eq!(standby.logins(), 0, "and never probe a standby");
+        let en = ("region", "en");
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
+            9
+        );
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "ok")]),
+            1
+        );
+        assert_eq!(capture.counter(names::FUTILE_RECOVERIES, &[en]), 0);
+        assert_eq!(capture.counter(names::RELOGINS, &[en]), 0);
+        client.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!(primary.logins(), 12);
+        primary.task.abort();
+        standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A Nuverse relogin (6.4+) carries no versions: the check reads them
+    // from the login metadata endpoint, once, and that moves the headers.
+    #[tokio::test]
+    async fn the_version_check_reads_nuverse_versions_once_after_a_426() {
+        let game = spawn_version_check_game(json!({}), "meta-data").await;
+        let (client, root) = make_client(ServerRegion::Tw, &game.url).await;
+        client.refresh_version().await.unwrap();
+        let account = session(ServerRegion::Tw, "12");
+        client.sessions.write().push(account.clone());
+
+        game.statuses.lock().push_back(426);
+        let metadata = client.probe_login(&account).await.unwrap();
+        assert_eq!(metadata.data_version, "meta-data");
+        assert_eq!(metadata.cdn_version, 7);
+        assert_eq!((game.logins(), game.metadata_reads()), (2, 1));
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "meta-data");
+        assert_eq!(client.wire_header("X-Asset-Version").unwrap(), "meta-asset");
+        client.get_game_api(PROFILE, None).await.unwrap();
+        assert_eq!(game.logins(), 2, "the call needs no relogin");
+
+        // Without a 426 the check is one login and one metadata read.
+        client.probe_login(&account).await.unwrap();
+        assert_eq!((game.logins(), game.metadata_reads()), (3, 2));
+        assert!(!client.egress.is_gated());
         game.task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4175,7 +4397,10 @@ mod tests {
         // What `login` does, with the switch landing between the request and
         // the bookkeeping: the session is stamped with the route it used.
         let (epoch, route) = client.egress.active_route();
-        client.login_via(&account, route, None).await.unwrap();
+        client
+            .login_via(&account.lock_api().await, route, None)
+            .await
+            .unwrap();
         client.switch_egress("standby", None).unwrap();
         account.set_session_token(Some("minted-on-primary".to_string()));
         account.mark_logged_in(epoch);
@@ -4411,7 +4636,7 @@ mod tests {
             account.set_session_token(Some("auth-token".into()));
             let login = serde_json::from_value(json!({"sessionToken": "auth-token"})).unwrap();
             let result = client
-                .resolve_login_version_metadata(&account, login)
+                .resolve_login_version_metadata(&account.lock_api().await, login)
                 .await
                 .unwrap();
             assert_eq!(result.cdn_version, 274);
@@ -4433,7 +4658,7 @@ mod tests {
             }))
             .unwrap();
             let result = client
-                .resolve_login_version_metadata(&account, login)
+                .resolve_login_version_metadata(&account.lock_api().await, login)
                 .await
                 .unwrap();
             assert_eq!(result.data_version, "old-data");
@@ -4470,7 +4695,7 @@ mod tests {
             assert_eq!(login.data_version, "d9");
             if !region.is_cp_server() {
                 client
-                    .fetch_nuverse_version_metadata(&account)
+                    .fetch_nuverse_version_metadata(&account.lock_api().await)
                     .await
                     .unwrap();
             }
@@ -4524,7 +4749,7 @@ mod tests {
         let cn_session = session(ServerRegion::Cn, "12");
         cn.login(&cn_session).await.unwrap();
         let metadata = cn
-            .fetch_nuverse_version_metadata(&cn_session)
+            .fetch_nuverse_version_metadata(&cn_session.lock_api().await)
             .await
             .unwrap();
         assert_eq!(metadata.data_version, "d2");
