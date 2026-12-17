@@ -29,9 +29,20 @@ while the main branch never prepared native release binaries.
 | CI / CI OK | Single required check | Same | — |
 | CI / Docker tags | — | After `CI OK`: moves `:main` to the digest the Docker job pushed (`docker-retag.yml`, no rebuild) | — |
 | Release | — | — | Gate (tag == `v` + Cargo version, waits for `CI OK`), build linux/macos/windows archives, re-tag `:sha-<sha>` as `:X.Y.Z`/`:X.Y`/`:latest`, publish the GitHub Release |
+| Release, pre-release tag (`v7.0.0-<commit>`, `v7.1.0-rc.1`) | — | — | Gate (version from the tag, waits for `CI OK`) + `Pre-release tag` job (tag == `v` + Cargo version, or `v` + Cargo version + `-` + the first 7+ characters of the tagged commit), archives, re-tag `:sha-<sha>` as `:<tag version>` only (no `:X.Y`, no `:latest`), publish a GitHub **pre-release** that is never marked latest |
 
 A manual `Release` dispatch is a dry run: gate + archives only, nothing is
-published. Asset names are unchanged (`haruki-sekai-api-<label>.tar.gz|zip`,
+published.
+
+A test build of a release is the pre-release tag `v<Cargo version>-<sha7>` on the
+very commit that later gets `v<Cargo version>`: both promote the same `:sha-<sha>`
+image, so the formal release ships the bytes that were verified
+([release-7.0.0.md](release-7.0.0.md)). The shared `release-gate.yml` can only
+require tag == `v` + manifest version, so `release.yml` switches the gate to
+`version-source: none` for tags with a `-` and checks them in its own
+`Pre-release tag` job; formal tags and dry runs are unchanged. Docker
+(`latest: auto`, `docker/metadata-action` semver rules) and the GitHub Release
+(`prerelease` from the gate) already treat a version with a `-` as a pre-release. Asset names are unchanged (`haruki-sekai-api-<label>.tar.gz|zip`,
 flat layout, plus `SHA256SUMS-<tag>.txt`). Main images carry
 `org.opencontainers.image.version=main-<sha7>`; promoted release tags reuse
 that image unchanged. `:main` lags the `:sha-*` tags until `CI OK` passes, so it

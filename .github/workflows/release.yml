@@ -19,6 +19,49 @@ jobs:
       contents: read
       checks: read
     uses: seiunx-dev/ci-templates/.github/workflows/release-gate.yml@v1
+    with:
+      # A test-build tag v<Cargo version>-<commit> (docs/release-7.0.0.md) cannot equal the
+      # Cargo version, which the template requires of every tag. For a pre-release tag push
+      # (one with a '-') the gate takes the version from the tag (source `none`; it still waits
+      # for CI OK) and the `prerelease-tag` job below checks the tag against Cargo.toml
+      # instead. Formal tags and dry runs keep the template's Cargo check.
+      version-source: ${{ (github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-')) && 'none' || 'cargo' }}
+
+  # Custom job: release-gate.yml can only require tag == v<manifest version>. A pre-release tag
+  # must be either that (a Cargo version that carries the pre-release, e.g. 7.1.0-rc.1, as
+  # before) or v<Cargo version>-<the first 7+ characters of the tagged commit>, so the test
+  # build and the formal release of the same commit promote the same :sha-<sha> image.
+  # Passes at once for every other run.
+  prerelease-tag:
+    name: Pre-release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-')
+        with:
+          persist-credentials: false
+      - name: Check v<Cargo version>[-<commit>]
+        if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [ "$TAG" = "v${version}" ]; then
+            echo "pre-release $TAG of Cargo version $version"
+            exit 0
+          fi
+          id="${TAG#"v${version}-"}"
+          if [ "$id" = "$TAG" ] || [ "${#id}" -lt 7 ] || [[ "$GITHUB_SHA" != "$id"* ]]; then
+            echo "::error::a pre-release tag must be v${version} or v${version}-<first 7+ characters of the tagged commit>, e.g. v${version}-${GITHUB_SHA::7} (got $TAG)"
+            exit 1
+          fi
+          if [[ "$id" =~ ^0[0-9]*$ ]]; then
+            echo "::error::$id is not a valid semver pre-release identifier (all digits with a leading zero): tag with more characters of the commit, until one is a letter"
+            exit 1
+          fi
+          echo "test build $TAG of Cargo version $version at ${GITHUB_SHA::7}"
 
   binaries:
     name: Binaries
@@ -39,7 +82,7 @@ jobs:
 
   docker:
     name: Docker
-    needs: gate
+    needs: [gate, prerelease-tag]
     if: needs.gate.outputs.is-tag == 'true' # dry runs never push images
     permissions:
       contents: read
@@ -54,7 +97,7 @@ jobs:
 
   publish:
     name: GitHub Release
-    needs: [gate, binaries, docker]
+    needs: [gate, prerelease-tag, binaries, docker]
     if: needs.gate.outputs.is-tag == 'true'
     permissions:
       contents: write
