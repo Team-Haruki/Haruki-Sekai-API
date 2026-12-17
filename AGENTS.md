@@ -310,6 +310,12 @@ master splits, `/internal/game-stream`; mode `Raw`). Rules:
   relogin per request and error kind), and the gate-aware 426 branch (a relogin refused with
   426 waits `UPGRADE_RETRY_WAIT` (10 s) and logs in once more, unless the login gate is
   closed: then it fails at once)
+- A failed relogin (a recovery's, or the login before a session's first use) reports
+  `UnderMaintenance` when the game is in maintenance (`relogin_failure`), and otherwise the
+  class of the rejection it recovered from (`SessionError` / `UpgradeRequired`). Maintenance
+  is not a target fault: routers return it instead of falling back to a node that would be
+  in maintenance too. Never collapse it again, and never narrow the other relogin failures:
+  they must keep triggering the standby fallback
 
 ### Version Identity (`client/version_state.rs`)
 A region's version identity is the version file (`servers.<region>.version_path`), the state

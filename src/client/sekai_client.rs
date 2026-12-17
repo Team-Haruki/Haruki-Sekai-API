@@ -935,7 +935,7 @@ impl SekaiClient {
                 self.region.as_str().to_uppercase(),
                 e
             );
-            AppError::SessionError
+            recovery::relogin_failure(e, AppError::SessionError)
         })
     }
 
@@ -5027,6 +5027,60 @@ mod tests {
             ));
             assert!(started.elapsed() < Duration::from_secs(10));
             assert_eq!(game.logins(), 5, "gated: no login");
+            game.task.abort();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    // A relogin that runs into maintenance reports maintenance, not the
+    // rejection it was recovering from (it used to be `SessionError` /
+    // `UpgradeRequired`): routers return maintenance to the
+    // caller instead of failing over to a node (the standby) that would be
+    // in maintenance too. Every other relogin failure keeps the rejection's
+    // class (`SessionError` / `UpgradeRequired`), which routers fail over on.
+    #[tokio::test]
+    async fn a_relogin_into_maintenance_reports_maintenance_on_both_paths() {
+        for raw in [false, true] {
+            let game = spawn_route(200, 403).await;
+            let (client, root) = make_client(ServerRegion::En, &game.url).await;
+            write_accounts(&root, &["10"]);
+            client.reload_accounts().await.unwrap();
+
+            game.set_login_status(503);
+            for api_status in [403, 426] {
+                game.set_api_status(api_status);
+                assert!(
+                    matches!(
+                        call_path(&client, raw).await,
+                        Err(AppError::UnderMaintenance)
+                    ),
+                    "{api_status} raw={raw}"
+                );
+            }
+            assert!(!client.egress.is_gated(), "maintenance closes no gate");
+            // So does the login before a session's next use (a standby's
+            // first use, a session kept through a failed reload).
+            game.set_api_status(200);
+            client.get_session().unwrap().invalidate();
+            assert!(matches!(
+                call_path(&client, raw).await,
+                Err(AppError::UnderMaintenance)
+            ));
+            game.set_login_status(200);
+            assert_eq!(call_path(&client, raw).await.unwrap(), 200);
+
+            // A relogin refused for another reason keeps the failover class.
+            game.set_login_status(500);
+            game.set_api_status(403);
+            assert!(matches!(
+                call_path(&client, raw).await,
+                Err(AppError::SessionError)
+            ));
+            game.set_api_status(426);
+            assert!(matches!(
+                call_path(&client, raw).await,
+                Err(AppError::UpgradeRequired)
+            ));
             game.task.abort();
             std::fs::remove_dir_all(root).unwrap();
         }

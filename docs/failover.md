@@ -155,7 +155,11 @@ servers:
 - The standby stores the set in `synced-accounts.json` (owner-only), loads nothing else
   from that directory, and does not log in.
 - A call that reaches the standby goes to the master first. Only when the master cannot
-  serve it does the standby log an account in and serve the call itself. When the master
+  serve it does the standby log an account in and serve the call itself. "Cannot serve"
+  is a target fault: the master's sessions, accounts or route failed (a relogin that did
+  not work included, and a proxy's 502/504/429). Game maintenance is not: it is returned to
+  the caller, also when the master ran into it while logging in again, because the
+  standby would be in maintenance too. When the master
   is back, calls go to it again and its sessions log in again on their next use.
 - The standby serves only its own callers. For a region it receives, it refuses peers'
   `/internal/sekai-api`, `sekai-image`, `login-probe` and `game-stream` with a

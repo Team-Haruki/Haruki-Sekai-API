@@ -268,6 +268,19 @@ impl<'a, M: ResponseMode> RecoveryDriver<'a, M> {
     }
 }
 
+/// The error a recovery (or the login before a session's first use) whose
+/// login failed with `error` reports. Maintenance
+/// stays maintenance: it is the game's state, not this node's, so a router
+/// must not fail over on it (the next node would be in maintenance too).
+/// Everything else keeps the class of the rejection being recovered from
+/// (`fallback`), which routers treat as a target fault.
+pub(super) fn relogin_failure(error: AppError, fallback: AppError) -> AppError {
+    match error {
+        AppError::UnderMaintenance => AppError::UnderMaintenance,
+        _ => fallback,
+    }
+}
+
 impl SekaiClient {
     /// Read a game answer whole, classify it and decode an answer's body
     /// with `decode`. The decoded half of every response read (game calls,
@@ -348,7 +361,9 @@ impl SekaiClient {
 
     /// Recover from a 403 on a call sent with `sent`. Returns whether this
     /// call logged in; `false` means another request already replaced the
-    /// token the failed call used, so a plain retry is enough.
+    /// token the failed call used, so a plain retry is enough. A failed
+    /// relogin is a `SessionError`, or `UnderMaintenance` when the game is in
+    /// maintenance.
     pub(super) async fn recover_session(
         &self,
         session: &AccountSession,
@@ -370,7 +385,7 @@ impl SekaiClient {
                 self.region.as_str().to_uppercase(),
                 e
             );
-            AppError::SessionError
+            relogin_failure(e, AppError::SessionError)
         })
     }
 
@@ -395,7 +410,9 @@ impl SekaiClient {
     /// call logged in; `false` means the failed call went out with versions
     /// or a token that another request has replaced since, so a plain retry
     /// is enough. That keeps a data update to about one relogin per account
-    /// in flight instead of one per request.
+    /// in flight instead of one per request. A failed relogin is an
+    /// `UpgradeRequired`, or `UnderMaintenance` when the game is in
+    /// maintenance.
     pub(super) async fn recover_upgrade(
         &self,
         session: &AccountSession,
@@ -431,7 +448,7 @@ impl SekaiClient {
                     self.region.as_str().to_uppercase(),
                     e
                 );
-                return Err(AppError::UpgradeRequired);
+                return Err(relogin_failure(e, AppError::UpgradeRequired));
             }
         }
         Ok(true)
@@ -484,7 +501,7 @@ impl SekaiClient {
                     self.region.as_str().to_uppercase(),
                     e
                 );
-                Err(AppError::UpgradeRequired)
+                Err(relogin_failure(e, AppError::UpgradeRequired))
             }
         }
     }
@@ -542,6 +559,35 @@ mod tests {
                 expected,
                 "{status} {content_type}"
             );
+        }
+    }
+
+    #[test]
+    fn relogin_failures_keep_maintenance_and_nothing_else() {
+        assert!(matches!(
+            relogin_failure(AppError::UnderMaintenance, AppError::SessionError),
+            AppError::UnderMaintenance
+        ));
+        assert!(matches!(
+            relogin_failure(AppError::UnderMaintenance, AppError::UpgradeRequired),
+            AppError::UnderMaintenance
+        ));
+        for error in [
+            AppError::SessionError,
+            AppError::UpgradeRequired,
+            AppError::CookieExpired,
+            AppError::InvalidHttpStatus(500),
+            AppError::NetworkError("down".into()),
+            AppError::NoAccountError,
+        ] {
+            assert!(matches!(
+                relogin_failure(error.clone(), AppError::SessionError),
+                AppError::SessionError
+            ));
+            assert!(matches!(
+                relogin_failure(error, AppError::UpgradeRequired),
+                AppError::UpgradeRequired
+            ));
         }
     }
 }
