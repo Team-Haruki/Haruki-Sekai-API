@@ -119,7 +119,7 @@ database:
   dsn: "postgres://user:pass@host:port/database?sslmode=disable" # postgres://, sqlite:// or mysql://
   max_connections: 25
 
-master_database: # DEPRECATED in-sync ingest (removed in the next major version): use the master_ingest
+master_database: # DEPRECATED in-sync ingest (removed in 8.0.0): use the master_ingest
   # binary (`ingest` below; `source: local` without a registry). docs/deprecations.md#in-sync-ingest-and-run_ingest
   enabled: false # set to true to enable master data ingestion into PostgreSQL
   dsn: "postgres://haruki:sekai@localhost:5432/master_data"

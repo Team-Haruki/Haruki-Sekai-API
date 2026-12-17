@@ -10,8 +10,9 @@ WARN Deprecated: master_database.enabled: the in-sync master ingest is deprecate
 
 A deprecation is not a config problem: `strict_config: true` does not refuse to
 start because of one (`Config::deprecations`, `src/config/deprecations.rs`).
-**Every feature listed here is removed in the next major version (7.0.0).**
-Migrate before upgrading to it.
+**Every feature listed here is deprecated since 7.0.0 and removed in the next
+major version, 8.0.0.** Migrate before upgrading to it. (The warning says "the
+next major version": from 7.x that is 8.0.0.)
 
 | Feature | Switched on by | Warned by | Replacement |
 |---|---|---|---|
@@ -49,7 +50,7 @@ column.
 
 **Limit.** `master_ingest` targets must be **PostgreSQL**. If you ingest into
 MySQL or SQLite with `master_database`, there is no drop-in replacement yet:
-please open an issue before the next major version.
+please open an issue before 8.0.0.
 
 ### With a registry
 
@@ -220,12 +221,13 @@ registry's `registry.token`) so it pulls each new version at once.
 
 ## Release-notes draft
 
-To be adapted into the release that ships the warnings (English is the
-release-notes language; the Chinese text is for the announcement channel).
+The deprecation part of the 7.0.0 release notes, which ship the warnings
+([release-7.0.0.md](release-7.0.0.md) has the whole release; English is the
+release-notes language, the Chinese text is for the announcement channel).
 
 ### English
 
-**Deprecated (removed in the next major version)**
+**Deprecated (removed in 8.0.0)**
 
 - The in-sync master ingest (`master_database.enabled`) and the `run_ingest`
   binary: use `master_ingest`. It can now read a node's master directories
@@ -262,7 +264,7 @@ them.
 
 ### 中文
 
-**弃用（下一个大版本删除）**
+**弃用（8.0.0 删除）**
 
 - in-sync master 入库（`master_database.enabled`）和 `run_ingest` 程序：请改用
   `master_ingest`。它现在可以直接读取本节点的 master 目录（`ingest.source: local`），

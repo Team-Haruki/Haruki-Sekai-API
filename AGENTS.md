@@ -318,8 +318,12 @@ docs/
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
   deprecations.md          – Deprecated features (in-sync ingest, run_ingest, registry file
-                             state and fs blobs, API-node git push): why, how to migrate,
-                             release-notes draft (English and Chinese)
+                             state and fs blobs, API-node git push; removed in 8.0.0): why,
+                             how to migrate, their release notes (English and Chinese)
+  release-7.0.0.md         – The 7.0.0 release (Chinese + English): changes per area, every
+                             intentional behaviour change, upgrade guide, the test build
+                             v7.0.0-<sha> then 7.0.0, rollout order, validation, rollback,
+                             known limitations
   schema.md                – The single schema source: generator, overrides, naming rules,
                              the DDL, ENGINE_VERSION / mapping hash, Haruki-Cloud coordination
   migrations/              – DDL for ingest targets that run with `create_tables: false`:
@@ -995,7 +999,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
 
 ### Deprecations (`config/deprecations.rs`, `docs/deprecations.md`)
 Paths no production node uses are deprecated for one major version, then removed; never delete
-one before that (external users build against the lib and run the binaries). Deprecated now: the
+one before that (external users run the binaries with these settings). The current ones are
+deprecated since 7.0.0 and removed in 8.0.0. Deprecated now: the
 in-sync ingest (`master_database.enabled`, API and registry), `run_ingest`, registry file state
 (`state_dsn` empty) and the fs blob store, git push on an API node whose region runs a master
 producer or the syncer.
@@ -1044,6 +1049,16 @@ Rules:
 - Every table has a `server_region` column for multi-region data
 
 ## Coding Standards
+
+### Compatibility
+- Guaranteed across a major version: the HTTP contracts (public `/api`, `/image`, `/health`
+  incl. `degraded`, error bodies, `x-haruki-sekai-token` semantics, `/internal` envelopes,
+  registry `/v1`), master output bytes, DB names, and config (existing YAML keeps parsing with
+  the same meaning; new keys are optional). An intentional change to any of them is listed in
+  the commit body and the release document (`docs/release-7.0.0.md` for 7.0.0)
+- Not guaranteed: the Rust library API of `haruki_sekai_api` and the `crates/` (since 7.0.0).
+  Change or remove public items as the design needs; no `#[deprecated]` shims. Deprecations
+  are for features and settings (see "Deprecations")
 
 ### Language & Framework
 - Rust 2021 edition, async with Tokio
