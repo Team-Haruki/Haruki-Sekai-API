@@ -395,6 +395,9 @@
       `:7.0`，也**不会**更新 `:latest`。
    5. 发布 GitHub **pre-release**，不会被标记为 latest。
 4. 按第 7 节部署 `:7.0.0-<sha7>` 并验证。它和 `:sha-<sha7>` 是同一个 digest。
+   程序自己报告的版本是 `7.0.0`（`/health` 的 `version`、`haruki_sekai_build_info`），
+   测试版要靠镜像 tag 或 digest 区分（镜像 label `org.opencontainers.image.version` 为
+   `main-<sha7>`）。
 5. 验证通过后，在**同一个提交**上打 `v7.0.0`，`:7.0.0`、`:7.0`、`:latest` 都会指向
    同一个 digest，然后发布正式 GitHub Release。
    - 各节点把 compose 里的 tag 改成 `:7.0.0` 即可。digest 相同，可以留到下次计划内重启
@@ -686,7 +689,8 @@ build until every region has gone through a master data update.
 
 The test build is the pre-release tag `v7.0.0-<sha7>` on the main commit that `CI OK`
 passed. It publishes only the image tag `:7.0.0-<sha7>` (no `:7.0`, no `:latest`) and a
-GitHub pre-release. Once it is verified, tag `v7.0.0` on the same commit: the same image
+GitHub pre-release. Its binaries report version `7.0.0`; tell the test build apart by the
+image tag or digest. Once it is verified, tag `v7.0.0` on the same commit: the same image
 digest becomes `:7.0.0`, `:7.0` and `:latest`.
 
 ### Known limitations
