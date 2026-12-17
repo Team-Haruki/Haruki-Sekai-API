@@ -13,8 +13,11 @@
 //! later run would bring a wrongly deleted table back. Hence the layers:
 //! a built-in plus configured protect list, a minimum produced ratio, an
 //! absolute cap per run, and (producer) a table must be missing from two
-//! consecutive complete dumps. The syncer mirrors its owner, which already
-//! applied the two-dump rule, but still honours the protect list and guards.
+//! consecutive complete dumps of different versions: the pending set records
+//! the version it was taken at, so a re-dump of the same version (an ingest
+//! retry, a version save that failed) is not the second dump. The syncer
+//! mirrors its owner, which already applied the two-dump rule, but still
+//! honours the protect list and guards.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -127,18 +130,50 @@ pub enum PruneOutcome {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PendingFile {
     missing: BTreeSet<String>,
+    /// The dump `missing` was taken from (see [`prune_stale_master_files_of`]).
+    /// Absent in files written before it was recorded, and for a dump of no
+    /// known version: such a set counts as another version's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dump: Option<String>,
 }
 
 /// Delete stale `*.json` regular files directly in `master_dir` (those not in
 /// `produced`, bare file names such as `cards.json`), subject to `policy`.
 /// Never touches dot-files (in-flight temp files), non-JSON files,
 /// directories or symlinks. Blocking; call it from the blocking pool.
+///
+/// The dump's version is not known here: with the two-dump rule every call
+/// counts as a new dump ([`prune_stale_master_files_of`] takes the version).
 pub fn prune_stale_master_files(
     master_dir: &Path,
     version_path: &str,
     produced: &HashSet<String>,
     policy: &PrunePolicy,
     region_upper: &str,
+) -> Result<PruneOutcome, AppError> {
+    prune_stale_master_files_of(
+        master_dir,
+        version_path,
+        produced,
+        policy,
+        region_upper,
+        None,
+    )
+}
+
+/// [`prune_stale_master_files`] for a dump of version `dump` (any string
+/// that identifies the dumped data, such as its data and CDN version). With
+/// the two-dump rule (`policy.pending_path`), a dump of the version the
+/// pending set was recorded at is not a second dump: nothing becomes due,
+/// and the pending set becomes what this dump misses. A table is deleted
+/// only when complete dumps of two different versions in a row miss it.
+pub fn prune_stale_master_files_of(
+    master_dir: &Path,
+    version_path: &str,
+    produced: &HashSet<String>,
+    policy: &PrunePolicy,
+    region_upper: &str,
+    dump: Option<&str>,
 ) -> Result<PruneOutcome, AppError> {
     if !policy.enabled {
         return Ok(PruneOutcome::Disabled);
@@ -206,9 +241,23 @@ pub fn prune_stale_master_files(
     let (due, pending): (Vec<String>, Vec<String>) = match &policy.pending_path {
         Some(path) => {
             let previous = load_pending(path, region_upper);
-            candidates
-                .into_iter()
-                .partition(|name| previous.missing.contains(name))
+            if dump.is_some() && previous.dump.as_deref() == dump {
+                // Another dump of the version the pending set was taken from:
+                // it says nothing new about upstream, so nothing is due.
+                if !candidates.is_empty() {
+                    info!(
+                        "{} Re-dump of version {}: master files it misses stay pending: {}",
+                        region_upper,
+                        dump.unwrap_or_default(),
+                        candidates.join(", ")
+                    );
+                }
+                (Vec::new(), candidates)
+            } else {
+                candidates
+                    .into_iter()
+                    .partition(|name| previous.missing.contains(name))
+            }
         }
         None => (candidates, Vec::new()),
     };
@@ -224,7 +273,7 @@ kept: {}",
         );
         // Everything due stays pending so a raised cap acts on the next dump.
         if let Some(path) = &policy.pending_path {
-            store_pending(path, due.iter().chain(pending.iter()))?;
+            store_pending(path, due.iter().chain(pending.iter()), dump)?;
         }
         return Ok(PruneOutcome::OverCap {
             due: due.len(),
@@ -259,7 +308,7 @@ too: {}",
                 pending.join(", ")
             );
         }
-        store_pending(path, pending.iter())?;
+        store_pending(path, pending.iter(), dump)?;
     }
     Ok(PruneOutcome::Pruned { deleted, pending })
 }
@@ -281,9 +330,14 @@ fn load_pending(path: &Path, region_upper: &str) -> PendingFile {
     }
 }
 
-fn store_pending<'a>(path: &Path, names: impl Iterator<Item = &'a String>) -> Result<(), AppError> {
+fn store_pending<'a>(
+    path: &Path,
+    names: impl Iterator<Item = &'a String>,
+    dump: Option<&str>,
+) -> Result<(), AppError> {
     let file = PendingFile {
         missing: names.cloned().collect(),
+        dump: dump.map(str::to_string),
     };
     if file.missing.is_empty() && !path.exists() {
         return Ok(());
@@ -409,6 +463,61 @@ mod tests {
             pruned(&[], &["flaky.json"])
         );
         assert!(master.join("flaky.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Report §3.5: a second dump of the same version (an ingest retry, a
+    /// version save that failed and is retried) is not a second dump, so it
+    /// never completes the two-dump rule; the next version does.
+    #[test]
+    fn a_re_dump_of_the_same_version_is_not_a_second_dump() {
+        let root = temp_dir();
+        let master = root.join("master");
+        std::fs::create_dir_all(&master).unwrap();
+        fill(&master, &ABCD);
+        fill(&master, &["gone.json", "back.json"]);
+        let pending_path = root.join("pending.json");
+        let policy = PrunePolicy {
+            min_ratio: 0.5,
+            pending_path: Some(pending_path.clone()),
+            ..PrunePolicy::default()
+        };
+        let dump = names(&ABCD);
+        let prune = |produced: &HashSet<String>, version: Option<&str>| {
+            prune_stale_master_files_of(&master, "", produced, &policy, "T", version).unwrap()
+        };
+        assert_eq!(
+            prune(&dump, Some("v1/1")),
+            pruned(&[], &["back.json", "gone.json"])
+        );
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pending_path).unwrap()).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({"missing": ["back.json", "gone.json"], "dump": "v1/1"})
+        );
+        // The same version again: nothing is due, whatever it misses.
+        assert_eq!(
+            prune(&dump, Some("v1/1")),
+            pruned(&[], &["back.json", "gone.json"])
+        );
+        assert!(master.join("gone.json").exists());
+        // A re-dump that has a table after all takes it off the pending set.
+        let mut with_back = dump.clone();
+        with_back.insert("back.json".to_string());
+        assert_eq!(prune(&with_back, Some("v1/1")), pruned(&[], &["gone.json"]));
+        // The next version misses gone.json too: deleted.
+        assert_eq!(prune(&with_back, Some("v2/1")), pruned(&["gone.json"], &[]));
+        assert!(!master.join("gone.json").exists());
+        assert!(master.join("back.json").exists());
+
+        // A set written without a version (an older release, or a dump of
+        // no known version) counts as another version's: the old rule.
+        std::fs::write(&pending_path, r#"{"missing":["back.json"]}"#).unwrap();
+        assert_eq!(prune(&dump, Some("v2/1")), pruned(&["back.json"], &[]));
+        fill(&master, &["back.json"]);
+        assert_eq!(prune(&dump, None), pruned(&[], &["back.json"]));
+        assert_eq!(prune(&dump, None), pruned(&["back.json"], &[]));
         std::fs::remove_dir_all(root).unwrap();
     }
 
