@@ -1166,6 +1166,8 @@ async fn a_nuverse_master_restores_with_the_bundle_of_its_own_data_version() {
     let things: serde_json::Value =
         sonic_rs::from_slice(&std::fs::read(root.join("master/things.json")).unwrap()).unwrap();
     assert_eq!(things, serde_json::json!([{"new": 1}]));
+    // The region's own choice follows the version it sends, not the producer.
+    assert_eq!(restored_field(&client.context().schema().unwrap()), "old");
     server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -49,7 +49,7 @@ impl SekaiClient {
             .run(method, path, body, params)
             .await?;
         if restore && self.protocol().uses_schema_bundle() {
-            let schema = self.ctx.schema_for(None).await;
+            let schema = self.ctx.schema_for_api().await;
             json_value = self
                 .protocol()
                 .restore_api(schema.as_deref(), path, json_value)?;

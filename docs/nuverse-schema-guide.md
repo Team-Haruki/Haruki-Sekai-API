@@ -2,7 +2,7 @@
 
 Haruki Sekai API restores Nuverse compact msgpack payloads with committed schema assets.
 
-Versioned asset sets live in `Data/structures/6.0.0/` and `Data/structures/6.4.0/`. Each contains the runtime bundle, both AVSC files, and a SHA-256 manifest (`manifest.json`: `gameVersion`, `sourceRegion`, `provenance`, `sha256` per file). The root-level files remain unchanged as legacy 6.0.0 compatibility copies (no manifest). The 6.4.0 set comes from CN iOS metadata and is used by TW, KR and CN.
+Versioned asset sets live in `Data/structures/6.0.0/` and `Data/structures/6.4.0/`. Each contains the runtime bundle, both AVSC files, and a SHA-256 manifest (`manifest.json`: `gameVersion`, `sourceRegion`, `provenance`, `sha256` per file). The root-level files remain unchanged as legacy 6.0.0 compatibility copies (no manifest; the runtime recognises the bundle as 6.0.0 by its digest). The 6.4.0 set comes from CN iOS metadata and is used by TW, KR and CN.
 
 Runtime files live in [`Data/structures`](../Data/structures):
 
@@ -20,10 +20,13 @@ Runtime files live in [`Data/structures`](../Data/structures):
 nuverse_schema_bundle_path: "Data/structures/6.4.0/nuverse_schema_bundle.json"
 ```
 
-Its version is the `gameVersion` of a `manifest.json` next to it whose
-`sha256["nuverse_schema_bundle.json"]` is the file's digest. Without one (the root copy, a
-renamed file such as `/runtime/schema.json`) the version is unknown: the bundle works as before,
-but staleness is not detected. Copy the set's `manifest.json` next to such a file to get it.
+Its version is the `gameVersion` of a `manifest.json` that names the file's SHA-256 in
+`sha256["nuverse_schema_bundle.json"]`: the one next to it, else one of a set in the file's own
+directory or in `Data/structures` (relative to the working directory, as the default path is;
+the image ships it in `/app`). So the root copy (the default path) is 6.0.0, and a renamed copy
+such as `/runtime/schema.json` is the version of the committed set it was copied from. When no
+manifest names the file the version is unknown: the bundle works as before, but staleness is not
+detected. Copy the set's `manifest.json` next to such a file to get it.
 
 **A directory** (or `nuverse_schema_bundles_dir`, which wins over the path when set) holds
 bundle sets, one per subdirectory, as `Data/structures/` does:
@@ -39,19 +42,31 @@ chosen by the major.minor of the region's data version:
 1. the set of the same major.minor; with none, the newest older one (stale, see below)
 2. among sets of one major.minor: the one whose `sourceRegion` is the region, then the highest
    `gameVersion`, then the last subdirectory name
-3. data version unknown: the app version; neither known: the newest set. Every set newer than
-   the data: the oldest one (logged)
+3. data version unknown: the newest set (never the app version: TW numbers its app 4.2.x
+   while data versions and sets follow CN's 6.x). Every set newer than the data: the oldest one
+   (logged)
 
-At startup the version comes from the version file (`dataVersion`, else `appVersion`). Later,
-API responses are restored with the set for the data version the region sends
-(`X-Data-Version`; a login moves it first), and a master update is decoded with the set for the
-data version it produces. When that version reaches another major.minor the directory is
-scanned again, so a set added to a mounted directory is found then; a set that fails to load
-keeps the current one (an error log, `haruki_sekai_nuverse_schema_reloads_total{result="failed"}`,
-retried after 60 s). A region whose bundle cannot be loaded at startup does not start, as before.
+A set whose bundle cannot be loaded (corrupt, truncated) is logged, counted
+(`haruki_sekai_nuverse_schema_reloads_total{result="failed"}`) and passed over for the next in
+this order, so one broken set does not take the region down; the choice is retried after 60 s.
+Only when no set can be loaded does a region fail to start.
 
-**Stale bundles.** When the loaded bundle's `gameVersion` major.minor is below the data's, the
-region logs a warning and `haruki_sekai_nuverse_schema_stale{region}` is 1 (docs/metrics.md).
+At startup the version comes from the version file's `dataVersion`. Later, API responses are
+restored with the set for the data version the region sends (`X-Data-Version`; a login moves it
+first): when that reaches another major.minor the directory is scanned again, so a set added to a
+mounted directory is found then. Requests arriving while that scan runs keep the loaded bundle
+instead of waiting for it. When no set can be loaded the current one stays (an error log,
+`result="failed"`, retried after 60 s). A master update is decoded with the set for the data
+version it produces, without moving the region's selection: API responses keep the set of the
+data they are in until the region sends the new version.
+
+**Switching a region from a file to a directory is not always a no-op.** The directory picks by
+the region's data version, so a region whose data is still below the set its file names (KR on
+the 6.4.0 file while its data is 6.3.x) gets an older set (6.0.0) and its restored output
+changes. Check the region's `dataVersion` major.minor in its version file first.
+
+**Stale bundles.** When the loaded bundle's `gameVersion` major.minor is below the data version
+the region sends, the region logs a warning and `haruki_sekai_nuverse_schema_stale{region}` is 1 (docs/metrics.md).
 Restoration goes on: records whose int keys moved are mislabelled (6.0→6.4 moved `MasterGacha`
 by 3 and `MasterBillingShopItem` by 1) and fields past the old schema are dropped. Add a set
 for the new version.

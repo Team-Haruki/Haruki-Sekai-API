@@ -320,7 +320,7 @@ Data/registry/             – Default `registry.state_dir` (runtime, git-ignore
 Data/structures/           – Committed Nuverse schema assets: bundle sets under <game-version>/
                              (nuverse_schema_bundle.json, *.avsc, manifest.json with gameVersion
                              and sha256), usable as a bundles directory; the root files are the
-                             legacy 6.0.0 copies (no manifest)
+                             legacy 6.0.0 copies (no manifest; identified as 6.0.0 by digest)
 src/testdata/config/       – Production-shaped configs (primary, standby, registry, ingest,
                              relay; placeholder values) that must validate with zero problems
 src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
@@ -979,17 +979,22 @@ Rules:
 
 ### Schema System
 - Nuverse schema bundles (`client/schema_bundles.rs`, `docs/nuverse-schema-guide.md`):
-  `nuverse_schema_bundle_path` naming a file keeps that bundle for the process (its version from
-  a `manifest.json` next to it whose sha256 matches, else unknown); naming a directory, or
-  `nuverse_schema_bundles_dir` (wins), chooses a set by the major.minor of the region's data
-  version (app version while it is unknown; the newest set when neither is): the exact
+  `nuverse_schema_bundle_path` naming a file keeps that bundle for the process; its version is
+  the `gameVersion` of a manifest naming its sha256 (next to it, else a set in its directory or
+  in the relative `Data/structures`, so the default root copy is 6.0.0 and a renamed copy is
+  its source set), else unknown. Naming a directory, or `nuverse_schema_bundles_dir` (wins),
+  chooses a set by the major.minor of the region's data version (never the app version: TW
+  numbers its app 4.2.x; the newest set while the data version is unknown): the exact
   major.minor, else the newest older one; the region's own `sourceRegion`, then the highest
-  `gameVersion`, then the last directory name break ties. API restores use the version the
-  region sends (`X-Data-Version`, a login moves it first); a master decode uses the version
-  being produced (`RegionContext::schema_for`). A version of another major.minor rescans the
-  directory; a failed reselection keeps the loaded bundle (retried after 60 s). A bundle older
-  (major.minor) than the data is a warning and `haruki_sekai_nuverse_schema_stale`, never an
-  error. Unresolved refs are logged once per loaded file
+  `gameVersion`, then the last directory name break ties; a set that fails to load is passed
+  over for the next (all failing: the region does not start). The region's selection and the
+  staleness verdict follow the data version it sends (`X-Data-Version`, a login moves it
+  first; `RegionContext::schema_for_api`); a master decode loads the set for the version being
+  produced without touching them (`schema_for_master`). A version of another major.minor
+  rescans the directory (concurrent requests keep the loaded bundle, never queue); a failed or
+  second-best choice is retried after 60 s. A bundle older (major.minor) than the data is a
+  warning and `haruki_sekai_nuverse_schema_stale`, never an error. Unresolved refs are logged
+  once per loaded file
 - Changing a committed bundle changes master output bytes (field names and order) of every
   region that loads it: regenerate into a new `<game-version>/` set, never in place
 - `schema_info.json` defines table names, column types, and unique keys

@@ -92,7 +92,7 @@ impl RegionContext {
     }
 
     /// The region's Nuverse schema bundle as loaded now, when it has one
-    /// (no reselection: see [`Self::schema_for`]).
+    /// (no reselection: see [`Self::schema_for_api`]).
     pub fn schema(&self) -> Option<Arc<NuverseSchemaStore>> {
         self.schema.as_ref().map(|schema| schema.store())
     }
@@ -102,29 +102,36 @@ impl RegionContext {
         self.schema.as_ref()
     }
 
-    /// The bundle to restore data of `version` with (a directory-mode region
-    /// reselects when its major.minor moved; staleness is judged against it).
-    /// `None` or an empty version: the version the region sends now
-    /// ([`Self::identity_version`]).
-    pub async fn schema_for(&self, version: Option<&str>) -> Option<Arc<NuverseSchemaStore>> {
+    /// The bundle to restore a game-API response with: the one for the data
+    /// version the region sends ([`Self::identity_data_version`]); a
+    /// directory-mode region reselects when its major.minor moved, and
+    /// staleness is judged against it ([`RegionSchema::store_for`]).
+    pub async fn schema_for_api(&self) -> Option<Arc<NuverseSchemaStore>> {
         let schema = self.schema.as_ref()?;
-        match version.filter(|version| !version.is_empty()) {
-            Some(version) => Some(schema.store_for(Some(version)).await),
-            None => Some(schema.store_for(self.identity_version().as_deref()).await),
-        }
+        Some(
+            schema
+                .store_for(self.identity_data_version().as_deref())
+                .await,
+        )
     }
 
-    /// The version the region's data is in, as its identity headers carry
-    /// it now: `X-Data-Version` (a login moves it first), else
-    /// `X-App-Version`.
-    pub fn identity_version(&self) -> Option<String> {
-        self.version_state.with_headers(|headers| {
-            [&headers.data_version, &headers.app_version]
-                .into_iter()
-                .flatten()
-                .find(|version| !version.is_empty())
-                .cloned()
-        })
+    /// The bundle to decode a master of data version `version` with (the
+    /// version being produced); it leaves the region's selection alone
+    /// ([`RegionSchema::store_for_master`]). Empty: the loaded bundle.
+    pub async fn schema_for_master(&self, version: &str) -> Option<Arc<NuverseSchemaStore>> {
+        let schema = self.schema.as_ref()?;
+        let version = Some(version).filter(|version| !version.is_empty());
+        Some(schema.store_for_master(version).await)
+    }
+
+    /// The data version the region's data is in, as its identity headers
+    /// carry it now (`X-Data-Version`; a login moves it first). Not
+    /// `X-App-Version`: regions number app versions their own way (TW 4.2.x)
+    /// while data versions follow the bundle sets' (CN) numbering.
+    pub fn identity_data_version(&self) -> Option<String> {
+        self.version_state
+            .data_version_header()
+            .filter(|version| !version.is_empty())
     }
 
     /// The node's default HTTP client (not the game API's egress routes).

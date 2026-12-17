@@ -97,9 +97,10 @@ impl MasterUpdater {
             .protocol()
             .master_payloads(login, &self.ctx.config().nuverse_master_data_url);
         // The bundle of the version being produced, not of the one the
-        // region was on (a directory-mode region reselects here first).
+        // region is on (a directory-mode region loads its set; the region's
+        // own selection follows the version it sends).
         let schema = match self.ctx.protocol().uses_schema_bundle() {
-            true => self.ctx.schema_for(Some(&login.data_version)).await,
+            true => self.ctx.schema_for_master(&login.data_version).await,
             false => None,
         };
         for (index, payload) in master_payloads.iter().enumerate() {

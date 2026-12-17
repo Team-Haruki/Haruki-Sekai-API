@@ -168,7 +168,8 @@ fn an_explicit_file_is_loaded_as_before_with_its_manifest_version() {
     let tw = RegionSchema::open(ServerRegion::Tw, &cn).unwrap().unwrap();
     assert!(Arc::ptr_eq(&schema.store(), &tw.store()));
 
-    // The legacy root copy has no manifest next to it: version unknown.
+    // The legacy root copy has no manifest next to it, but a committed set
+    // names its digest: it is that set's version.
     let root = config(&format!(
         "nuverse_schema_bundle_path: {:?}",
         repo("Data/structures/nuverse_schema_bundle.json")
@@ -176,7 +177,24 @@ fn an_explicit_file_is_loaded_as_before_with_its_manifest_version() {
     let schema = RegionSchema::open(ServerRegion::Kr, &root)
         .unwrap()
         .unwrap();
+    assert_eq!(schema.game_version().as_deref(), Some("6.0.0"));
+
+    // A renamed copy elsewhere (the standby's /runtime/schema.json): the
+    // committed set it was copied from.
+    let dir = temp_dir();
+    let copy = dir.join("schema.json");
+    std::fs::copy(&file, &copy).unwrap();
+    let known = PathBuf::from(repo("Data/structures"));
+    let schema = RegionSchema::open_file_with(ServerRegion::Cn, &copy, &[&known]).unwrap();
+    assert_eq!(schema.game_version().as_deref(), Some("6.4.0"));
+    // Through the image's relative Data/structures too (tests run from the
+    // package root, the image from /app).
+    let schema = RegionSchema::open_file(ServerRegion::Cn, &copy).unwrap();
+    assert_eq!(schema.game_version().as_deref(), Some("6.4.0"));
+    // Nothing names its digest: unknown.
+    let schema = RegionSchema::open_file_with(ServerRegion::Cn, &copy, &[]).unwrap();
     assert_eq!(schema.game_version(), None);
+    std::fs::remove_dir_all(dir).unwrap();
 
     // A manifest that describes another file is not this file's version.
     let dir = temp_dir();
@@ -184,7 +202,41 @@ fn an_explicit_file_is_loaded_as_before_with_its_manifest_version() {
     std::fs::write(&bundle, b"{\"schemas\": [], \"master\": {}, \"api\": []}").unwrap();
     let schema = RegionSchema::open_file(ServerRegion::Cn, &bundle).unwrap();
     assert_eq!(schema.game_version(), None);
+    // A set in the file's own directory that names it does.
+    let loose = dir.join("loose.json");
+    std::fs::copy(write_schema_set(&dir, "6.5.0", "6.5.0", "cn", "b"), &loose).unwrap();
+    let schema = RegionSchema::open_file_with(ServerRegion::Cn, &loose, &[]).unwrap();
+    assert_eq!(schema.game_version().as_deref(), Some("6.5.0"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_default_bundle_path_is_judged_as_the_6_0_set() {
+    let capture = testing::capture();
+    // No path configured: the default root copy (relative, as in the image).
+    let default = config("{}");
+    assert_eq!(
+        default.nuverse_schema_bundle_path,
+        "Data/structures/nuverse_schema_bundle.json"
+    );
+    let schema = RegionSchema::open(ServerRegion::Kr, &default)
+        .unwrap()
+        .unwrap();
+    assert!(!schema.is_versioned());
+    assert_eq!(schema.game_version().as_deref(), Some("6.0.0"));
+    assert_eq!(
+        capture.gauge(
+            names::NUVERSE_SCHEMA_BUNDLE,
+            &[("region", "kr"), ("game_version", "6.0.0")]
+        ),
+        Some(1.0)
+    );
+    // 6.4 data restored with it is reported stale.
+    schema.store_for(Some("6.4.0.9")).await;
+    assert_eq!(
+        capture.gauge(names::NUVERSE_SCHEMA_STALE, &[("region", "kr")]),
+        Some(1.0)
+    );
 }
 
 #[test]
@@ -248,12 +300,69 @@ fn the_first_choice_follows_the_version_file() {
         field(r#"{"dataVersion": "6.0.0.48", "appVersion": "6.4.1"}"#),
         "a"
     );
-    // No data version yet: the app version.
-    assert_eq!(field(r#"{"dataVersion": "", "appVersion": "6.4.1"}"#), "b");
-    assert_eq!(field(r#"{"dataVersion": "", "appVersion": "6.0.2"}"#), "a");
+    // No data version yet: the newest, whatever the app version says (TW
+    // numbers its app 4.2.x, the sets follow CN's data versions).
+    assert_eq!(field(r#"{"dataVersion": "", "appVersion": "6.0.2"}"#), "b");
+    assert_eq!(field(r#"{"dataVersion": "", "appVersion": "4.2.0"}"#), "b");
+    assert_eq!(field(r#"{"dataVersion": "x", "appVersion": "6.0.2"}"#), "b");
     // Neither, or no readable file: the newest.
     assert_eq!(field(r#"{"appHash": "x"}"#), "b");
     assert_eq!(field("not json"), "b");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tw_without_a_data_version_starts_on_the_newest_committed_set() {
+    let dir = temp_dir();
+    let version_path = dir.join("version.json");
+    std::fs::write(
+        &version_path,
+        r#"{"appVersion": "4.2.0", "appHash": "h", "dataVersion": ""}"#,
+    )
+    .unwrap();
+    let tw = config(&format!(
+        "nuverse_schema_bundles_dir: {:?}\nversion_path: {version_path:?}",
+        repo("Data/structures")
+    ));
+    let schema = RegionSchema::open(ServerRegion::Tw, &tw).unwrap().unwrap();
+    assert_eq!(schema.game_version().as_deref(), Some("6.4.0"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_set_that_cannot_be_loaded_is_passed_over_for_the_next() {
+    let capture = testing::capture();
+    let dir = temp_dir();
+    write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
+    write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    let broken = write_schema_set(&dir, "6.5.0", "6.5.0", "cn", "c");
+    std::fs::write(&broken, "{").unwrap();
+    // The 6.5 set is broken: 6.5 data starts on 6.4 (stale) instead of the
+    // region not starting, and the choice is retried later.
+    let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.5.0.1")).unwrap();
+    assert_eq!(restored_field(&schema.store()), "b");
+    assert_eq!(
+        capture.counter(
+            names::NUVERSE_SCHEMA_RELOADS,
+            &[("region", "cn"), ("result", "failed")]
+        ),
+        1
+    );
+    assert!(schema.retry.lock().is_some_and(|(key, _)| key == (6, 5)));
+    // Unknown version: the newest that loads.
+    let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), None).unwrap();
+    assert_eq!(restored_field(&schema.store()), "b");
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // Nothing loads: the region cannot start.
+    let dir = temp_dir();
+    for set in ["6.0.0", "6.4.0"] {
+        std::fs::write(write_schema_set(&dir, set, set, "cn", "a"), "{").unwrap();
+    }
+    let error = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.5.0.1"))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("could be loaded"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -313,8 +422,8 @@ async fn a_new_major_minor_reselects_and_a_failure_keeps_the_loaded_bundle() {
     );
 
     // A set dropped in later is found when the version moves again; a
-    // broken one is not loaded, the loaded bundle stays and the failure is
-    // not retried within the minute.
+    // broken one is not loaded, the best loadable one is (here the loaded
+    // 6.4) and the choice is not retried within the minute.
     let broken = write_schema_set(&dir, "6.6.0", "6.6.0", "cn", "c");
     std::fs::write(&broken, "{").unwrap();
     for _ in 0..3 {
@@ -324,6 +433,14 @@ async fn a_new_major_minor_reselects_and_a_failure_keeps_the_loaded_bundle() {
         );
     }
     assert_eq!(reloads("failed"), 1);
+    // Repaired, and the minute is over: the 6.6 set.
+    write_schema_set(&dir, "6.6.0", "6.6.0", "cn", "c");
+    *schema.retry.lock() = Some(((6, 6), Instant::now()));
+    assert_eq!(
+        restored_field(&schema.store_for(Some("6.6.0.1")).await),
+        "c"
+    );
+    assert!(schema.retry.lock().is_none());
     write_schema_set(&dir, "6.7.0", "6.7.0", "cn", "d");
     assert_eq!(
         restored_field(&schema.store_for(Some("6.7.0.2")).await),
@@ -332,6 +449,29 @@ async fn a_new_major_minor_reselects_and_a_failure_keeps_the_loaded_bundle() {
     assert_eq!(
         capture.gauge(names::NUVERSE_SCHEMA_STALE, &[("region", "cn")]),
         Some(0.0)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn requests_do_not_wait_for_a_reselection_in_flight() {
+    let dir = temp_dir();
+    write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
+    write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.0.0.48")).unwrap();
+    // Another caller is reselecting: this one gets the loaded bundle at once.
+    let in_flight = schema.reselect.try_lock().unwrap();
+    let restored = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        schema.store_for(Some("6.4.0.1")),
+    )
+    .await
+    .expect("store_for queued behind the reselection");
+    assert_eq!(restored_field(&restored), "a");
+    drop(in_flight);
+    assert_eq!(
+        restored_field(&schema.store_for(Some("6.4.0.1")).await),
+        "b"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -396,8 +536,39 @@ async fn the_region_context_restores_with_the_bundle_of_the_version_it_sends() {
         state.clone(),
     )
     .unwrap();
-    assert_eq!(ctx.identity_version().as_deref(), Some("6.0.0.48"));
-    assert_eq!(restored_field(&ctx.schema_for(None).await.unwrap()), "a");
+    assert_eq!(ctx.identity_data_version().as_deref(), Some("6.0.0.48"));
+    assert_eq!(restored_field(&ctx.schema_for_api().await.unwrap()), "a");
+
+    // A master of 6.4 data being produced decodes with the 6.4 set, but the
+    // region's choice and verdict stay with the version it sends (no
+    // back-and-forth between the producer and API responses).
+    let capture = testing::capture();
+    let reloads = || {
+        ["kept", "switched", "failed"]
+            .into_iter()
+            .map(|result| {
+                capture.counter(
+                    names::NUVERSE_SCHEMA_RELOADS,
+                    &[("region", "cn"), ("result", result)],
+                )
+            })
+            .sum::<u64>()
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            restored_field(&ctx.schema_for_master("6.4.0.2").await.unwrap()),
+            "b"
+        );
+        assert_eq!(restored_field(&ctx.schema_for_api().await.unwrap()), "a");
+    }
+    assert_eq!(restored_field(&ctx.schema().unwrap()), "a");
+    assert_eq!(reloads(), 0);
+    // Empty: the loaded bundle.
+    assert_eq!(
+        restored_field(&ctx.schema_for_master("").await.unwrap()),
+        "a"
+    );
+
     // A login reports 6.4 data: API answers restore with the 6.4 set.
     state
         .apply(VersionEvent::LoginSupplied(DataVersions {
@@ -406,16 +577,60 @@ async fn the_region_context_restores_with_the_bundle_of_the_version_it_sends() {
         }))
         .await
         .unwrap();
-    assert_eq!(restored_field(&ctx.schema_for(None).await.unwrap()), "b");
+    assert_eq!(restored_field(&ctx.schema_for_api().await.unwrap()), "b");
     assert_eq!(restored_field(&ctx.schema().unwrap()), "b");
-    // A master version names its own data version; empty: the headers'.
+    assert_eq!(reloads(), 1);
+    // A master of the version now selected: the loaded bundle; another
+    // version: its set, the region staying on 6.4.
+    assert!(Arc::ptr_eq(
+        &ctx.schema_for_master("6.4.0.3").await.unwrap(),
+        &ctx.schema().unwrap()
+    ));
     assert_eq!(
-        restored_field(&ctx.schema_for(Some("6.0.0.50")).await.unwrap()),
+        restored_field(&ctx.schema_for_master("6.0.0.50").await.unwrap()),
         "a"
     );
+    assert_eq!(restored_field(&ctx.schema().unwrap()), "b");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_app_version_never_chooses_or_judges_a_bundle() {
+    let capture = testing::capture();
+    let dir = temp_dir();
+    let version_path = dir.join("version.json");
+    std::fs::write(
+        &version_path,
+        r#"{"appVersion":"4.2.0","appHash":"h","dataVersion":"","assetVersion":""}"#,
+    )
+    .unwrap();
+    let config = config(&format!(
+        "nuverse_schema_bundles_dir: {:?}\nversion_path: {version_path:?}\n\
+         aes_key_hex: 00112233445566778899aabbccddeeff\naes_iv_hex: ffeeddccbbaa99887766554433221100",
+        repo("Data/structures")
+    ));
+    let state = Arc::new(VersionState::for_server(ServerRegion::Tw, &config));
+    state.load().await.unwrap();
+    let schema = RegionSchema::open(ServerRegion::Tw, &config).unwrap();
+    let ctx = RegionContext::new(
+        ServerRegion::Tw,
+        config,
+        reqwest::Client::new(),
+        schema,
+        state.clone(),
+    )
+    .unwrap();
+    // X-App-Version 4.2.0 is sent, no data version: the newest set, kept.
+    assert_eq!(ctx.identity_data_version(), None);
+    let loaded = ctx.schema().unwrap();
+    assert!(Arc::ptr_eq(&ctx.schema_for_api().await.unwrap(), &loaded));
     assert_eq!(
-        restored_field(&ctx.schema_for(Some("")).await.unwrap()),
-        "b"
+        ctx.region_schema().unwrap().game_version().as_deref(),
+        Some("6.4.0")
+    );
+    assert_eq!(
+        capture.gauge(names::NUVERSE_SCHEMA_STALE, &[("region", "tw")]),
+        None
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
