@@ -202,8 +202,23 @@ src/
     scheduler.rs           – Cron jobs: cookie refresh, master update (local or
                              remote-account), master sync poll; warns that the old
                              app-hash polling settings are ignored
-    master.rs              – MasterUpdater: version check, download, git push, DB ingest;
-                             takes a RegionContext and a VersionSource, never a client
+    master.rs              – MasterUpdater: the check (backoff, asset updaters, download)
+                             then the publish pipeline; takes a RegionContext and a
+                             VersionSource, never a client; `status()` (ProducerStatus)
+    master/versions.rs     – What a check calls for (master, assets, version save), the
+                             dump identity of a version (prune's two-dump key)
+    master/backoff.rs      – VersionBackoff: per-version failure backoff
+    master/asset_updater.rs – AssetUpdaterNotifier: asset-updater calls in the background
+                             (409 handling, one run per payload, newer supersedes)
+    master/download.rs     – Payload download (header/stall/total bounds) and streaming
+                             decode under DECODE_GATE
+    master/notify.rs       – notify_sync_peers: the master-updated webhook
+    master/status.rs       – ProducerStatus / ProducerStatuses: last check, result, error
+                             step, failure streak, backoff (for /health and metrics)
+    master/tests.rs        – The producer's tests
+    publish.rs             – MasterPublisher: the post-download tail the producer and the
+                             syncer share, one PublishStep per stage (exports, prune,
+                             ingest, version, git, notify); git push state
     master_source.rs       – VersionSource / PayloadSource: where the producer's version
                              check and CP master splits come from (LocalAccounts +
                              SessionSplits on this node's accounts, RemoteMasterSource on a
@@ -213,8 +228,9 @@ src/
     account_sync.rs        – Master-side account push to standby nodes
                              (`account_sync.peers`): startup, account reload, 10 min
     sync.rs                – MasterSyncer: pull master bundles from an owner node
-                             (webhook-triggered, cron fallback); reconciles git once
-                             after startup and retries failed pushes at the same version
+                             (webhook-triggered, cron fallback), unpack, then the publish
+                             pipeline; reconciles git once after startup and retries
+                             failed pushes at the same version
     git.rs                 – GitHelper: stage, commit, push by running the `git` CLI
                              (wall-clock timeout, kills the process group on expiry);
                              fetches before every push and refuses to commit when the
@@ -223,7 +239,8 @@ src/
                              payload (rows streamed one at a time)
     prune.rs               – Stale master file pruning after a complete dump/bundle:
                              protect list, ratio + absolute cap guards, producer-side
-                             two-consecutive-dumps rule (pending set outside the worktree)
+                             two-consecutive-dumps rule (pending set keyed by the dump's
+                             version, outside the worktree)
   registry/
     service.rs             – Registry: per-region pull via MasterSyncer, git push,
                              ingest, per-region manifest publication
@@ -576,7 +593,9 @@ thumbnails keep the node's default client. Rules to keep when touching this code
 - `/health` lists local regions (`sessions`, `egress`, `primary`, `gated`,
   `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated.
   It also lists each region router's targets (`routers`: name, priority, kind, breaker,
-  consecutiveFailures); that part is informational and never changes `status`. Kuma
+  consecutiveFailures) and each master producer (`producers`: last check, result, error
+  step and kind, failure streak, backoff); those parts are informational and never change
+  `status`. Kuma
   matches the `degraded` keyword: only ever add fields to `/health`. While Redis or the master
   database, down at startup, has not answered yet, `/health` lists it under `dependencies`
   (`"connecting"`) and reports `degraded`; the key is absent otherwise
@@ -712,8 +731,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `master_sync.compress_bundle: false` asks the owner for an uncompressed bundle
   (same host or network). A syncer on a node that also serves the region applies the
   merged version through the region's `VersionState` (`VersionEvent::Published`), exactly
-  like the producer's `save_and_apply_version`: the data/asset headers must follow a
-  sync, not only the in-memory version
+  like the producer (both through the publish pipeline's version stage): the data/asset
+  headers must follow a sync, not only the in-memory version
 - Remote-account master production: a node with `master_remote_source.url` runs
   the region's master pipeline locally but borrows a peer's accounts for the
   login probe and (CP) the encrypted master-split fetch, relayed as untouched
@@ -746,22 +765,42 @@ See `docs/failover.md` for the three roles and their config. Rules:
 1. `MasterUpdater` checks game server for new data version
 2. Downloads and decrypts master data (CP: split API; Nuverse: CDN + structure file)
 3. Saves JSON files directly into the region's `servers.<region>.master_dir`
-4. Optionally pushes to git repository
-5. Optionally ingests into PostgreSQL via `IngestionEngine`
-6. `IngestionEngine` maps JSON filenames → table names using `schema_info.json`
+4. Hands them to the publish pipeline (`updater/publish.rs`, `MasterPublisher`), which the
+   syncer runs too after unpacking an owner's bundle. Stages, in this order: compact JP
+   exports (syncer only) → prune → in-sync ingest (`IngestionEngine`, optional; maps JSON
+   filenames → tables with `schema_info.json`) → version (forward-only peer identity
+   adoption, then `VersionEvent::Published`) → git (optional) → notify (`master_sync.notify`,
+   producer, new master data only)
 
-- On an asset version change the updater first calls every `asset_updater_servers` entry
-  whose `regions` list is empty or contains the region (awaited before the master download).
+- Publish rules: fix a stage once, in `publish.rs`, never in the producer or the syncer. The
+  file stages run only when the run wrote files (`Publication::produced`, a complete dump or
+  unpack), the version stage only with a version to publish. The first failing stage ends the
+  run (its `PublishStage` names it in the logs, `/health` and metrics); ingest, git and notify
+  never fail one: a failed ingest is retried at the same version on the next trigger, a git
+  outcome is recorded (`GitPushState`). Git pushes after a published version; the syncer's
+  git stage (`git_reconcile`) also pushes after an export change and while a push is pending
+  (none succeeded in this process), the producer's only with a version (as before)
+- On an asset version change the updater calls every `asset_updater_servers` entry whose
+  `regions` list is empty or contains the region, in the background
+  (`master/asset_updater.rs`): the download and publish never wait for it (a busy updater
+  used to hold a publish for up to ten minutes). Calls for the payload already running are
+  not started again; a newer payload stops the older one's calls first.
   A 409 containing "is disabled" (node does not own the region) is not retried; other 409s
   mean a job is running and retry `ASSET_UPDATER_MAX_CONFLICT_RETRIES`x at 60 s.
   The payload carries `app_version`, the appVersion the check logged in with (the account
   node's for a remote login), so an updater 7.3.0+ adopts a new Nuverse app version for the
   job it starts (after its own CDN probe); older updaters ignore the field
 - A version whose production fails (download, decode, save) is held back per region and version
-  (`VersionBackoff` in `master.rs`: 1 min doubling to 30 min; the key is the login's
+  (`VersionBackoff` in `master/backoff.rs`: 1 min doubling to 30 min; the key is the login's
   data/asset version, asset hash and cdnVersion). The version check (login) still runs every
   tick; only the download/decode/save and the asset updater calls wait. Another version, or
   a check with nothing to produce, starts afresh. Held-back checks count as `backoff` runs
+- Every producer has a `ProducerStatus` (`MasterUpdater::status`), registered by the
+  scheduler in `AppState::producers`: the last check's time and result, the last failure's
+  step (`version_file`, `version_check`, `download` or a publish stage) and error kind (closed
+  sets, never error text: `/health` is public), the failure streak, the backoff deadline and the
+  last published data version. `/health` lists it under `producers` and it never changes
+  `status`; the same facts are metrics (`docs/metrics.md`)
 - Downloaded payloads are decoded table by table with rows streamed (`master_stream.rs`),
   so the producer's peak memory is bounded by one row rather than the whole payload.
   Keep new master consumers on that path — never `unpack_ordered` a whole master.
@@ -769,7 +808,7 @@ See `docs/failover.md` for the three roles and their config. Rules:
   but decoded column by column (`read_whole_table`, no whole msgpack tree next to the JSON
   one), and the row table derived from one is written row by row from its columns
   (`compact_derived_rows`), never materialized next to it. One payload is decoded at a time
-  across regions (`DECODE_GATE` in `master.rs`), so those peaks do not stack
+  across regions (`DECODE_GATE` in `master/download.rs`), so those peaks do not stack
 - A master payload request to the game (CP split, Nuverse blob, the game-facing request of
   `/internal/game-stream`) is bounded by its headers (`MASTER_HEADER_TIMEOUT_SECS`) and by
   lack of progress (`MASTER_STALL_TIMEOUT_SECS`), with `MASTER_TOTAL_TIMEOUT_SECS` only as
@@ -782,8 +821,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `tests/ingest_memory.rs` asserts the peak heap of a large-file ingest (PostgreSQL-gated)
 - After a complete dump (every split decoded) or a complete bundle unpack, `*.json` files the
   dump did not produce are deleted before ingest and git push (`updater/prune.rs`); a failed or
-  partial run never prunes. The producer deletes only after two consecutive complete dumps miss
-  a table; both sides honour `BUILTIN_PROTECTED_TABLES` + `prune_protect`, `prune_min_ratio` and
+  partial run never prunes. The producer deletes only after two consecutive complete dumps of
+  different versions miss a table (the pending set records the dump's version, data version and
+  cdnVersion; a re-dump of the same version, such as an ingest retry or a save that failed, is not
+  a second dump; a set without a version, written by an older release, counts as another
+  version's); both sides honour `BUILTIN_PROTECTED_TABLES` + `prune_protect`, `prune_min_ratio` and
   `prune_max_files`. Keep the protect list in sync with consumers' required tables. Ingest leaves
   the DB rows of a pruned table in place
 

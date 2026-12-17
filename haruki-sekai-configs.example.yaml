@@ -207,6 +207,7 @@ ingest: # registry-driven ingest (`master_ingest` binary); absent = role off. Ig
 # `regions` (lowercase jp/en/tw/kr/cn) limits which regions' updates go to a server;
 # omit it or leave it empty to send every region. A 409 whose body says the region
 # "is disabled" is logged once and not retried; other 409s (job busy) retry 10x at 60 s.
+# The calls run in the background: the master download and publish never wait for them.
 asset_updater_servers:
   - url: "http://127.0.0.1:12345/update_asset"
     authorization: ""
@@ -237,9 +238,10 @@ servers:
     master_updater_cron: "7 * * * * *" # cron expression, this mean "execute it at every minute at second 7"
     # After a complete master dump (or owner bundle pull), delete master_dir/*.json files it did
     # not produce so tables dropped upstream leave the git mirror and the registry manifest.
-    # The producer deletes a table only when two consecutive complete dumps miss it (the set
-    # missed last time is kept in prune_pending_path, default ./Data/prune/<region>.json; keep
-    # it outside any git worktree). Nothing is deleted when the dump produced fewer than
+    # The producer deletes a table only when complete dumps of two different versions in a row
+    # miss it (the set missed last time and its version are kept in prune_pending_path, default
+    # ./Data/prune/<region>.json; keep it outside any git worktree; a re-dump of the same version
+    # is not a second dump). Nothing is deleted when the dump produced fewer than
     # prune_min_ratio of the files present or more than prune_max_files are due. Tables consumers
     # require (deck-service's keys, events, worldBlooms, cards, gachas, ...) are never pruned;
     # prune_protect adds more.
