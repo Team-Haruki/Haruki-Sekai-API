@@ -154,7 +154,9 @@ Checks per binary:
   `state_dsn`; an invalid `music_metas.cron`; `subscribers` / `account_nodes` in clear to a public
   IP; for every region with `master_sync.source_url`: `master_dir`, `version_path`, `poll_cron`
 - **master_ingest**: no `ingest` section; an invalid `reconcile_cron` (trimmed, as the timer reads
-  it; blank disables the timer)
+  it; blank disables the timer); with `source: registry` (the default) an empty `registry_url`;
+  with `source: local` a `registry_url` (ignored) and every region a target ingests without
+  `servers.<region>.master_dir`
 - **egress_relay**: no `egress_relay` section; a `listen` that is not an `ip:port` on a private
   address (loopback, RFC 1918, 100.64.0.0/10 tailnet, link-local, IPv6 ULA); an empty `token` or
   `allow_hosts`

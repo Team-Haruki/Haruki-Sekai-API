@@ -1,5 +1,6 @@
 //! One region reconcile across all targets: diff each target's state against
-//! the registry's `current`, fetch and parse every changed file once, fan the
+//! the source's current manifest (the registry's `current`, or a local master
+//! directory), fetch and parse every changed file once, fan the
 //! row batches out to the targets that need them, and let each target commit
 //! (or fail) on its own.
 
@@ -12,7 +13,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
-use super::registry_client::{Gone, RegistryClient};
+use super::registry_client::Gone;
+use super::source::{BlobSource, ManifestSource};
 use super::target::{write_file, RegionLock, StateRow, TablePlan, Target, VersionRow};
 use crate::config::ServerRegion;
 use crate::ingest_engine::{is_legacy_skipped_table, stream_rows, CHANNEL_DEPTH, ROWS_PER_BATCH};
@@ -127,8 +129,8 @@ enum TaskEnd {
     Abandoned,
 }
 
-pub(crate) async fn reconcile_region(
-    registry: &RegistryClient,
+pub(crate) async fn reconcile_region<S: ManifestSource + BlobSource>(
+    source: &S,
     targets: &[Arc<Target>],
     region: ServerRegion,
     stage_tables: usize,
@@ -145,22 +147,12 @@ pub(crate) async fn reconcile_region(
             .map(|t| (t.name.clone(), outcome.clone()))
             .collect::<Vec<_>>()
     };
-    match registry.blob_store().await {
-        Ok(kind) if kind == "pg" => {}
-        Ok(kind) => {
-            return all(TargetOutcome::Skipped {
-                reason: format!("registry blob store is {kind:?}; the ingester requires pg"),
-            })
-        }
-        Err(e) => {
-            return all(TargetOutcome::Skipped {
-                reason: format!("registry unavailable: {e:#}"),
-            })
-        }
+    if let Err(reason) = source.ready().await {
+        return all(TargetOutcome::Skipped { reason });
     }
     let mut restarts = 0;
     loop {
-        let manifest = match registry.current(region).await {
+        let manifest = match source.current(region).await {
             Ok(Some(m)) => m,
             Ok(None) => {
                 return all(TargetOutcome::Skipped {
@@ -169,13 +161,13 @@ pub(crate) async fn reconcile_region(
             }
             Err(e) => {
                 return all(TargetOutcome::Skipped {
-                    reason: format!("registry unavailable: {e:#}"),
+                    reason: format!("{} unavailable: {e:#}", source.kind()),
                 })
             }
         };
         let manifest = Arc::new(manifest);
         match run_once(
-            registry,
+            source,
             &serving,
             region,
             &manifest,
@@ -188,14 +180,18 @@ pub(crate) async fn reconcile_region(
             None if restarts < MAX_RESTARTS => {
                 restarts += 1;
                 info!(
-                    "{} Registry moved past contentHash {}; restarting from the new current",
+                    "{} The {} moved past contentHash {}; restarting from the new current",
                     region.as_str().to_uppercase(),
+                    source.kind(),
                     manifest.content_hash
                 );
             }
             None => {
                 return all(TargetOutcome::Skipped {
-                    reason: "registry kept moving; retrying on the next trigger".into(),
+                    reason: format!(
+                        "{} kept moving; retrying on the next trigger",
+                        source.kind()
+                    ),
                 })
             }
         }
@@ -204,8 +200,8 @@ pub(crate) async fn reconcile_region(
 
 /// One attempt at `manifest`; `None` when it must restart from a newer
 /// `current` (a blob answered 404).
-async fn run_once(
-    registry: &RegistryClient,
+async fn run_once<S: ManifestSource + BlobSource>(
+    source: &S,
     targets: &[Arc<Target>],
     region: ServerRegion,
     manifest: &Arc<MasterManifest>,
@@ -216,7 +212,16 @@ async fn run_once(
     let mut outcomes: Vec<(String, TargetOutcome)> = Vec::new();
     let mut prepared: Vec<Prepared> = Vec::new();
     for target in targets {
-        match prepare(target.clone(), region, manifest, stage_tables, stage_bytes).await {
+        match prepare(
+            target.clone(),
+            region,
+            manifest,
+            source.kind(),
+            stage_tables,
+            stage_bytes,
+        )
+        .await
+        {
             Ok(Prep::Work(p)) => prepared.push(*p),
             Ok(Prep::Done(outcome)) => outcomes.push((target.name.clone(), outcome)),
             Err(e) => {
@@ -270,7 +275,7 @@ async fn run_once(
         if live.is_empty() {
             continue;
         }
-        let reader = match registry.open_blob(region, &file.sha256, file.size).await {
+        let reader = match source.open_blob(region, &file).await {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<Gone>().is_some() => {
                 abandoned = true;
@@ -401,6 +406,7 @@ async fn prepare(
     target: Arc<Target>,
     region: ServerRegion,
     manifest: &MasterManifest,
+    source_kind: &str,
     stage_tables: usize,
     stage_bytes: u64,
 ) -> Result<Prep> {
@@ -413,7 +419,7 @@ async fn prepare(
         if is_newer(recorded, &manifest.data_version) {
             return Ok(Prep::Done(TargetOutcome::Skipped {
                 reason: format!(
-                    "target is at dataVersion {recorded}, newer than the registry's {}",
+                    "target is at dataVersion {recorded}, newer than the {source_kind}'s {}",
                     manifest.data_version
                 ),
             }));

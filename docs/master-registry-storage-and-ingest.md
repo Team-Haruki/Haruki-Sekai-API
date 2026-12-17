@@ -309,6 +309,32 @@ mapping hash, so every table of the target is rewritten once to fill
 `master_raw`; turning it off again leaves the existing `master_raw` rows in
 place (drop them by hand).
 
+### Local source (`ingest.source: local`)
+
+A single node without a registry can run the same ingester over its own master
+directories instead of the in-sync ingest and `run_ingest`. The source is a pair of traits in
+`src/ingest/source.rs`: `ManifestSource` (`ready`, `current`) and `BlobSource`
+(`open_blob`); a run (`run.rs`) only talks to them. `RegistryClient` is the
+registry source; `LocalSource` reads, for every region a target ingests,
+`servers.<region>.master_dir` and `version_path` of the same config file:
+
+- `current` is `build_master_manifest` of the directory (what the registry would
+  publish from it: every `*.json` with its SHA-256, the versions from the
+  version file, the worktree's `gitCommit`); no `*.json` yet is "not published",
+  a missing directory or version file skips the region with
+  `local master directory unavailable: ...`
+- `open_blob` opens the file and checks it is still the listed one (size and
+  the digest cached for its mtime and size); a file removed or rewritten since
+  the manifest is `Gone`, so the run restarts from the directory's new state,
+  as it does when a registry prunes a manifest. The reader hashes what it
+  reads and fails at the end on a mismatch (a file rewritten in place)
+
+`registry_url` is unused (a validate problem when set), `check_source` does not
+wait for anything, and `/health` reports `"registry": null, "source": "local"`
+(a registry source's body is unchanged). Triggers are the same: startup,
+`reconcile_cron`, and the webhook, sent here by an owner's `master_sync.notify`
+entry (token = `webhook_token`).
+
 ### Triggers
 
 - **Webhook.** The registry's subscriber payload is extended in a

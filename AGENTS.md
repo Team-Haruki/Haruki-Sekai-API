@@ -92,12 +92,17 @@ src/
   ingest_engine.rs         – Bulk JSON→DB ingestion using schema_info.json (the in-sync path);
                              `MasterSchema` (table map, file→table resolution) shared with ingest/
   ingest/                  – Registry-driven multi-target ingest (`master_ingest` binary):
-    mod.rs                 – Ingester: targets, coalesced per-region triggers, cron reconcile
+    mod.rs                 – Ingester: targets, its source, coalesced per-region triggers,
+                             cron reconcile
+    source.rs              – ManifestSource / BlobSource: where a run reads (RegistryClient,
+                             or LocalSource: `ingest.source: local`, this node's master_dir);
+                             IngestSource (the configured one)
     run.rs                 – One region run: state diff, fetch+parse each changed file once,
                              fan-out to per-target writer tasks, checks, commit
     target.rs              – Per-target SQL: state tables, advisory lock, introspection,
                              mapping hash, staged upsert/delete of a file, raw rows
-    registry_client.rs     – current / blob fetch with retries and streamed SHA-256 check
+    registry_client.rs     – current / blob fetch with retries and streamed SHA-256 check;
+                             BlobReader (a streamed body or a verified local file)
     http.rs                – /health, publish webhook, allow-shrink
   telemetry.rs             – Prometheus metrics: every metric name and its emit helper
                              (docs/metrics.md), `install` (buckets + build info) over
@@ -261,7 +266,8 @@ src/
   bin/
     run_ingest.rs          – Standalone CLI for master data ingestion
     master_registry.rs     – Master data manager (registry), runs on the same config file
-    master_ingest.rs       – Registry-driven ingest role (`ingest` config section)
+    master_ingest.rs       – Registry-driven ingest role (`ingest` config section; or
+                             `ingest.source: local`: the master directories, no registry)
     egress_relay.rs        – Egress relay role (`egress_relay` config section)
     bench_profile.rs       – Per-stage latency benchmark for the profile proxy path
     bench_stages.rs        – Offline per-stage CPU / allocation profile of the proxy
@@ -898,9 +904,16 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - Opt-in role: runs only as its own process with an `ingest` config section; the in-sync path
   (`master_database` on the syncer/registry/updater) is unchanged and stays the default. Never
   point both at the same database
-- Reads only the registry (`/health` must report `blobStore: pg`, then `current` and
-  `blob/{sha256}`); the webhook (`POST /internal/master-updated`, bearer `ingest.webhook_token`)
-  and the cron only trigger a reconcile of the registry's `current`
+- Reads only its source (`ingest/source.rs`; a run talks to `ManifestSource` / `BlobSource`,
+  never to a concrete source). `registry` (default): the registry's HTTP surface (`/health` must
+  report `blobStore: pg`, then `current` and `blob/{sha256}`). `local`: for every region a target
+  ingests, `servers.<region>.master_dir` / `version_path` of the same file (`LocalSource`: the
+  manifest is `build_master_manifest` of the directory, a file removed or rewritten since it is
+  `Gone` and restarts the run, the reader verifies what it read); the single-node replacement of
+  the in-sync ingest. The webhook (`POST /internal/master-updated`, bearer
+  `ingest.webhook_token`) and the cron only trigger a reconcile of the source's current manifest.
+  A registry source's `/health` body stays byte for byte (a test pins it); a local one adds
+  `"source": "local"` with `"registry": null`
 - Per target (`ingest.targets[]`, state keyed by target `name`): `master_ingest_state` (per-file
   sha256 + mapping hash, rows, missing_since), `master_ingest_version`, `master_raw` (only with
   `raw: true`, opt-in), `master_ingest_allow_shrink`. A file is rewritten when its sha256 or mapping

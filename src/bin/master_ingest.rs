@@ -1,6 +1,8 @@
 //! Registry-driven master ingest. Reuses the SekaiAPI config file (or a
-//! minimal one with `backend: {}`): the `ingest` section selects the registry
-//! and the database targets. Reads only the registry's HTTP surface; see
+//! minimal one with `backend: {}`): the `ingest` section selects the source
+//! and the database targets. Reads only the registry's HTTP surface, or with
+//! `ingest.source: local` this node's master directories
+//! (`servers.<region>.master_dir`); see
 //! `docs/master-registry-storage-and-ingest.md`, part B.
 
 use std::net::SocketAddr;
@@ -9,7 +11,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use haruki_sekai_api::config::{Config, Program};
-use haruki_sekai_api::ingest::{self, Ingester};
+use haruki_sekai_api::ingest::{self, IngestSource, Ingester};
 use sekai_http::server;
 
 #[global_allocator]
@@ -43,7 +45,12 @@ async fn main() -> anyhow::Result<()> {
              so a database is not written by both"
         );
     }
-    let ingester = match Ingester::new(ingest_config).await {
+    let source = match IngestSource::from_config(&config, &ingest_config) {
+        Ok(source) => source,
+        Err(e) => ingest::fatal(&e),
+    };
+    info!("Ingest source: {}", source.describe());
+    let ingester = match Ingester::open(ingest_config, source).await {
         Ok(i) => Arc::new(i),
         Err(e) => ingest::fatal(&e),
     };
@@ -61,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
             target.cfg.create_tables
         );
     }
-    if let Err(e) = ingester.check_registry().await {
+    if let Err(e) = ingester.check_source().await {
         ingest::fatal(&e);
     }
     ingester.trigger_all();

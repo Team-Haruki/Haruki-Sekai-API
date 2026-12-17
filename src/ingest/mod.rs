@@ -1,15 +1,18 @@
 //! Registry-driven master ingest (the `master_ingest` binary): reads the
-//! registry's `current` and `blob/{sha256}` over HTTP and brings one or more
-//! database targets to that version, writing only changed files. See
-//! `docs/master-registry-storage-and-ingest.md`, part B.
+//! registry's `current` and `blob/{sha256}` over HTTP (or, with
+//! `ingest.source: local`, this node's master directories; `source.rs`) and
+//! brings one or more database targets to that version, writing only changed
+//! files. See `docs/master-registry-storage-and-ingest.md`, part B.
 //!
 //! Triggers: a reconcile of every region at startup and on
-//! `ingest.reconcile_cron`, and of one region on the registry's publish
-//! webhook. A trigger never chooses the data: every run reads `current`.
+//! `ingest.reconcile_cron`, and of one region on the publish webhook (the
+//! registry's, or an owner's `master_sync.notify`). A trigger never chooses
+//! the data: every run reads the source's current manifest.
 
 pub mod http;
 pub mod registry_client;
 pub mod run;
+pub mod source;
 pub mod target;
 
 #[cfg(test)]
@@ -23,9 +26,10 @@ use anyhow::{bail, Result};
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info, warn};
 
-use crate::config::{IngestConfig, ServerRegion};
+use crate::config::{IngestConfig, IngestSourceKind, ServerRegion};
 pub use registry_client::RegistryClient;
 pub use run::TargetOutcome;
+pub use source::{BlobSource, IngestSource, LocalDir, LocalSource, ManifestSource};
 pub use target::Target;
 
 /// Coalesces triggers of one region: a trigger during a run schedules
@@ -46,7 +50,8 @@ pub struct StatusEntry {
 
 pub struct Ingester {
     pub config: IngestConfig,
-    pub registry: RegistryClient,
+    /// Where runs read master data from (`ingest.source`).
+    pub source: IngestSource,
     pub targets: Vec<Arc<Target>>,
     regions: Vec<ServerRegion>,
     triggers: HashMap<ServerRegion, RegionTrigger>,
@@ -57,7 +62,7 @@ pub struct Ingester {
 
 /// Validate the section (names, cron, concurrency) before anything connects.
 pub fn validate(config: &IngestConfig) -> Result<()> {
-    if config.registry_url.trim().is_empty() {
+    if config.source == IngestSourceKind::Registry && config.registry_url.trim().is_empty() {
         bail!("ingest.registry_url is empty");
     }
     if config.targets.is_empty() {
@@ -134,8 +139,20 @@ pub(crate) fn database_identity(dsn: &str) -> String {
 }
 
 impl Ingester {
-    /// Load every target (schema, table lists) and connect lazily.
+    /// Load every target (schema, table lists) and connect lazily; reads the
+    /// registry at `registry_url` (`ingest.source: local` needs the master
+    /// directories: [`Ingester::open`] with [`IngestSource::from_config`]).
     pub async fn new(config: IngestConfig) -> Result<Self> {
+        if config.source == IngestSourceKind::Local {
+            bail!("ingest.source is local: open the ingester with its master directories");
+        }
+        let source = IngestSource::registry(&config);
+        Self::open(config, source).await
+    }
+
+    /// Load every target (schema, table lists) and connect lazily, reading
+    /// from `source`.
+    pub async fn open(config: IngestConfig, source: IngestSource) -> Result<Self> {
         validate(&config)?;
         let pool_size_floor = (2 * config.parse_concurrency + 1) as u32;
         let mut targets = Vec::new();
@@ -151,10 +168,20 @@ impl Ingester {
             };
             targets.push(Arc::new(Target::open(cfg.clone(), size).await?));
         }
-        Ok(Self::with_targets(config, targets))
+        Ok(Self::with_source(config, targets, source))
     }
 
+    /// Opened targets reading the registry at `registry_url`.
     pub fn with_targets(config: IngestConfig, targets: Vec<Arc<Target>>) -> Self {
+        let source = IngestSource::registry(&config);
+        Self::with_source(config, targets, source)
+    }
+
+    pub fn with_source(
+        config: IngestConfig,
+        targets: Vec<Arc<Target>>,
+        source: IngestSource,
+    ) -> Self {
         let mut regions: Vec<ServerRegion> = targets
             .iter()
             .flat_map(|t| t.cfg.regions.iter().copied())
@@ -166,7 +193,7 @@ impl Ingester {
             .map(|r| (*r, RegionTrigger::default()))
             .collect();
         Self {
-            registry: RegistryClient::new(&config.registry_url),
+            source,
             slots: tokio::sync::Semaphore::new(config.parse_concurrency.max(1)),
             config,
             targets,
@@ -185,20 +212,25 @@ impl Ingester {
     }
 
     /// Wait until the registry answers `/health` and refuse an fs registry
-    /// (its `blob/` URLs die with every publish).
-    pub async fn check_registry(&self) -> Result<()> {
+    /// (its `blob/` URLs die with every publish). A local source is checked
+    /// by every run instead (a directory the producer has not created yet
+    /// skips that region until it exists).
+    pub async fn check_source(&self) -> Result<()> {
+        let IngestSource::Registry(registry) = &self.source else {
+            return Ok(());
+        };
         let mut delay = std::time::Duration::from_secs(1);
         loop {
-            match self.registry.blob_store().await {
+            match registry.blob_store().await {
                 Ok(kind) if kind == "pg" => return Ok(()),
                 Ok(kind) => bail!(
                     "registry {} runs blob_store {kind:?}; the ingester requires `registry.blob_store: pg`",
-                    self.registry.base()
+                    registry.base()
                 ),
                 Err(e) => {
                     warn!(
                         "Registry {} not reachable yet ({:#}); retrying in {:?}",
-                        self.registry.base(),
+                        registry.base(),
                         e,
                         delay
                     );
@@ -209,12 +241,17 @@ impl Ingester {
         }
     }
 
+    /// [`Ingester::check_source`], under its name from before local sources.
+    pub async fn check_registry(&self) -> Result<()> {
+        self.check_source().await
+    }
+
     /// Reconcile one region now (all targets), waiting for a slot.
     pub async fn reconcile_region(&self, region: ServerRegion) -> Vec<(String, TargetOutcome)> {
         let _slot = self.slots.acquire().await;
         let started = std::time::Instant::now();
         let outcomes = run::reconcile_region(
-            &self.registry,
+            &self.source,
             &self.targets,
             region,
             self.config.stage_tables,

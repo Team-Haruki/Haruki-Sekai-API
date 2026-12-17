@@ -1009,13 +1009,33 @@ impl Default for RegistryConfig {
     }
 }
 
+/// Where `master_ingest` reads master data from (`ingest.source`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IngestSourceKind {
+    /// The registry's HTTP surface at `registry_url` (it must run
+    /// `blob_store: pg`).
+    #[default]
+    Registry,
+    /// This node's master directories: `servers.<region>.master_dir` and
+    /// `version_path` of the same config file, for every region a target
+    /// ingests (a single node without a registry).
+    Local,
+}
+
 /// Settings for the `master_ingest` binary: registry-driven ingest of master
 /// data into one or more databases (see
-/// `docs/master-registry-storage-and-ingest.md`, part B). Reads only the
-/// registry's HTTP surface; requires the registry to run `blob_store: pg`.
+/// `docs/master-registry-storage-and-ingest.md`, part B). Reads the
+/// registry's HTTP surface (it must run `blob_store: pg`), or with
+/// `source: local` this node's master directories.
 #[derive(Debug, Clone, Deserialize)]
 pub struct IngestConfig {
+    /// `registry` (default) or `local`.
+    #[serde(default)]
+    pub source: IngestSourceKind,
     /// Base URL of the master registry, e.g. `http://127.0.0.1:9998`.
+    /// Required with `source: registry`, unused with `local`.
+    #[serde(default)]
     pub registry_url: String,
     /// Listen address for the webhook, allow-shrink and health endpoints.
     #[serde(default = "default_ingest_listen")]

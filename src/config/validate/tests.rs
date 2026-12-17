@@ -639,3 +639,30 @@ fn private_addresses_include_tailnet_ranges() {
     assert_eq!(cleartext_public_host("http://example.com"), None);
     assert_eq!(cleartext_public_host(""), None);
 }
+
+/// `ingest.source: local` reads `servers.<region>.master_dir` for every
+/// region a target ingests, and no registry; the registry source needs its
+/// URL.
+#[test]
+fn ingest_source_needs_its_inputs() {
+    let local = "backend: {}\nservers:\n  jp: {master_dir: ./m/jp, version_path: ./v/jp.json}\n\
+                 ingest:\n  source: local\n  targets: [{name: main, dsn: \"postgres://h/d\", regions: [jp]}]\n";
+    assert_eq!(paths(local, Program::Ingest), Vec::<String>::new());
+    let two_regions = local.replace("regions: [jp]", "regions: [jp, en]");
+    assert_eq!(
+        paths(&two_regions, Program::Ingest),
+        ["servers.en.master_dir"]
+    );
+    let with_url = local.replace(
+        "  source: local\n",
+        "  source: local\n  registry_url: \"http://127.0.0.1:9998\"\n",
+    );
+    assert_eq!(paths(&with_url, Program::Ingest), ["ingest.registry_url"]);
+    let registry = local.replace("  source: local\n", "");
+    assert_eq!(paths(&registry, Program::Ingest), ["ingest.registry_url"]);
+    let explicit = local.replace(
+        "  source: local\n",
+        "  source: registry\n  registry_url: \"http://127.0.0.1:9998\"\n",
+    );
+    assert_eq!(paths(&explicit, Program::Ingest), Vec::<String>::new());
+}
