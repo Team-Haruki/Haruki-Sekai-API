@@ -17,8 +17,14 @@ file at startup (`src/config/`).
    Config key backend.ssl is not a setting haruki-sekai-api reads; it is ignored (...)
    ```
 
-   They are never refused, also not with `strict_config`.
-3. Secret indirections (`X_env`, `X_file`, below) are resolved.
+   They are never refused, also not with `strict_config`. The body of an external
+   `account_provider` (an internally tagged block serde_ignored cannot see into) lists its own
+   unknown keys (`servers.cn.account_provider.token_flie`); a `kind: local` block cannot, so keys
+   next to `kind: local` go unreported.
+3. Secret indirections (`X_env`, `X_file`, below) are resolved. Only a file that has an
+   indirection key is read a second time for it (untyped); a file without one is exactly the
+   typed parse. Neither read refuses a repeated key (the typed parse keeps the last one, and so
+   does the indirection lookup).
 4. Each binary runs the startup check for itself (`ConfigFile::startup_check(Program)`): the API
    logs every region's roles, then every binary logs its config problems.
 
@@ -30,10 +36,26 @@ breaks, e.g. a Docker or Kubernetes secret). Rules:
 
 - Set only one of `X`, `X_env` and `X_file`. An empty inline value (`X: ""`, as in the template)
   counts as unset, so it can stay next to `X_env`.
-- An unset or empty environment variable, and an unreadable or empty file, stop the start with
-  an error naming the setting, the variable or the file, never the value. A missing secret must
-  not silently become an empty token: for several settings empty means "off" (an empty
-  `sekai_user_jwt_signing_key` runs the API without authentication).
+- An unset or empty environment variable, and an unreadable or empty file, stop the start of a
+  binary that reads the setting, with an error naming the setting, the variable or the file,
+  never the value. A missing secret must not silently become an empty token: for several
+  settings empty means "off" (an empty `sekai_user_jwt_signing_key` runs the API without
+  authentication).
+- The binaries share one file, so a binary that never reads a setting does not need its secret:
+  it leaves the setting unset and logs `Config secret not resolved: ...; master_registry does not
+  read this setting, so it stays unset` (also with `strict_config`). Exporting the JWT key only
+  into the API's container therefore does not stop `master_registry` started with the same file.
+  What each binary leaves to the others (`secrets::reads`; everything else it resolves):
+
+  | Binary | Does not read |
+  |---|---|
+  | `haruki-sekai-api` | `registry`, `ingest`, `egress_relay` |
+  | `master_registry` | `backend.sekai_user_jwt_signing_key`, `database`, `redis`, `asset_updater_servers`, `ingest`, `egress_relay`; per region the AES keys, `upstreams`, `egress`, `account_sync`, `master_remote_source` |
+  | `master_ingest` | everything but `ingest`, `backend.internal_token`, `backend.internal_tokens.metrics` and `master_database.dsn` |
+  | `egress_relay` | everything but `egress_relay` |
+
+  Tools that load the file without a binary role (`run_ingest`, `bench_profile`) need every
+  indirection to resolve.
 - `_env` / `_file` keys next to a field that is not a secret are unknown keys (a warning).
 
 The secret fields (`src/config/secrets.rs`, `visit`; a test pins the list):
@@ -53,7 +75,8 @@ The secret fields (`src/config/secrets.rs`, `visit`; a test pins the list):
 
 The external account provider already reads its project token indirectly:
 `account_provider.token_env` names the variable, and `account_provider.token_file` is the file
-alternative (set one of the two).
+alternative (set one of the two). A `kind: external` block with neither key does not load, as
+when `token_env` was its only, required, key.
 
 `egress_relay.token` and `ingest.targets[].dsn` may now be left out of the file in favour of
 `token_env` / `dsn_env`; an empty value still refuses to start (`egress_relay.token must be set`,
@@ -110,8 +133,9 @@ Checks per binary:
   - a producer or syncer without `master_dir` / `version_path`
   - a standby without an upstream ranked above itself (priority below `local_priority`), or with
     `account_sync.peers`
-  - `account_sync.receive` with an external `account_provider` (no effect)
-  - `master_remote_source.url` on a region with its own accounts (ignored)
+  - `account_sync.receive` with an external `account_provider` (no effect). (A
+    `master_remote_source.url` next to `enabled: true` is no problem: the remote-account producer
+    takes over when the region's client fails to start.)
   - an enabled region without `api_url`, with an invalid AES key/IV pair (also the optional master
     pair), or without `account_dir` for local accounts; a remote producer's AES pair
   - an external account provider on a region that does not support one, without a valid
@@ -125,7 +149,8 @@ Checks per binary:
 - **master_registry**: `master_database.enabled` without a `dsn`; `blob_store: pg` without
   `state_dsn`; an invalid `music_metas.cron`; `subscribers` / `account_nodes` in clear to a public
   IP; for every region with `master_sync.source_url`: `master_dir`, `version_path`, `poll_cron`
-- **master_ingest**: no `ingest` section; an invalid `reconcile_cron`
+- **master_ingest**: no `ingest` section; an invalid `reconcile_cron` (trimmed, as the timer reads
+  it; blank disables the timer)
 - **egress_relay**: no `egress_relay` section; a `listen` that is not an `ip:port` on a private
   address (loopback, RFC 1918, 100.64.0.0/10 tailnet, link-local, IPv6 ULA); an empty `token` or
   `allow_hosts`
@@ -143,4 +168,5 @@ Private means loopback, RFC 1918, CGNAT 100.64.0.0/10 (tailnet), link-local and 
 
 `src/testdata/config/` holds production-shaped configs (primary, standby, registry, ingest,
 relay) reconstructed from the 2026-12-17 audit with placeholder values; a test requires zero
-problems and zero unknown keys for each, and for the example config.
+problems and zero unknown keys for each, and for the example config (apart from the empty JWT
+signing key it ships, which the API reports: the template starts without any variable exported).

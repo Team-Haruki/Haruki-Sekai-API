@@ -15,7 +15,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let file = Config::load_file()?;
+    let file = Config::load_file(Program::Relay)?;
     sekai_http::logging::init(&file.config.backend.log_level);
     info!(
         "Haruki Egress Relay v{} starting",

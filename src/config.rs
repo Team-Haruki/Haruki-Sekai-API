@@ -541,18 +541,54 @@ pub enum AccountProviderConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "ExternalAccountProviderFields")]
 pub struct ExternalAccountProviderConfig {
     pub base_url: String,
     pub group: String,
     /// Environment variable holding the provider's project token. Set this
-    /// or `token_file`, not both.
-    #[serde(default)]
+    /// or `token_file`, not both; a block with neither key does not parse
+    /// (as when `token_env` was the only, required, key).
     pub token_env: String,
     /// File holding the project token (trailing line breaks dropped), as an
     /// alternative to `token_env`.
-    #[serde(default)]
     pub token_file: String,
     pub account_keys: Vec<String>,
+    /// Keys of the block no setting reads. serde_ignored cannot see into the
+    /// internally tagged `account_provider`, so the block collects them and
+    /// the loader reports them as unknown keys.
+    pub unknown_keys: Vec<String>,
+}
+
+/// The `kind: external` block as written.
+#[derive(Deserialize)]
+struct ExternalAccountProviderFields {
+    base_url: String,
+    group: String,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    token_file: Option<String>,
+    account_keys: Vec<String>,
+    #[serde(flatten)]
+    unknown: secrets::Raw,
+}
+
+impl TryFrom<ExternalAccountProviderFields> for ExternalAccountProviderConfig {
+    type Error = &'static str;
+
+    fn try_from(fields: ExternalAccountProviderFields) -> Result<Self, Self::Error> {
+        if fields.token_env.is_none() && fields.token_file.is_none() {
+            return Err("account_provider (kind: external) needs token_env or token_file");
+        }
+        Ok(Self {
+            base_url: fields.base_url,
+            group: fields.group,
+            token_env: fields.token_env.unwrap_or_default(),
+            token_file: fields.token_file.unwrap_or_default(),
+            account_keys: fields.account_keys,
+            unknown_keys: fields.unknown.into_keys(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

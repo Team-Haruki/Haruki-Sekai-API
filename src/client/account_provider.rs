@@ -281,6 +281,7 @@ mod tests {
             token_env: token_env.into(),
             token_file: token_file.into(),
             account_keys: vec!["key".into()],
+            unknown_keys: Vec::new(),
         }
     }
 

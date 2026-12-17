@@ -26,7 +26,7 @@ type ClientInitTask = tokio::task::JoinHandle<Result<(ServerRegion, Arc<SekaiCli
 async fn main() -> anyhow::Result<()> {
     // Config is loaded before logging init so backend.log_level can seed the
     // default filter (RUST_LOG still wins); config errors go to stderr directly.
-    let file = match Config::load_file() {
+    let file = match Config::load_file(Program::Api) {
         Ok(file) => file,
         Err(e) => {
             eprintln!("Failed to load config: {}", e);

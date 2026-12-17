@@ -61,10 +61,12 @@ src/
   lib.rs                   – Public modules, AppState struct, RequestCoalescer alias
   config.rs                – YAML config structs with serde defaults (docs/configuration.md)
   config/
-    load.rs                – Config::load / load_file / from_yaml: the typed parse, the keys
-                             no setting reads (ConfigFile::unknown_keys, via serde_ignored)
+    load.rs                – Config::load / load_file(Program) / from_yaml: the typed parse,
+                             the keys no setting reads (ConfigFile::unknown_keys, via
+                             serde_ignored, plus the external account_provider's own)
     secrets.rs             – `X_env` / `X_file` indirection for every secret field (`visit`
-                             lists them)
+                             lists them; `reads`: which binary reads which; `Raw`: the
+                             untyped read that accepts repeated keys)
     roles.rs               – ServeRole / MasterRole: a region's roles inferred from the legacy
                              fields (what the API runs), declared `serve` / `master`
     validate.rs            – Config::validate(Program) (every problem, with its path),
@@ -1046,13 +1048,23 @@ unreachable one stops the server, because `db: None` is open mode. `apphash_sour
 
 Loading and checks (`src/config/`, `docs/configuration.md`):
 
-- Every binary loads with `Config::load_file()` and calls `ConfigFile::startup_check(Program)`
-  right after logging starts (the API before it binds or logs in). Keys no setting reads are
-  warned about with their path, never refused. `Config::load()` (secrets resolved, unknown keys
-  dropped) stays for tools
+- Every binary loads with `Config::load_file(Program)` and calls
+  `ConfigFile::startup_check(Program)` right after logging starts (the API before it binds or
+  logs in). Keys no setting reads are warned about with their path, never refused. A secret
+  indirection that cannot be resolved stops only a binary that reads the setting
+  (`secrets::reads`, conservative: when unsure, "reads"); the others leave it unset and warn
+  (`ConfigFile::unresolved_secrets`), so one shared file keeps working when a secret is mounted
+  into one container only. `Config::load()` (every secret resolved, unknown keys dropped) stays
+  for tools
 - The typed parse goes straight from the YAML text (`serde_ignored` over
   `serde_yaml::Deserializer`). Never round-trip the config through `serde_yaml::Value`: an
-  unquoted all-digit AES key would come back as a float, and errors would lose their location
+  unquoted all-digit AES key would come back as a float, errors would lose their location, and
+  `Value` refuses repeated keys the typed parse accepts (a file that starts today must keep
+  starting). The indirection pass reads the file a second time only when it has an `X_env` /
+  `X_file` key, as `secrets::Raw` (keeps repeated keys, last wins)
+- serde_ignored cannot see into an internally tagged enum (`account_provider`): such a block
+  collects its own unknown keys (`ExternalAccountProviderConfig::unknown_keys`, a flattened
+  `secrets::Raw`) and `load.rs` adds them
 - A secret setting (token, password, key, DSN, URL with credentials) goes into
   `secrets::visit` so it accepts `X_env` / `X_file`; `every_secret_field_is_covered` and the
   table in `docs/configuration.md` list them
@@ -1060,7 +1072,9 @@ Loading and checks (`src/config/`, `docs/configuration.md`):
   `config/validate.rs` for the binaries that read it (`Program`), with its dotted path and a test.
   Checks only report: by default the binary starts as before, `strict_config: true` refuses.
   The example config and every file in `src/testdata/config/` must keep validating with zero
-  problems and zero unknown keys (update a fixture only when production changes)
+  problems and zero unknown keys (update a fixture only when production changes); the example's
+  one exception is the API's report of its empty JWT signing key (inline, so the template starts
+  with no variable exported)
 - Region roles are derived (`ServerConfig::inferred_serve` / `inferred_master`) from the same
   conditions `main` and the scheduler act on; keep them in step when either changes. A declared
   `serve` / `master` is checked against them and changes nothing yet

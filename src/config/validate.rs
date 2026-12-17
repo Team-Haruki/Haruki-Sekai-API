@@ -196,8 +196,10 @@ impl Config {
             );
             return;
         };
-        if !ingest.reconcile_cron.is_empty() {
-            problems.cron("ingest.reconcile_cron".into(), &ingest.reconcile_cron);
+        // Trimmed, as the timer reads it: blank disables the timer.
+        let cron = ingest.reconcile_cron.trim();
+        if !cron.is_empty() {
+            problems.cron("ingest.reconcile_cron".into(), cron);
         }
     }
 
@@ -330,12 +332,9 @@ fn check_region_api(region: ServerRegion, server: &ServerConfig, problems: &mut 
              and refuses pushes)",
         );
     }
-    if server.enabled && !server.master_remote_source.url.is_empty() {
-        problems.push(
-            format!("{base}.master_remote_source.url"),
-            "is ignored: the region has its own accounts (enabled: true)",
-        );
-    }
+    // `master_remote_source.url` next to `enabled: true` is no problem: the
+    // remote-account producer takes over when the region's client fails to
+    // start (`collect_initialized_clients` leaves the region out).
 
     if server.enabled {
         check_client(region, &base, server, problems);
@@ -556,7 +555,8 @@ pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
 
 impl ConfigFile {
     /// What every binary does right after logging starts: warn about keys no
-    /// setting takes, log each region's roles (API), log every
+    /// setting takes and about secrets left unresolved in settings it does
+    /// not read, log each region's roles (API), log every
     /// [`Config::validate`] problem, and with `strict_config: true` fail
     /// when there is one.
     pub fn startup_check(&self, program: Program) -> anyhow::Result<()> {
@@ -565,6 +565,13 @@ impl ConfigFile {
                 "Config key {} is not a setting {} reads; it is ignored (a typo, or a key of \
                  another version?)",
                 key,
+                program.name()
+            );
+        }
+        for secret in &self.unresolved_secrets {
+            warn!(
+                "Config secret not resolved: {}; {} does not read this setting, so it stays unset",
+                secret,
                 program.name()
             );
         }

@@ -8,6 +8,7 @@ fn load(text: &str) -> ConfigFile {
     let read_file = |_: &str| Err(std::io::Error::other("no files in this test"));
     Config::from_yaml_with(
         text,
+        None,
         &Sources {
             env: &env,
             read_file: &read_file,
@@ -54,16 +55,20 @@ fn roles(text: &str) -> Vec<(ServerRegion, ServeRole, MasterRole)> {
 }
 
 /// The shipped template passes every check of every binary that reads it,
-/// with no key left over: operators start from it.
+/// with no key left over: operators start from it. The one exception is the
+/// empty signing key it ships (it starts without any variable exported, in
+/// open mode, as it always has), which the API reports.
 #[test]
 fn the_example_config_has_no_problem_and_no_unknown_key() {
     let file = load(EXAMPLE);
     assert!(file.unknown_keys.is_empty(), "{:?}", file.unknown_keys);
+    assert!(file.unresolved_secrets.is_empty());
+    assert_eq!(file.config.backend.sekai_user_jwt_signing_key, "");
     assert_eq!(
-        file.config.backend.sekai_user_jwt_signing_key, "env-value",
-        "the template reads the signing key from the environment"
+        paths(EXAMPLE, Program::Api),
+        ["backend.sekai_user_jwt_signing_key"]
     );
-    for program in [Program::Api, Program::Registry, Program::Ingest] {
+    for program in [Program::Registry, Program::Ingest] {
         assert_eq!(
             file.config.validate(program),
             Vec::<ConfigProblem>::new(),
@@ -72,6 +77,10 @@ fn the_example_config_has_no_problem_and_no_unknown_key() {
         );
     }
     assert!(!file.config.strict_config);
+    // It loads from the real process environment and files: no secret
+    // indirection that needs a variable.
+    let plain = Config::from_yaml(EXAMPLE).unwrap();
+    assert!(plain.unknown_keys.is_empty(), "{:?}", plain.unknown_keys);
 }
 
 /// The production nodes' configs (reconstructed in src/testdata/config) pass
@@ -292,10 +301,11 @@ fn each_region_fault_is_reported_at_its_setting() {
             "    account_sync: {receive: true}",
             vec!["servers.jp.upstreams"],
         ),
-        // A remote source next to local accounts is never used.
+        // A remote source next to local accounts is no problem: the remote
+        // producer takes over when the region's client fails to start.
         (
-            "    master_remote_source: {url: 'http://10.0.0.1:9999'}",
-            vec!["servers.jp.master_remote_source.url"],
+            "    enable_master_updater: true\n    master_updater_cron: '7 * * * * *'\n    master_remote_source: {url: 'http://10.0.0.1:9999'}",
+            vec![],
         ),
         // Tokens in clear to a public address.
         (
@@ -460,6 +470,18 @@ egress_relay:
         ]
     );
     assert_eq!(paths(yaml, Program::Ingest), ["ingest.reconcile_cron"]);
+    // Trimmed as the timer reads it: blank disables it, spaces around a
+    // valid cron are fine.
+    for cron in ["\" \"", "\" 0 */5 * * * * \""] {
+        let yaml = format!(
+            "backend: {{}}\ningest:\n  registry_url: \"http://127.0.0.1:9998\"\n  reconcile_cron: {cron}\n  targets: [{{name: main, dsn: \"postgres://h/d\"}}]\n"
+        );
+        assert_eq!(
+            paths(&yaml, Program::Ingest),
+            Vec::<String>::new(),
+            "{cron}"
+        );
+    }
     assert_eq!(
         paths(yaml, Program::Relay),
         [

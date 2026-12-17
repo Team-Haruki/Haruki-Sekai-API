@@ -8,7 +8,9 @@ strict_config: false
 # Secrets: every token, password, AES key, DSN and credential-carrying URL `X`
 # below may instead be given as `X_env: "<ENV VAR NAME>"` or `X_file: "<path>"`
 # (trailing line breaks dropped). Set only one of the three; an unset or empty
-# variable or an unreadable or empty file stops the start.
+# variable or an unreadable or empty file stops the start of every binary that
+# reads the setting (a binary that never reads it, e.g. master_registry for the
+# API's JWT key, leaves it unset and warns).
 proxy: ""
 jp_sekai_cookie_url: ""
 
@@ -34,9 +36,12 @@ backend:
   log_level: "INFO" # default filter for this crate's logs (console); RUST_LOG wins when set
   # Signing key of the x-haruki-sekai-token JWTs. With `database` enabled this
   # turns authentication on; with only one of the two the API runs open (a
-  # startup warning). Read here from the environment: export the variable, or
-  # write the key inline as sekai_user_jwt_signing_key: "...".
-  sekai_user_jwt_signing_key_env: "HARUKI_SEKAI_JWT_SIGNING_KEY"
+  # startup warning: set it before going public). To read it from the
+  # environment instead, replace this line with
+  # sekai_user_jwt_signing_key_env: "HARUKI_SEKAI_JWT_SIGNING_KEY" (the API then
+  # refuses to start while the variable is unset; master_registry and the other
+  # binaries started with this file do not read the key and only warn).
+  sekai_user_jwt_signing_key: ""
   # Shared secret other Haruki nodes must present (Authorization: Bearer ...)
   # to call this node's /internal/* endpoints. Grants every capability (legacy).
   # With it and internal_tokens empty the endpoints are disabled entirely (404).
