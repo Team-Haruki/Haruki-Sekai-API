@@ -34,10 +34,10 @@ backend:
   host: "0.0.0.0"
   port: 9999
   log_level: "INFO" # default filter for this crate's logs (console); RUST_LOG wins when set
-  # Signing key of the x-haruki-sekai-token JWTs. With `database` enabled this
-  # turns authentication on; with only one of the two the API runs open (a
-  # startup warning: set it before going public). To read it from the
-  # environment instead, replace this line with
+  # Signing key of the x-haruki-sekai-token JWTs (simple JWT, see `auth`). With
+  # `database` enabled this turns authentication on; with only one of the two
+  # simple JWT stays off (a startup warning: set it before going public). To
+  # read it from the environment instead, replace this line with
   # sekai_user_jwt_signing_key_env: "HARUKI_SEKAI_JWT_SIGNING_KEY" (the API then
   # refuses to start while the variable is unset; master_registry and the other
   # binaries started with this file do not read the key and only warn).
@@ -73,8 +73,43 @@ backend:
   # under database/master_database) are ignored; existing files that still carry
   # them keep working. TLS and access logs belong to the reverse proxy in front.
 
+# Public API authentication (haruki-sekai-api; docs/auth.md). Two schemes, each
+# switched on its own; a request is checked by the scheme of the header it
+# sends (x-haruki-sekai-token: simple JWT; Authorization: Bearer: Hydra), and a
+# refused token is never tried against the other scheme. Neither on = open
+# mode: every /api route and /image/{server}/mysekai are public (a loud startup
+# warning; /health shows "auth":{"mode":"open"}). A scheme that is enabled but
+# misses a setting stops the start. Without this section the API runs as
+# before: simple JWT when `database` is enabled and
+# backend.sekai_user_jwt_signing_key is set, open mode otherwise.
+auth:
+  # simple_jwt:
+  #   # true: on (an empty signing key or no users database stops the start);
+  #   # false: off. Left out: derived as described above. The token's exp is
+  #   # checked only when it has one.
+  #   enabled: true
+  hydra:
+    # JWT access tokens of the portal's Ory Hydra, checked locally against its
+    # signing keys (JWKS); no call to the portal per request.
+    enabled: false
+    issuer: "" # the tokens' iss, exactly (Hydra's urls.self.issuer, usually ending in /)
+    # jwks_url: "" # default: issuer + .well-known/jwks.json
+    audience: [] # accepted aud values (one must match); empty: aud not checked
+    required_scopes: [] # every token must carry all of these (scp list or scope string)
+    # A scope per region, {region} = jp/en/tw/kr/cn; empty: a token with the
+    # required scopes may call every region. At least one of audience,
+    # required_scopes and region_scope_template must be set.
+    region_scope_template: "" # e.g. "sekai:{region}"
+    # algorithms: ["RS256", "ES256"] # asymmetric only (RS*, PS*, ES256, ES384)
+    # Last fetched key set, loaded at startup: a restart while the portal is
+    # down keeps accepting tokens. "" disables the disk cache.
+    jwks_cache_path: "Data/auth/hydra_jwks.json"
+    jwks_refresh_secs: 300 # scheduled key fetch
+    jwks_min_refresh_secs: 30 # least time between fetches an unknown key id triggers
+    jwks_timeout_secs: 5 # bound of one key fetch
+
 database:
-  enabled: true # set it to false if not using database (the API then runs in open mode)
+  enabled: true # the users database of simple JWT (auth); false: simple JWT stays off (open mode unless auth.hydra is on)
   dsn: "postgres://user:pass@host:port/database?sslmode=disable" # postgres://, sqlite:// or mysql://
   max_connections: 25
 

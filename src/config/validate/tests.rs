@@ -445,6 +445,41 @@ fn half_configured_auth_runs_open_and_is_a_problem() {
     }
 }
 
+/// With `auth.simple_jwt.enabled` set the legacy half-configured warnings
+/// do not apply (an enabled but unusable scheme is a startup error instead,
+/// `Config::auth_settings`), and with Hydra on a half-configured simple JWT
+/// is not open mode.
+#[test]
+fn explicit_auth_switches_replace_the_legacy_warnings() {
+    for yaml in [
+        "backend: {sekai_user_jwt_signing_key: k}\nauth: {simple_jwt: {enabled: false}}",
+        "backend: {}\ndatabase: {enabled: true, dsn: 'postgres://h/d'}\nauth: {simple_jwt: {enabled: false}}",
+    ] {
+        assert_eq!(paths(yaml, Program::Api), Vec::<String>::new(), "{yaml}");
+    }
+    let hydra = "backend: {sekai_user_jwt_signing_key: k}\nauth: {hydra: {enabled: true, issuer: 'https://p/', audience: a}}";
+    let found = problems(hydra, Program::Api);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("database.enabled: "), "{found:?}");
+    assert!(
+        found[0].contains("only Hydra tokens are accepted"),
+        "{found:?}"
+    );
+    assert!(!found[0].contains("open mode"), "{found:?}");
+}
+
+/// The production nodes keep simple JWT on, derived as before (their files
+/// have no `auth` section).
+#[test]
+fn production_shaped_api_configs_keep_simple_jwt() {
+    for (name, text) in [("primary", PRIMARY), ("standby", STANDBY)] {
+        let settings = load(text).config.auth_settings().unwrap();
+        assert!(settings.simple_jwt.is_some(), "{name}");
+        assert!(settings.hydra.is_none(), "{name}");
+        assert!(settings.simple_jwt_derived, "{name}");
+    }
+}
+
 #[test]
 fn registry_ingest_and_relay_sections_are_checked_for_their_binary() {
     let yaml = r#"

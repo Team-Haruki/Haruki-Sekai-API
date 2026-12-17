@@ -129,8 +129,10 @@ impl Config {
         servers
     }
 
-    /// The legacy auth switch: simple JWT needs both the users database and
-    /// a signing key; with only one of them the API runs open.
+    /// The legacy auth switch: without `auth.simple_jwt.enabled`, simple
+    /// JWT needs both the users database and a signing key; with only one of
+    /// them it stays off (open mode unless Hydra is on). An explicit switch
+    /// is checked by [`Config::auth_settings`] instead (a startup error).
     fn check_users_database(&self, problems: &mut Problems) {
         let database = &self.database;
         let has_key = !self.backend.sekai_user_jwt_signing_key.is_empty();
@@ -141,18 +143,27 @@ impl Config {
                  and the API does not start",
             );
         }
+        if self.auth.simple_jwt.enabled.is_some() {
+            return;
+        }
+        let effect = if self.auth.hydra.enabled {
+            "simple JWT (x-haruki-sekai-token) stays off; only Hydra tokens are accepted"
+        } else {
+            "the public API runs without authentication (open mode)"
+        };
         if database.enabled && !has_key {
             problems.push(
                 "backend.sekai_user_jwt_signing_key",
-                "is empty while database.enabled is true: the public API runs without \
-                 authentication (open mode)",
+                format!("is empty while database.enabled is true: {effect}"),
             );
         }
         if !database.enabled && has_key {
             problems.push(
                 "database.enabled",
-                "is false while backend.sekai_user_jwt_signing_key is set: the public API runs \
-                 without authentication (open mode); enable the users database or drop the key",
+                format!(
+                    "is false while backend.sekai_user_jwt_signing_key is set: {effect}; enable \
+                     the users database or drop the key"
+                ),
             );
         }
     }

@@ -122,9 +122,13 @@ them; the API checks before it binds or logs in.
 Checks per binary:
 
 - **haruki-sekai-api**
-  - auth: `database.enabled` without a `dsn`; the users database without
-    `backend.sekai_user_jwt_signing_key`, or the key without the database (either way the public
-    API runs open); `master_database.enabled` without a `dsn`
+  - auth: `database.enabled` without a `dsn`; without `auth.simple_jwt.enabled`, the users
+    database without `backend.sekai_user_jwt_signing_key`, or the key without the database (either
+    way simple JWT stays off: open mode unless `auth.hydra` is on); `master_database.enabled`
+    without a `dsn`. A scheme that is enabled in the `auth` section but cannot work (no key or
+    users database for `simple_jwt.enabled: true`; no `issuer`, a bad URL, no restriction on the
+    tokens, an unknown algorithm for `hydra`) is not a problem but a startup error, `strict_config`
+    or not (`Config::auth_settings`, [auth.md](auth.md))
   - roles: a declared `serve` / `master` that disagrees with the settings
   - a standby that also runs the master producer (every run logs in with the pushed accounts)
   - a region that both produces master data and pulls it (`master_sync.source_url`)

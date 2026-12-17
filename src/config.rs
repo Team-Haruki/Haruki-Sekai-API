@@ -8,11 +8,13 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
+mod auth;
 mod load;
 mod roles;
 mod secrets;
 mod validate;
 
+pub use auth::{AuthSettings, HydraSettings, SimpleJwtSettings, REGION_SCOPE_PLACEHOLDER};
 pub use load::ConfigFile;
 pub use roles::{MasterRole, RegionRoles, ServeRole};
 pub use validate::{ConfigProblem, Program};
@@ -133,6 +135,134 @@ fn addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
         wild.ip().is_unspecified() && (wild.is_ipv6() || other.is_ipv4())
     };
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
+}
+
+/// How the public API authenticates its callers (`auth`; `docs/auth.md`).
+/// Two schemes, each switched on its own: simple JWT (`x-haruki-sekai-token`,
+/// the users database) and Hydra OAuth2 access tokens (`Authorization:
+/// Bearer`). Both off is open mode. A file without this section runs exactly
+/// as before: simple JWT on when the users database and the signing key are
+/// both set, open otherwise. Resolved by [`Config::auth_settings`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub simple_jwt: SimpleJwtConfig,
+    #[serde(default)]
+    pub hydra: HydraConfig,
+}
+
+/// `auth.simple_jwt`: the `x-haruki-sekai-token` JWT (HS256, signed with
+/// `backend.sekai_user_jwt_signing_key`), granted per server by the users
+/// database (`database`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SimpleJwtConfig {
+    /// `true`: on, and a missing signing key or users database stops the
+    /// start. `false`: off. Absent: on exactly when `database.enabled` and
+    /// the signing key are both set (the behaviour before this setting).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `auth.hydra`: JWT access tokens of an Ory Hydra (or any OAuth2 server
+/// publishing a JWKS), validated locally against its signing keys.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HydraConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The `iss` the tokens carry, compared exactly (Hydra's
+    /// `urls.self.issuer`, usually with a trailing `/`). Required.
+    #[serde(default)]
+    pub issuer: String,
+    /// Where the signing keys are published. Empty: the issuer (without a
+    /// trailing `/`) + `/.well-known/jwks.json`.
+    #[serde(default)]
+    pub jwks_url: String,
+    /// Accepted audiences: a token must name at least one of them in `aud`.
+    /// Empty: `aud` is not checked (then `required_scopes` or
+    /// `region_scope_template` must restrict the tokens).
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub audience: Vec<String>,
+    /// Scopes every token must carry (`scp` list or `scope` string).
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub required_scopes: Vec<String>,
+    /// A scope a token must carry for the region it calls, `{region}`
+    /// replaced by the region's lower-case code (`sekai:{region}` →
+    /// `sekai:jp`). Empty: a token with the required scopes may call every
+    /// region.
+    #[serde(default)]
+    pub region_scope_template: String,
+    /// Signature algorithms accepted (asymmetric only). Default RS256, ES256.
+    #[serde(default = "default_hydra_algorithms")]
+    pub algorithms: Vec<String>,
+    /// Last fetched key set on disk: loaded at startup, so a restart while
+    /// the issuer is unreachable keeps validating tokens. Empty: no disk
+    /// cache.
+    #[serde(default = "default_hydra_jwks_cache_path")]
+    pub jwks_cache_path: String,
+    /// Seconds between two scheduled key fetches.
+    #[serde(default = "default_hydra_jwks_refresh_secs")]
+    pub jwks_refresh_secs: u64,
+    /// Least seconds between two fetches a token with an unknown key id
+    /// triggers (key rotation); also the retry interval while no key set is
+    /// loaded.
+    #[serde(default = "default_hydra_jwks_min_refresh_secs")]
+    pub jwks_min_refresh_secs: u64,
+    /// Bound of one key fetch, in seconds.
+    #[serde(default = "default_hydra_jwks_timeout_secs")]
+    pub jwks_timeout_secs: u64,
+}
+
+impl Default for HydraConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: String::new(),
+            jwks_url: String::new(),
+            audience: Vec::new(),
+            required_scopes: Vec::new(),
+            region_scope_template: String::new(),
+            algorithms: default_hydra_algorithms(),
+            jwks_cache_path: default_hydra_jwks_cache_path(),
+            jwks_refresh_secs: default_hydra_jwks_refresh_secs(),
+            jwks_min_refresh_secs: default_hydra_jwks_min_refresh_secs(),
+            jwks_timeout_secs: default_hydra_jwks_timeout_secs(),
+        }
+    }
+}
+
+fn default_hydra_algorithms() -> Vec<String> {
+    vec!["RS256".to_string(), "ES256".to_string()]
+}
+fn default_hydra_jwks_cache_path() -> String {
+    "Data/auth/hydra_jwks.json".to_string()
+}
+fn default_hydra_jwks_refresh_secs() -> u64 {
+    300
+}
+fn default_hydra_jwks_min_refresh_secs() -> u64 {
+    30
+}
+fn default_hydra_jwks_timeout_secs() -> u64 {
+    5
+}
+
+/// A list setting that also takes a single string (`audience: "api"`).
+fn deserialize_one_or_many<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(value)) if value.is_empty() => Vec::new(),
+        Some(OneOrMany::One(value)) => vec![value],
+        Some(OneOrMany::Many(values)) => values,
+    })
 }
 
 fn default_host() -> String {
@@ -1074,6 +1204,10 @@ pub struct Config {
     #[serde(default)]
     pub redis: RedisConfig,
     pub backend: BackendConfig,
+    /// How the public API authenticates callers (`docs/auth.md`). Absent:
+    /// as before this setting (see [`AuthConfig`]).
+    #[serde(default)]
+    pub auth: AuthConfig,
     #[serde(default)]
     pub database: DatabaseConfig,
     #[serde(default)]
