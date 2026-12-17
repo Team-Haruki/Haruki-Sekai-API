@@ -146,7 +146,8 @@ would otherwise pass. Rule 6 refuses it whatever `audience` and `issuer` say: Hy
 tokens always carry `client_id` (an ID token names its client only in `aud`) and never `nonce`,
 `at_hash` or `c_hash`. The refusal is `401 Invalid token: an ID token is not an access token`
 (or `... no client_id (not an access token)`); a `typ` such as `id_token+jwt` is `401 Invalid
-token: token type "..." is not an access token`. `auth_time`, `acr` and `amr` are allowed (RFC
+token: token type "..." is not an access token` (the type is quoted as sent, cut to 32
+characters). `auth_time`, `acr` and `amr` are allowed (RFC
 9068 access tokens may carry them).
 
 ### Signing keys

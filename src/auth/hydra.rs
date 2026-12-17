@@ -45,13 +45,20 @@ struct HydraClaims {
 /// `application/` prefix). Absent is accepted too.
 const ACCESS_TOKEN_TYPES: [&str; 2] = ["jwt", "at+jwt"];
 
+/// How much of a refused `typ` the refusal (and its log line) quotes: the
+/// header is unverified, so its length is the caller's choice.
+const MAX_QUOTED_TYPE_CHARS: usize = 32;
+
 /// Why a token header's `typ` is not an access token's, if it is not.
 fn token_type_reason(typ: Option<&str>) -> Option<String> {
     let typ = typ?;
     let lower = typ.to_ascii_lowercase();
     let bare = lower.strip_prefix("application/").unwrap_or(&lower);
-    (!ACCESS_TOKEN_TYPES.contains(&bare))
-        .then(|| format!("token type {typ:?} is not an access token"))
+    (!ACCESS_TOKEN_TYPES.contains(&bare)).then(|| {
+        let quoted: String = typ.chars().take(MAX_QUOTED_TYPE_CHARS).collect();
+        let cut = if quoted.len() < typ.len() { "..." } else { "" };
+        format!("token type {quoted:?}{cut} is not an access token")
+    })
 }
 
 #[derive(Debug, Deserialize)]

@@ -447,6 +447,19 @@ async fn the_header_type_must_be_an_access_token_type() {
             "{typ}"
         );
     }
+    // The type is unverified and its length the caller's choice: the
+    // refusal (and the log line) quote at most 32 characters of it.
+    let long = format!("x{}", "y".repeat(4096));
+    assert_eq!(
+        id(check(&hydra, &key.sign_typed(Some(&long), &good), "jp").await),
+        refused(
+            StatusCode::UNAUTHORIZED,
+            &format!(
+                "Invalid token: token type {:?}... is not an access token",
+                &long[..32]
+            )
+        )
+    );
 }
 
 #[tokio::test]

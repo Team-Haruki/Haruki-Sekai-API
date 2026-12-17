@@ -714,7 +714,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - Hydra: `iss` exact, `exp` required, `aud` required when `audience` is set, scopes from `scp`
   or `scope`. Never accept an OIDC ID token as an access token, whatever `audience` / `issuer`
   say: a non-empty `client_id` is required, `nonce` / `at_hash` / `c_hash` refuse, a header
-  `typ` other than `JWT` / `at+jwt` refuses; `allowed_client_ids` (when set) is enforced (403). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
+  `typ` other than `JWT` / `at+jwt` refuses (the refusal quotes at most 32 chars of the
+  unverified `typ`); `allowed_client_ids` (when set) is enforced (403). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
   at most once per `jwks_min_refresh_secs` (single flight), a window only those fetches use (the
   startup and scheduled fetches never consume it, or a rotated key is refused until it reopens;
   a token whose waited-for fetch failed does not fetch again, or the refusal takes two fetch
