@@ -327,10 +327,12 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - The standby loads a pushed set before acknowledging it (`import_accounts` reloads); do
   not rely on the account watcher for that. Pushes use a client that refuses redirects
 - Role guard (`api::internal::standby_refusal`): for a region with `account_sync.receive`
-  the node refuses peers' `sekai-api`, `sekai-image`, `login-probe`, `game-stream` and
-  `PUT /internal/egress` with a `no_client` envelope (a target fault for every caller
-  version, so a misrouted peer moves on; nothing logs in). Pushes, app identity, master
-  reads, `GET /internal/egress` stay allowed. The standby's own fallback is its router's
+  the node refuses peers' `sekai-api`, `sekai-image`, `login-probe` and `game-stream`
+  with a `no_client` envelope (a target fault for every caller version, so a misrouted
+  peer moves on; nothing logs in). Pushes, app identity, master reads and
+  `GET`/`PUT /internal/egress` stay allowed (the switch is operator control, logs nothing
+  in, and the standby may need it while it serves through a primary IP ban).
+  `is_standby` is false on an external `account_provider` (receive has no effect there). The standby's own fallback is its router's
   `TargetKind::Local`, which calls the client directly and never passes the guard; keep it
   that way. Check new `/internal` endpoints that log in or touch sessions against it.
   `Config::forwarding_to_standby` warns at startup when a master's `upstreams` or

@@ -704,10 +704,10 @@ async fn internal_success_bodies_are_exact() {
         &std::collections::HashMap::new(),
     );
     let state = Arc::new(state);
-    // A standby region refuses the relay endpoints (login probe, egress
-    // switch) from peers, so their bytes are pinned on the same node with JP
-    // not marked a standby in the node's config; the account push needs the
-    // standby config. The client is the same.
+    // A standby region refuses the login probe from peers, so the bytes are
+    // pinned on the same node with JP not marked a standby in the node's
+    // config; the account push needs the standby config. The client is the
+    // same.
     let serving = {
         let mut serving = (*state).clone();
         serving

@@ -132,12 +132,11 @@ accounts logged out and logs one in only when its own router falls back to the l
 (the master does not answer). That fallback calls the client directly and never goes through
 `/internal`, so it is not affected by what follows.
 
-A standby region refuses the endpoints that would make it log in, or drop its sessions, on a
-peer's behalf:
+A standby region refuses the endpoints that would make it log in on a peer's behalf:
 
 | Refused for a standby region | Answer |
 |---|---|
-| `POST /internal/sekai-api`, `POST /internal/sekai-image`, `POST /internal/game-stream`, `PUT /internal/egress` | 200 envelope `{"ok":false,"kind":"no_client","message":"<region> is a standby region on this node (account_sync.receive): ..."}` |
+| `POST /internal/sekai-api`, `POST /internal/sekai-image`, `POST /internal/game-stream` | 200 envelope `{"ok":false,"kind":"no_client","message":"<region> is a standby region on this node (account_sync.receive): ..."}` |
 | `POST /internal/login-probe` | 200 probe object with `ok: false`, `kind: "no_client"` and the same message |
 
 `no_client` is what a node that does not serve the region at all answers, so every caller,
@@ -145,9 +144,14 @@ of any version, treats it as a target fault: a region router moves on to its nex
 (and counts it toward that target's breaker), a remote-account producer fails that check.
 Nothing on the standby logs in. Every other endpoint works as before for a standby region:
 `POST /internal/accounts`, `POST /internal/app-identity`, the master reads,
-`POST /internal/master-updated`, `GET /internal/egress` and `/metrics`. The check reads only
-the node's own config (`servers.<region>.account_sync.receive`); a region that is not a
-standby is unaffected.
+`POST /internal/master-updated`, `GET /internal/egress`, `PUT /internal/egress` and
+`/metrics`. The egress switch stays open on purpose: it is the operator's control
+(`egress_admin`), it logs nothing in (it only makes sessions log in again through the new
+route on their next use), and a standby that serves through a primary IP ban may need its
+route moved or held without a restart. The check reads only the node's own config
+(`servers.<region>.account_sync.receive`); a region that is not a standby is unaffected,
+and neither is a region on an external `account_provider`, where `receive` has no effect
+(it logs in with the provider's sessions like a master and refuses pushes).
 
 A master must therefore never send game calls to its standby. At startup a node warns about
 every `upstreams` entry and `master_remote_source` whose URL is one of the same region's

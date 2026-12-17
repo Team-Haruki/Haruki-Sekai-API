@@ -358,7 +358,7 @@ pub fn router_breaker_state(region: ServerRegion, target: &str, state: f64) {
 
 /// A peer's `/internal` call this node refused because the region is a
 /// standby here (`endpoint`: `sekai_api`, `sekai_image`, `login_probe`,
-/// `game_stream`, `egress_switch`).
+/// `game_stream`).
 pub fn internal_standby_refusal(region: ServerRegion, endpoint: &'static str) {
     counter!(names::INTERNAL_STANDBY_REFUSALS, "region" => region.as_str(), "endpoint" => endpoint)
         .increment(1);

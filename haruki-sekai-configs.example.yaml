@@ -317,9 +317,8 @@ servers:
     # the standby an `upstreams` entry for the master with a priority below
     # local_priority, so it serves from its own copy only when the master
     # cannot. A standby region refuses peers' /internal/sekai-api,
-    # sekai-image, login-probe, game-stream and PUT /internal/egress (answered
-    # as no_client), so never list a standby in the master's upstreams or
-    # master_remote_source.
+    # sekai-image, login-probe and game-stream (answered as no_client), so
+    # never list a standby in the master's upstreams or master_remote_source.
     # account_sync:
     #   peers:
     #     - url: "http://<standby-node>:9999"

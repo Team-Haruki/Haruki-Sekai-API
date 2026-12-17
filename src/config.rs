@@ -584,8 +584,12 @@ impl ServerConfig {
     /// A standby region: its accounts are pushed here by the master
     /// (`account_sync.receive`). It logs in only for its own router's local
     /// fallback, never for a peer (`api::internal` refuses relays for it).
+    ///
+    /// A region on an external `account_provider` is never a standby: it
+    /// logs in with the provider's sessions like a master, pushes are
+    /// refused and `account_sync.receive` has no effect there.
     pub fn is_standby(&self) -> bool {
-        self.account_sync.receive
+        self.account_sync.receive && matches!(self.account_provider, AccountProviderConfig::Local)
     }
 }
 
@@ -1481,5 +1485,29 @@ servers:
         );
         assert!(config.servers[&ServerRegion::Kr].is_standby());
         assert!(!config.servers[&ServerRegion::Cn].is_standby());
+    }
+
+    // `account_sync.receive` has no effect on a region with an external
+    // account provider (it logs in like a master and refuses pushes), so
+    // such a region is not a standby and serves peers normally.
+    #[test]
+    fn external_provider_region_is_never_a_standby() {
+        let server: ServerConfig = serde_yaml::from_str(
+            r#"
+account_sync:
+  receive: true
+account_provider:
+  kind: external
+  base_url: "http://provider"
+  group: g
+  token_env: TOKEN
+  account_keys: [a]
+"#,
+        )
+        .unwrap();
+        assert!(server.account_sync.receive);
+        assert!(!server.is_standby());
+        let server: ServerConfig = serde_yaml::from_str("{account_sync: {receive: true}}").unwrap();
+        assert!(server.is_standby());
     }
 }

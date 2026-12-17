@@ -39,10 +39,17 @@ pub fn start(
     let mut http = None;
     for (region, server) in &config.servers {
         let sync = &server.account_sync;
+        let tag = region.as_str().to_uppercase();
+        if sync.receive && matches!(server.account_provider, AccountProviderConfig::External(_)) {
+            warn!(
+                "{} account_sync.receive ignored for external accounts: the region logs in with \
+                 the provider's sessions and is not a standby",
+                tag
+            );
+        }
         if sync.peers.is_empty() {
             continue;
         }
-        let tag = region.as_str().to_uppercase();
         if matches!(server.account_provider, AccountProviderConfig::External(_)) {
             warn!("{} account sync peers ignored for external accounts", tag);
             continue;

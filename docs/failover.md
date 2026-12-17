@@ -154,10 +154,11 @@ servers:
   serve it does the standby log an account in and serve the call itself. When the master
   is back, calls go to it again and its sessions log in again on their next use.
 - The standby serves only its own callers. For a region it receives, it refuses peers'
-  `/internal/sekai-api`, `sekai-image`, `login-probe`, `game-stream` and
-  `PUT /internal/egress` with a `no_client` envelope, which a peer's router treats as a
-  target fault and moves past. Account pushes, app identity pushes, master reads and
-  `GET /internal/egress` keep working. So the master never lists the standby in its
+  `/internal/sekai-api`, `sekai-image`, `login-probe` and `game-stream` with a
+  `no_client` envelope, which a peer's router treats as a target fault and moves past.
+  Account pushes, app identity pushes, master reads and `GET`/`PUT /internal/egress` keep
+  working, so an operator can still move or hold the standby's route while it serves
+  through a primary IP ban. So the master never lists the standby in its
   `upstreams` or `master_remote_source` (the master warns at startup when it does); see
   `docs/internal-protocol.md`, "Standby regions".
 - The tokens above can be narrowed to one capability each (`docs/internal-protocol.md`):

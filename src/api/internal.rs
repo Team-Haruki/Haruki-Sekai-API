@@ -93,13 +93,15 @@ fn error_envelope(e: &AppError) -> InternalApiResponse {
 /// A standby holds the master's accounts logged out: its sessions log in
 /// only when its own router falls back to the local client (that path calls
 /// the client directly and never comes through here). A peer that asks it to
-/// run a game call, a login probe or a byte stream, or to switch its egress,
-/// would make it log in (or drop its sessions) beside the master, and the two
-/// would displace each other's sessions. The refusal is answered as
-/// `no_client`, the answer of a node that does not serve the region at all:
-/// every caller, of any version, treats it as a target fault and moves on to
-/// its next target, and nothing here logs in. Account pushes, app identity,
-/// master reads and the egress report stay allowed.
+/// run a game call, a login probe or a byte stream would make it log in
+/// beside the master, and the two would displace each other's sessions. The
+/// refusal is answered as `no_client`, the answer of a node that does not
+/// serve the region at all: every caller, of any version, treats it as a
+/// target fault and moves on to its next target, and nothing here logs in.
+/// Account pushes, app identity, master reads and the egress report and
+/// switch stay allowed: `PUT /internal/egress` is the operator's control
+/// (`egress_admin`), it logs nothing in, and a standby serving through a
+/// primary IP ban may need its route moved without a restart.
 fn standby_refusal(
     state: &AppState,
     region: ServerRegion,
@@ -222,10 +224,6 @@ pub async fn put_egress(
             )));
         }
     };
-    if let Some(refused) = standby_envelope(&state, region, "egress_switch", "PUT /internal/egress")
-    {
-        return refused;
-    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -1159,11 +1157,11 @@ mod tests {
     }
 
     // A standby holds the master's accounts logged out. A peer must not make
-    // it log in or act for it (relay, probe, byte stream, egress switch):
+    // it log in or act for it (relay, probe, byte stream):
     // those are refused as `no_client`, which a caller's router takes as a
     // target fault and moves past. Pushes, app identity and the egress report
-    // still work, and the standby's own router still falls back to its local
-    // client when the master does not answer.
+    // and switch still work, and the standby's own router still falls back to
+    // its local client when the master does not answer.
     #[tokio::test]
     async fn standby_refuses_peer_game_calls_but_keeps_its_own_fallback() {
         use crate::telemetry::{names, testing};
@@ -1222,11 +1220,6 @@ mod tests {
                 paths::GAME_STREAM,
                 serde_json::json!({"server": "jp", "path": "/stream"}),
             ),
-            (
-                "PUT",
-                paths::EGRESS,
-                serde_json::json!({"server": "jp", "hold": true}),
-            ),
         ];
         for (method, path, body) in refused {
             let response = call(&app, method, path, body).await;
@@ -1238,7 +1231,21 @@ mod tests {
             let message = body["message"].as_str().unwrap();
             assert!(message.contains("standby"), "{message}");
         }
-        assert!(!client.egress.status().hold, "the switch was not applied");
+        // The egress switch is the operator's control and logs nothing in:
+        // it stays available, so a standby serving through a primary IP ban
+        // can have its route held or moved without a restart.
+        let switched = json_body(
+            call(
+                &app,
+                "PUT",
+                paths::EGRESS,
+                serde_json::json!({"server": "jp", "hold": true}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(switched["ok"], true, "{switched}");
+        assert!(client.egress.status().hold, "the switch was applied");
         let report =
             json_body(call(&app, "GET", paths::EGRESS, serde_json::Value::Null).await).await;
         assert_eq!(report["ok"], true);
@@ -1252,7 +1259,7 @@ mod tests {
         );
         assert_eq!(
             capture.counter(names::INTERNAL_STANDBY_REFUSALS, &[("region", "jp")]),
-            5
+            4
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reached the game");
 
