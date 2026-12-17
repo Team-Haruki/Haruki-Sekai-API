@@ -628,19 +628,20 @@ pub fn nuverse_unmapped_positions(schema: Option<&str>, count: u64) {
     }
 }
 
-static SCHEMA_BUNDLES: LazyLock<Mutex<HashMap<ServerRegion, String>>> =
-    LazyLock::new(Mutex::default);
-
 /// Info-style gauge: the `gameVersion` of the schema bundle a Nuverse region
-/// restores with (`unknown` without a manifest) carries 1, the one it
-/// replaced (in this process) drops to 0.
-pub fn nuverse_schema_bundle(region: ServerRegion, game_version: &str) {
-    let previous = SCHEMA_BUNDLES
-        .lock()
-        .insert(region, game_version.to_string());
-    if let Some(previous) = previous.filter(|p| p != game_version) {
-        gauge!(names::NUVERSE_SCHEMA_BUNDLE, "region" => region.as_str(), "game_version" => previous)
-            .set(0.0);
+/// restores with (`unknown` without a manifest) carries 1; `replaced`, the
+/// one that schema restored with before a switch, drops to 0. The schema
+/// names what it replaced: a process-wide "last published" per region would
+/// zero a bundle another schema of the region (the master producer's) still
+/// restores with, and lets unrelated schemas race on one shared value.
+pub fn nuverse_schema_bundle(region: ServerRegion, game_version: &str, replaced: Option<&str>) {
+    if let Some(replaced) = replaced.filter(|r| *r != game_version) {
+        gauge!(
+            names::NUVERSE_SCHEMA_BUNDLE,
+            "region" => region.as_str(),
+            "game_version" => replaced.to_string()
+        )
+        .set(0.0);
     }
     gauge!(
         names::NUVERSE_SCHEMA_BUNDLE,
