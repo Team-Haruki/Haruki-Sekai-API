@@ -113,6 +113,13 @@ src/
                              session token, token rotation, route-alive report, the
                              per-route request metric)
     account.rs             – CP and Nuverse account types, SekaiAccount trait
+    credentials.rs         – CredentialSource: where a region's accounts come from
+                             (LocalFiles, PushedSet on a standby, ProviderSource), each
+                             owning load/reload, login credential, call decoration and
+                             login-failure classification; account file parsing, the
+                             pushed-set store (SYNCED_ACCOUNTS_FILE)
+    account_provider.rs    – External account provider HTTP client and the per-account
+                             Provider credential state (revision, deferral)
     session.rs             – AccountSession with per-account locking: ApiGuard (proof the
                              api lock is held) and LoginGuard (login lock, api lock under it)
     helper.rs              – CookieHelper, VersionHelper (standalone file reader kept for lib
@@ -318,6 +325,33 @@ master splits, `/internal/game-stream`; mode `Raw`). Rules:
   in maintenance too. Never collapse it again, and never narrow the other relogin failures:
   they must keep triggering the standby fallback
 
+### Credential Sources (`client/credentials.rs`)
+A region client gets its accounts from one `CredentialSource`, chosen from its config by
+`credentials::for_server`: `ProviderSource` (`account_provider: external`, never a
+standby), `PushedSet` (`ServerConfig::is_standby`: `account_sync.receive` on local
+accounts) or `LocalFiles`. Rules:
+
+- The client never branches on the account kind (`session.provider()`,
+  `account_sync.receive`): it asks its source. Loading and reloading (`load`: file sources
+  read the directory, a Provider re-reads every session's credential in place), the
+  storage setup (`prepare`), pushes (`import`, standby only; `export`), updates (`updates`:
+  directory watcher or Provider polling), first use (`first_use`: a Provider logs in under
+  the call's api lock), the login credential (`login_credential`: payload and device id), the
+  per-call check and device id (`decorate_call`), and login-failure classification
+  (`classify_login_failure`: a Provider 403/500 is `LoginFailure::Credential`, re-read,
+  retried once with a different fingerprint, deferred when it stays rejected)
+- `logs_in_at_load` is false for `PushedSet` (a standby never logs in at load: the master
+  is logged in with the same accounts) and for `ProviderSource` (logs in on first use)
+- A reload keeps the session of every unchanged account (`AccountSession::loaded_from`, the
+  account as loaded, whatever a login changed since), token included; new and changed
+  accounts get new sessions, removed ones leave the pool. Only `LocalFiles` logs in at a
+  reload: new sessions and kept ones without a usable login. So the account watcher's
+  reload right after a push (the standby's "double reload") changes nothing, and an
+  unrelated file edit does not log every account in again
+- Account file formats, the pushed set's 0600 atomic write and the export order (files
+  sorted by path) are unchanged; a new source implements the trait and is picked in
+  `for_server`
+
 ### Version Identity (`client/version_state.rs`)
 A region's version identity is the version file (`servers.<region>.version_path`), the state
 last applied from it and the identity request headers (`X-App-Version`, `X-App-Hash`,
@@ -414,7 +448,10 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   new route before their next call. Tokens are never reused across routes
 - `reload_accounts` drops an account only when another account logged in and its own
   error is not transient. When every login fails the accounts are kept: the cause is
-  the route or the identity, and an empty pool would need a restart
+  the route or the identity, and an empty pool would need a restart. Kept sessions that
+  are logged in are not logged in again; when only the reload's own logins leave the
+  decision open (a non-transient failure, no success), kept sessions log in one at a time
+  until one succeeds, as the witness the rule needs
 - Failback (`egress_failback: auto`) probes the primary with one login every 30 min,
   doubling to 6 h; `PUT /internal/egress {server, egress?, hold?}` switches or holds a
   route without a restart, `GET /internal/egress` reports every region
@@ -439,9 +476,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `account_sync.peers` (`POST /internal/accounts`). There is no endpoint that returns
   credentials, so a leaked internal token cannot be used to read accounts. Never log
   account JSON
-- A standby (`account_sync.receive`) loads only `<account_dir>/synced-accounts.json`
-  (owner-only, written atomically), ignores other account files, and does not log in at
-  load: the same account logged in on two nodes displaces the other's session. Its
+- A standby (`account_sync.receive`, `PushedSet`) loads only
+  `<account_dir>/synced-accounts.json` (owner-only, written atomically), ignores other
+  account files, and does not log in at load: the same account logged in on two nodes
+  displaces the other's session. A reload keeps the sessions of unchanged accounts with
+  their logins. Its
   sessions log in on first use, which happens only when its router cannot hand the call
   to the master (`upstreams` entry with a priority below `local_priority`)
 - An empty pushed set and a set with an invalid account are refused whole. The one

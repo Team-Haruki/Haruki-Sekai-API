@@ -82,6 +82,8 @@ request sent to the game per route (`docs/metrics.md`).
   per account, not one per request.
 - A pushed app identity (`POST /internal/app-identity`) or an account reload resets the
   gate, so recovery is immediate once the cause is fixed.
+- An account reload (an account-file change) keeps the session of every unchanged account,
+  login included. Only new and changed accounts, and sessions that lost their login, log in.
 
 ### Operating it
 
@@ -153,7 +155,8 @@ servers:
   account directory or files with no usable account do not: that looks like a broken
   mount, and the standby keeps what it has.
 - The standby stores the set in `synced-accounts.json` (owner-only), loads nothing else
-  from that directory, and does not log in.
+  from that directory, and does not log in. A push that changes some accounts keeps the
+  sessions of the others, so an account that logged in to serve a call keeps its login.
 - A call that reaches the standby goes to the master first. Only when the master cannot
   serve it does the standby log an account in and serve the call itself. "Cannot serve"
   is a target fault: the master's sessions, accounts or route failed (a relogin that did

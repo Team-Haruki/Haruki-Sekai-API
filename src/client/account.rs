@@ -37,7 +37,7 @@ pub trait SekaiAccount: Send + Sync {
     fn dump(&self) -> Result<Vec<u8>, AppError>;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SekaiAccountCP {
     #[serde(
         rename = "userId",
@@ -96,7 +96,7 @@ impl SekaiAccount for SekaiAccountCP {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SekaiAccountNuverse {
     #[serde(
         alias = "userId",
@@ -166,7 +166,7 @@ impl SekaiAccount for SekaiAccountNuverse {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountType {
     CP(SekaiAccountCP),
     Nuverse(SekaiAccountNuverse),

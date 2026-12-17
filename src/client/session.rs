@@ -7,7 +7,12 @@ use super::account::{AccountType, SekaiAccount};
 use super::account_provider::ProviderAccount;
 
 enum SessionAccount {
-    Local(Mutex<AccountType>),
+    /// A file account (local or pushed): the account as it is now (a
+    /// Nuverse login may move its user id) and as it was loaded.
+    Local {
+        account: Mutex<AccountType>,
+        loaded: AccountType,
+    },
     Provider(ProviderAccount),
 }
 
@@ -30,7 +35,10 @@ pub struct AccountSession {
 
 impl AccountSession {
     pub fn new(account: AccountType) -> Self {
-        Self::from_account(SessionAccount::Local(Mutex::new(account)))
+        Self::from_account(SessionAccount::Local {
+            loaded: account.clone(),
+            account: Mutex::new(account),
+        })
     }
 
     pub(super) fn from_provider(key: String) -> Self {
@@ -84,7 +92,7 @@ impl AccountSession {
 
     pub fn user_id(&self) -> String {
         match self.account.as_ref() {
-            SessionAccount::Local(account) => account.lock().user_id().to_string(),
+            SessionAccount::Local { account, .. } => account.lock().user_id().to_string(),
             SessionAccount::Provider(account) => account
                 .state
                 .lock()
@@ -95,15 +103,25 @@ impl AccountSession {
     }
 
     pub fn set_user_id(&self, user_id: String) {
-        if let SessionAccount::Local(account) = self.account.as_ref() {
+        if let SessionAccount::Local { account, .. } = self.account.as_ref() {
             account.lock().set_user_id(user_id);
+        }
+    }
+
+    /// Whether this is a file account session loaded from exactly `account`
+    /// (whatever its logins changed since): a reload keeps such a session,
+    /// with its token, instead of replacing it.
+    pub(super) fn loaded_from(&self, account: &AccountType) -> bool {
+        match self.account.as_ref() {
+            SessionAccount::Local { loaded, .. } => loaded == account,
+            SessionAccount::Provider(_) => false,
         }
     }
 
     pub(super) fn provider(&self) -> Option<&ProviderAccount> {
         match self.account.as_ref() {
             SessionAccount::Provider(account) => Some(account),
-            SessionAccount::Local(_) => None,
+            SessionAccount::Local { .. } => None,
         }
     }
 
@@ -163,7 +181,7 @@ impl AccountSession {
 
     pub fn dump_account(&self) -> Result<Vec<u8>, crate::error::AppError> {
         match self.account.as_ref() {
-            SessionAccount::Local(account) => account.lock().dump(),
+            SessionAccount::Local { account, .. } => account.lock().dump(),
             SessionAccount::Provider(account) => account
                 .state
                 .lock()
@@ -217,7 +235,7 @@ impl LoginGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::account::{AccountType, SekaiAccountNuverse};
+    use super::super::account::{AccountType, SekaiAccount, SekaiAccountNuverse};
     use super::AccountSession;
 
     fn dummy_session() -> AccountSession {
@@ -284,5 +302,25 @@ mod tests {
         let dumped = session.dump_account().unwrap();
         let restored: serde_json::Value = rmp_serde::from_slice(&dumped).unwrap();
         assert_eq!(restored["userID"], 42);
+    }
+
+    // A reload recognises a session by the account it was loaded from, not
+    // by what its logins changed since (a Nuverse login may move the user
+    // id), and never matches a Provider session.
+    #[test]
+    fn sessions_are_matched_by_their_loaded_account() {
+        let loaded = AccountType::Nuverse(SekaiAccountNuverse {
+            user_id: "1".to_string(),
+            device_id: String::new(),
+            access_token: String::new(),
+        });
+        let session = dummy_session();
+        assert!(session.loaded_from(&loaded));
+        session.set_user_id("42".to_string());
+        assert!(session.loaded_from(&loaded));
+        let mut other = loaded.clone();
+        other.set_user_id("42".to_string());
+        assert!(!session.loaded_from(&other));
+        assert!(!AccountSession::from_provider("key".to_string()).loaded_from(&loaded));
     }
 }
