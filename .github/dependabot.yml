@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directories: ["/", "/tools/ent_generator"]
+    directories: ["/", "/tools/schemagen"]
     schedule:
       interval: weekly
       day: monday

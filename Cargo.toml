@@ -5,7 +5,7 @@
 members = [".", "crates/sekai-core", "crates/sekai-crypto", "crates/sekai-http", "crates/sekai-internal", "crates/sekai-schema"]
 default-members = [".", "crates/sekai-core", "crates/sekai-crypto", "crates/sekai-http", "crates/sekai-internal", "crates/sekai-schema"]
 # A separate Cargo project (its own lock file), not a workspace member.
-exclude = ["tools/ent_generator"]
+exclude = ["tools/schemagen"]
 resolver = "2"
 
 [workspace.package]
