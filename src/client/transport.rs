@@ -13,7 +13,8 @@
 //!   a Provider login, which reads its token itself);
 //! - an HTTP answer on the active route is reported to the egress pool
 //!   (`note_route_alive`) for game calls and images;
-//! - every exchange is counted (`haruki_sekai_game_http_requests_total`).
+//! - every exchange sent is counted (`haruki_sekai_game_http_requests_total`;
+//!   a request that could not be built never left and is not).
 //!
 //! Which route an exchange takes is the caller's decision (the active route,
 //! or a standby / the primary for a probe): the verdicts that need logins
@@ -156,21 +157,19 @@ impl<'a> GameTransport<'a> {
         let exchange = request.exchange;
         let header_timeout = request.header_timeout;
         let provider_login = exchange == Exchange::Login && request.device_id.is_some();
-        let outcome = match self.build(route, request) {
-            Err(error) => Err(SendFailure::Network(error)),
-            Ok(built) => match header_timeout {
-                Some(limit) => {
-                    match tokio::time::timeout(limit, route.client.execute(built)).await {
-                        Ok(result) => result.map_err(SendFailure::Network),
-                        Err(_) => Err(SendFailure::HeaderTimeout),
-                    }
-                }
-                None => route
-                    .client
-                    .execute(built)
-                    .await
-                    .map_err(SendFailure::Network),
+        // A request that cannot be built (an invalid configured header) was
+        // never sent: it is not counted.
+        let built = self.build(route, request).map_err(SendFailure::Network)?;
+        let outcome = match header_timeout {
+            Some(limit) => match tokio::time::timeout(limit, route.client.execute(built)).await {
+                Ok(result) => result.map_err(SendFailure::Network),
+                Err(_) => Err(SendFailure::HeaderTimeout),
             },
+            None => route
+                .client
+                .execute(built)
+                .await
+                .map_err(SendFailure::Network),
         };
         let result = match &outcome {
             Ok(response) => {

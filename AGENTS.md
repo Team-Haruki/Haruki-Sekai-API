@@ -276,8 +276,14 @@ standby/failback probes, the Nuverse login metadata, CP images and blobs. Rules:
 - Game calls and CP images go through `SekaiClient::send_api` (`Target::Api` / `Target::Image`):
   the account's api lock is held from before the token is read (`Sent`) until the response
   headers are in, so the token the response rotates is stored before the next call on the
-  account reads it; a GET is retried once on a network failure. Logins and metadata reads
-  require the caller to hold the api lock
+  account reads it; a game-call GET is retried once on a network failure. Logins and metadata
+  reads require the caller to hold the api lock
+- CP images are reachable without auth (the public image routes), so they must never crowd
+  out game calls: `get_cp_image` takes the account's image slot (`AccountSession::lock_image`)
+  before queueing for the api lock (at most one image in front of a game call per account), is
+  tried once (no retry) and gets its headers within `IMAGE_HEADER_TIMEOUT` (10 s); the body is
+  read after the lock is released. A game call waits behind at most one image, for at most
+  that long
 - The transport is a borrowed view built per call (`SekaiClient::transport`), so it always
   sees the client's current `egress` pool and `headers`
 
@@ -816,6 +822,8 @@ the current `v3.24` index.
    only when the whole path is content hashes (`ImageKind::content_addressed`: the music score).
    Thumbnails are keyed by an object id that may survive an edit, so they are never kept. Never
    add per-user data to that cache; the mysekai route stays authenticated and uncached
+   A CP fetch shares the bot account with game calls; see "Game Transport" for how images are
+   kept from holding them up (one image slot per account, one attempt, 10 s header bound)
 
 ### Adding a New Error Variant
 1. Add variant to `AppError` enum in `src/error.rs`

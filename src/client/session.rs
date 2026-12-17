@@ -17,6 +17,9 @@ pub struct AccountSession {
     pub session_token: Arc<Mutex<Option<String>>>,
     api_lock: Arc<tokio::sync::Mutex<()>>,
     login_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Taken by a CP image fetch before it queues for `api_lock`, so at most
+    /// one image is ever in front of a game call on this account.
+    image_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set when the session must log in before its next call: it never logged
     /// in, or its token was minted on an egress route the region has left.
     needs_login: Arc<AtomicBool>,
@@ -45,6 +48,7 @@ impl AccountSession {
             session_token: Arc::new(Mutex::new(None)),
             api_lock: Arc::new(tokio::sync::Mutex::new(())),
             login_lock: Arc::new(tokio::sync::Mutex::new(())),
+            image_lock: Arc::new(tokio::sync::Mutex::new(())),
             needs_login: Arc::new(AtomicBool::new(false)),
             login_epoch: Arc::new(AtomicU64::new(0)),
         }
@@ -127,6 +131,14 @@ impl AccountSession {
     /// reentrant and `call_api_with_timeout` re-acquires `api_lock`.
     pub async fn lock_login(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.login_lock.lock().await
+    }
+
+    /// The account's image slot: a CP image fetch holds it while it waits
+    /// for and holds the api lock. Images queue here, outside the api lock's
+    /// queue, so any number of them (the public image routes take no auth)
+    /// put at most one image in front of a game call on the account.
+    pub(super) async fn lock_image(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.image_lock.lock().await
     }
 
     pub fn get_session_token(&self) -> Option<String> {

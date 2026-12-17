@@ -64,7 +64,8 @@ With `egress_failback: auto` the master logs one account in through the primary 
 
 Only game API traffic follows the active route: game calls, logins, the Nuverse login
 metadata and the CP images and blobs fetched with an account (which also count toward
-the route's failures when they get no answer). CDN downloads and public thumbnails keep
+the route's failures when they get no answer, including no response headers within 10 s;
+an image is tried once). CDN downloads and public thumbnails keep
 using the node's default client. `haruki_sekai_game_http_requests_total` shows every
 request sent to the game per route (`docs/metrics.md`).
 

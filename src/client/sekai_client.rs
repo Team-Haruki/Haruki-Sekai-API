@@ -60,7 +60,17 @@ pub struct SekaiClient {
     /// Serializes cookie refresh (client-wide state) so concurrent requests that
     /// all observe expired cookies do not each hit the cookie service.
     cookie_lock: tokio::sync::Mutex<()>,
+    /// How long a CP image fetch may wait for its response headers
+    /// ([`IMAGE_HEADER_TIMEOUT`]; tests shorten it).
+    image_header_timeout: Duration,
 }
+
+/// Bound on a CP image fetch's response headers. The fetch holds the
+/// account's api lock until they arrive, so this (with the single attempt)
+/// is the longest a stalled image can hold up the game calls queued on that
+/// account. The body is read after the lock is released, within the route
+/// client's own timeout.
+const IMAGE_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl SekaiClient {
     /// Build the shared reqwest client. Every region uses identical settings (only
@@ -239,6 +249,7 @@ impl SekaiClient {
             session_index: AtomicUsize::new(0),
             accounts_changed: tokio::sync::Notify::new(),
             cookie_lock: tokio::sync::Mutex::new(()),
+            image_header_timeout: IMAGE_HEADER_TIMEOUT,
         };
         Ok(client)
     }
@@ -1006,8 +1017,14 @@ impl SekaiClient {
         info!("Account #{} {} {}", user_id, method, path);
         // Only idempotent requests are retried at the network layer: a timed-out
         // POST/PUT may already have been executed server-side, so resending it
-        // risks double-executing the game action.
-        let max_attempts = if method == reqwest::Method::GET { 2 } else { 1 };
+        // risks double-executing the game action. An image is tried once: it
+        // holds the account's api lock, and a retry would double how long a
+        // stalled one holds up the game calls queued behind it.
+        let max_attempts = if method == reqwest::Method::GET && exchange == Exchange::Api {
+            2
+        } else {
+            1
+        };
         let packed = match data {
             Some(body_data) => Some(Bytes::from(self.cryptor.pack(body_data)?)),
             None => None,
@@ -2241,24 +2258,35 @@ impl SekaiClient {
     }
 
     /// GET an image or blob on the CP API host with an account's session,
-    /// like any game call: under the account's api lock, with the token as
-    /// it is now (rotated by the response), through the active egress route
-    /// (an answer clears its call-failure streak, no answer counts toward
-    /// it), a GET retried once on a network failure. Any status but 200 is
-    /// an error; there is no session recovery.
+    /// like a game call: under the account's api lock, with the token as it
+    /// is now (rotated by the response), through the active egress route (an
+    /// answer clears its call-failure streak, no answer counts toward it).
+    /// Any status but 200 is an error; there is no session recovery.
+    ///
+    /// The public image routes take no auth, so images must not be able to
+    /// crowd out the game calls sharing the account: a fetch first takes the
+    /// account's image slot (`AccountSession::lock_image`), so at most one
+    /// image waits for or holds the api lock, and it is tried once with its
+    /// headers due within [`IMAGE_HEADER_TIMEOUT`]. A game call queued on the
+    /// account waits behind at most one image, for at most that long.
     async fn get_cp_image(&self, relative_path: &str) -> Result<Vec<u8>, AppError> {
         let session = self.get_session().ok_or(AppError::NoClientAvailable)?;
         let path_clean = relative_path.trim_start_matches('/');
-        let (resp, _sent) = self
-            .send_api::<()>(
+        let (resp, _sent) = {
+            let _image_slot = session.lock_image().await;
+            self.send_api::<()>(
                 &session,
                 reqwest::Method::GET,
                 Target::Image(path_clean),
                 None,
                 None,
-                SendTimeouts::default(),
+                SendTimeouts {
+                    total: None,
+                    headers: Some(self.image_header_timeout),
+                },
             )
-            .await?;
+            .await?
+        };
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(AppError::Unknown {
@@ -5680,6 +5708,158 @@ mod tests {
             "each session logged in on the new route"
         );
         standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A request that cannot be built was never sent: it is not counted as
+    // a network error (or at all), and nothing reaches the game host.
+    #[tokio::test]
+    async fn the_transport_does_not_count_a_request_it_could_not_build() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let (url, recorded, server) = spawn_recorder("application/octet-stream", Vec::new()).await;
+        let (client, root) = make_client(ServerRegion::Kr, &url).await;
+        client
+            .headers
+            .lock()
+            .insert("bad header".to_string(), "x".to_string());
+        let account = session(ServerRegion::Kr, "1");
+        let transport = client.transport();
+        let (epoch, route) = transport.active_route();
+        let request = game_request(Exchange::Api, transport.url("/api/x"), None, None);
+        assert!(matches!(
+            transport.send(route, Some(epoch), &account, request).await,
+            Err(SendFailure::Network(_))
+        ));
+        assert!(recorded.lock().is_empty());
+        assert_eq!(
+            capture.counter(names::GAME_HTTP_REQUESTS, &[("region", "kr")]),
+            0
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A game host that answers game calls (`/api/...`) at once and images
+    /// after `image_delay`, counting the image requests it receives.
+    async fn spawn_slow_images(
+        image_delay: Duration,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let images: Arc<AtomicUsize> = Arc::default();
+        let app = {
+            let images = images.clone();
+            Router::new().fallback(move |uri: axum::http::Uri| {
+                let images = images.clone();
+                async move {
+                    if !uri.path().starts_with("/api/") {
+                        images.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(image_delay).await;
+                    }
+                    AxumResponse::builder()
+                        .status(200)
+                        .header("content-type", "image/png")
+                        .body(Body::from(vec![1u8]))
+                        .unwrap()
+                }
+            })
+        };
+        let (url, task) = spawn_app(app).await;
+        (url, images, task)
+    }
+
+    async fn wait_for_image(images: &AtomicUsize) {
+        while images.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // The public image routes take no auth, so any number of images can be
+    // asked for at once. However many are queued on an account, a game call
+    // on it waits behind at most one of them.
+    #[tokio::test]
+    async fn queued_cp_images_cannot_starve_game_calls() {
+        let delay = Duration::from_millis(300);
+        let (url, images, server) = spawn_slow_images(delay).await;
+        let (client, root) = make_client(ServerRegion::Jp, &url).await;
+        let client = Arc::new(client);
+        let account = session(ServerRegion::Jp, "1");
+        account.set_session_token(Some("token".to_string()));
+        client.sessions.write().push(account.clone());
+
+        let fetches: Vec<_> = (0..8)
+            .map(|i| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    client
+                        .get_cp_custom_profile_card_thumbnail(&format!("{i}"))
+                        .await
+                })
+            })
+            .collect();
+        wait_for_image(&images).await;
+        let started = std::time::Instant::now();
+        let response = client.get(&account, "/system", None).await.unwrap();
+        let waited = started.elapsed();
+        assert_eq!(response.status(), 200);
+        // Behind all eight images it would wait about 8 x 300 ms.
+        assert!(
+            waited < delay * 3,
+            "the game call waited {waited:?} behind queued images"
+        );
+        for fetch in fetches {
+            assert_eq!(fetch.await.unwrap().unwrap(), vec![1]);
+        }
+        assert_eq!(images.load(Ordering::SeqCst), 8);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A stalled image holds the account for its header bound only, once: it
+    // is not retried, so a game call queued behind it is not held up for a
+    // second attempt and the pause between.
+    #[tokio::test]
+    async fn a_stalled_cp_image_holds_the_account_once_for_its_header_bound() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let (url, images, server) = spawn_slow_images(Duration::from_secs(30)).await;
+        let (mut client, root) = make_client(ServerRegion::En, &url).await;
+        client.image_header_timeout = Duration::from_millis(300);
+        let client = Arc::new(client);
+        let account = session(ServerRegion::En, "1");
+        account.set_session_token(Some("token".to_string()));
+        client.sessions.write().push(account.clone());
+
+        let fetch = tokio::spawn({
+            let client = client.clone();
+            async move { client.get_cp_custom_music_score("c").await }
+        });
+        wait_for_image(&images).await;
+        let started = std::time::Instant::now();
+        let response = client.get(&account, "/system", None).await.unwrap();
+        let waited = started.elapsed();
+        assert_eq!(response.status(), 200);
+        // A retried image would hold it 300 ms + 1 s + 300 ms.
+        assert!(
+            waited < Duration::from_millis(900),
+            "the game call waited {waited:?} behind a stalled image"
+        );
+        assert!(matches!(
+            fetch.await.unwrap(),
+            Err(AppError::NetworkError(_))
+        ));
+        assert_eq!(images.load(Ordering::SeqCst), 1, "an image is tried once");
+        assert_eq!(
+            capture.counter(
+                names::GAME_HTTP_REQUESTS,
+                &[
+                    ("region", "en"),
+                    ("exchange", "image"),
+                    ("result", "header_timeout"),
+                ],
+            ),
+            1
+        );
+        server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
