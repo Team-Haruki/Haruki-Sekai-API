@@ -9,6 +9,7 @@
 //! registry's, or an owner's `master_sync.notify`). A trigger never chooses
 //! the data: every run reads the source's current manifest.
 
+pub mod engine_version;
 pub mod http;
 pub mod registry_client;
 pub mod run;

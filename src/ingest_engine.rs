@@ -588,6 +588,92 @@ fn json_to_sea_value_for_column(
     json_to_sea_value(val, col_type)
 }
 
+/// The generic conversion's output on a fixed probe set, as text: how JSON
+/// keys map onto columns (`map_target_columns`) and what every column type
+/// makes of every JSON value shape (`json_to_sea_value_for_column`, on a table
+/// without a transform). `ingest::engine_version` pins its SHA-256: a change
+/// here is a change of what every table is written as, and must be recorded
+/// as an engine revision (rewrite everything) or as equivalent (no rewrite).
+#[cfg(test)]
+pub(crate) fn conversion_probe() -> String {
+    use sea_orm::sea_query::Value as V;
+    fn render(value: &V) -> String {
+        match value {
+            V::BigInt(v) => format!("bigint:{v:?}"),
+            V::Double(v) => format!("double:{v:?}"),
+            V::Bool(v) => format!("bool:{v:?}"),
+            V::String(v) => format!("string:{v:?}"),
+            V::Json(v) => format!(
+                "json:{}",
+                v.as_ref().map_or("None".to_string(), |j| j.to_string())
+            ),
+            other => format!("other:{other:?}"),
+        }
+    }
+    let mut out = String::new();
+    let columns: HashMap<String, String> = [
+        ("game_id", "int64"),
+        ("seq", "int64"),
+        ("assetbundle_name", "string"),
+        ("costume3_d_id", "int64"),
+        ("power1_bonus_rate", "float64"),
+        ("is_medal_displayed", "bool"),
+        ("card_parameters", "json.RawMessage"),
+    ]
+    .into_iter()
+    .map(|(c, t)| (c.to_string(), t.to_string()))
+    .collect();
+    let keys: Vec<String> = [
+        "id",
+        "_id",
+        "Id",
+        "gameId",
+        "seq",
+        "assetbundleName",
+        "assetbundle_name",
+        "costume3dId",
+        "power1BonusRate",
+        "IsMedalDisplayed",
+        "cardParameters",
+        "serverRegion",
+        "unknownKey",
+        "__ENUM__",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    for mapped in map_target_columns(&keys, &columns) {
+        out.push_str(&format!(
+            "key {} -> {}:{}\n",
+            mapped.json_key, mapped.db_col, mapped.col_type
+        ));
+    }
+    let values: Vec<Value> = serde_json::from_str(
+        r#"[null, true, false, 0, -1, 7, 9223372036854775807, 18446744073709551615,
+            -9223372036854775808, 1.5, -0.25, 1e300, "12", " 7 ", "1.25", "true",
+            " false ", "x", "", [], [1, "a"], {}, {"a": 1, "b": [null]}]"#,
+    )
+    .expect("probe values");
+    let empty = serde_json::Map::new();
+    for col_type in [
+        "int64",
+        "int32",
+        "int",
+        "float64",
+        "float32",
+        "float",
+        "bool",
+        "string",
+        "json.RawMessage",
+        "other",
+    ] {
+        for value in &values {
+            let converted = json_to_sea_value_for_column("probe", &empty, "c", value, col_type);
+            out.push_str(&format!("{col_type} {value} -> {}\n", render(&converted)));
+        }
+    }
+    out
+}
+
 /// Tag of the per-table value transforms `build_rows` applies beyond the
 /// generic conversion, folded into the registry ingest's mapping hash so a
 /// change rewrites only that table. Change a tag whenever its transform's

@@ -21,10 +21,11 @@ use crate::ingest_engine::{
 };
 use sekai_core::tables::BUILTIN_PROTECTED_TABLES;
 
-/// Bumped whenever value conversion, key normalization or the write SQL
-/// changes, so every target re-ingests every table once (mapping hash). A
-/// transform of one table's values changes `table_transform_tag` instead.
-pub const ENGINE_VERSION: &str = "1";
+/// Part of every mapping hash: a new version re-ingests every table on every
+/// target once. Derived from the revision log in `engine_version` (a test ties
+/// it to the conversion's behaviour); a transform of one table's values
+/// changes `table_transform_tag` instead.
+pub use super::engine_version::ENGINE_VERSION;
 
 /// Staging table for the file being written (per connection, dropped at
 /// commit and after each file).
