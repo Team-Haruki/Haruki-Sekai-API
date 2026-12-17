@@ -39,7 +39,8 @@ pub struct ProducerSnapshot {
     /// one was still running does not count).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_check_at: Option<u64>,
-    /// `ok`, `no_change`, `failed` or `backoff` (`MasterRunResult`).
+    /// `ok`, `no_change`, `failed`, `backoff` or `maintenance`
+    /// (`MasterRunResult`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_result: Option<&'static str>,
     /// Unix ms of the last check that ended `ok` or `no_change`.
@@ -49,8 +50,8 @@ pub struct ProducerSnapshot {
     /// `lastSuccessAt`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ProducerFailure>,
-    /// Checks that failed in a row (a held-back check neither adds nor
-    /// resets; a success resets).
+    /// Checks that failed in a row (a held-back check and one that found
+    /// the game under maintenance neither add nor reset; a success resets).
     pub consecutive_failures: u32,
     /// Unix ms until which the failing version is held back.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +107,11 @@ impl ProducerStatus {
         self.snapshot.lock().clone()
     }
 
+    /// The last finished check's result, if any.
+    pub fn last_result(&self) -> Option<&'static str> {
+        self.snapshot.lock().last_result
+    }
+
     /// Record a finished check; `retry_at` is when a held-back version is
     /// attempted again. Returns the new state.
     pub(crate) fn record(
@@ -126,7 +132,9 @@ impl ProducerStatus {
             MasterRunResult::Failed => {
                 snapshot.consecutive_failures = snapshot.consecutive_failures.saturating_add(1);
             }
-            MasterRunResult::Backoff => {}
+            // Maintenance is the game's doing, not the producer's: it
+            // neither extends nor ends a failure streak.
+            MasterRunResult::Backoff | MasterRunResult::Maintenance => {}
         }
         if let Some((step, kind)) = outcome.failure {
             snapshot.last_error = Some(ProducerFailure {
@@ -224,6 +232,42 @@ mod tests {
         assert_eq!(ok.data_version.as_deref(), Some("6.0.0.49"));
         assert!(ok.last_success_at.is_some());
         assert_eq!(ok.last_error.unwrap().step, "version_check", "kept");
+    }
+
+    // Maintenance is recorded as its own result and leaves the failure
+    // streak, the last error and the backoff as they were.
+    #[test]
+    fn maintenance_neither_adds_to_nor_resets_the_failure_streak() {
+        let status = ProducerStatus::default();
+        let maintenance = status.record(&CheckOutcome::of(MasterRunResult::Maintenance), None);
+        assert_eq!(maintenance.last_result, Some("maintenance"));
+        assert_eq!(maintenance.consecutive_failures, 0);
+        assert!(maintenance.last_error.is_none() && maintenance.last_success_at.is_none());
+        assert_eq!(status.last_result(), Some("maintenance"));
+
+        status.record(
+            &CheckOutcome::failed("download", Some("network_error")),
+            None,
+        );
+        let retry_at = Instant::now() + std::time::Duration::from_secs(60);
+        let failed = status.record(&CheckOutcome::failed("version_check", None), Some(retry_at));
+        assert_eq!(failed.consecutive_failures, 2);
+        for _ in 0..5 {
+            let during = status.record(
+                &CheckOutcome::of(MasterRunResult::Maintenance),
+                Some(retry_at),
+            );
+            assert_eq!(during.consecutive_failures, 2);
+            assert_eq!(during.last_error, failed.last_error);
+            assert_eq!(during.backoff_until, failed.backoff_until);
+            assert!(during.last_success_at.is_none());
+        }
+        // A real failure after maintenance still counts.
+        let after = status.record(&CheckOutcome::failed("download", None), None);
+        assert_eq!(after.consecutive_failures, 3);
+        // Recovery resets.
+        let ok = status.record(&CheckOutcome::of(MasterRunResult::NoChange), None);
+        assert_eq!(ok.consecutive_failures, 0);
     }
 
     #[test]

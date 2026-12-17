@@ -845,6 +845,12 @@ See `docs/failover.md` for the three roles and their config. Rules:
   sets, never error text: `/health` is public), the failure streak, the backoff deadline and the
   last published data version. `/health` lists it under `producers` and it never changes
   `status`; the same facts are metrics (`docs/metrics.md`)
+- Game maintenance is not a producer failure: a `VersionSource::check` that returns
+  `AppError::UnderMaintenance` (the sources leave it unlogged) ends the check as
+  `MasterRunResult::Maintenance` — no failure count, the streak neither grows nor resets, the
+  last error and the per-version backoff are untouched — and the producer logs only the
+  transitions into and out of it. A version-check login that gets it counts as `maintenance`
+  in `haruki_sekai_version_probe_logins_total` (debug log, not a warning)
 - Downloaded payloads are decoded table by table with rows streamed (`master_stream.rs`),
   so the producer's peak memory is bounded by one row rather than the whole payload.
   Keep new master consumers on that path — never `unpack_ordered` a whole master.

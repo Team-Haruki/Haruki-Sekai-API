@@ -67,7 +67,7 @@ event happened since.
 | `haruki_sekai_login_failures_total` | counter | `region`, `reason` | Failed logins. `reason` is the error kind (`session_error` for a CP login refused with 403, `upgrade_required`, `network`, ...) or `http_<status>` for an unexpected 4xx/5xx |
 | `haruki_sekai_login_gate_rejections_total` | counter | `region` | Logins refused locally because the login gate is closed (nothing was sent) |
 | `haruki_sekai_login_throttled_total` | counter | `region`, `kind` | Logins the region's login budget (`servers.<region>.login_rate`) refused (nothing was sent): `relogin` (a recovery or a login before first use). Version checks are not rationed, so no other `kind` occurs today. Any steady rate here means something keeps needing new logins (two nodes displacing each other's sessions, a relogin loop) |
-| `haruki_sekai_version_probe_logins_total` | counter | `region`, `result` | Version-check logins (the producer's every-minute check, `/internal/login-probe`): `ok`, `failed`, `gated` (gate closed, nothing sent). The login budget never refuses them: their schedule (one a minute per region) bounds them. Their failures never count against the egress route or close the gate, so they show here instead. A check login refused with 426 re-reads the version file and logs in once more: both logins count here, neither in `haruki_sekai_relogins_total` nor as a futile recovery |
+| `haruki_sekai_version_probe_logins_total` | counter | `region`, `result` | Version-check logins (the producer's every-minute check, `/internal/login-probe`): `ok`, `failed`, `maintenance` (the game answered that it is under maintenance; logged at debug level only), `gated` (gate closed, nothing sent). The login budget never refuses them: their schedule (one a minute per region) bounds them. Their failures never count against the egress route or close the gate, so they show here instead. A check login refused with 426 re-reads the version file and logs in once more: both logins count here, neither in `haruki_sekai_relogins_total` nor as a futile recovery |
 | `haruki_sekai_relogins_total` | counter | `region`, `trigger` | Recoveries that went for a new login: `403` (session rejected), `426` (upgrade required; versions refreshed first), `xml403` (cookies expired; a cookie refresh), `provider` (a Provider credential re-read after a rejected login), `first_use` (a session without a usable token, e.g. after an egress switch). The gate may still refuse the login itself |
 | `haruki_sekai_futile_recoveries_total` | counter | `region`, `kind` | A relogin succeeded but the game rejected the retried call with the same error (`kind`) |
 | `haruki_sekai_sessions` | gauge | `region` | Account sessions in the pool (refreshed on scrape) |
@@ -113,20 +113,31 @@ not counted.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `haruki_sekai_master_runs_total` | counter | `region`, `result` | Update checks: `ok` (new master data written), `no_change`, `failed`, `backoff` (a new version whose production failed before and is held back: the check logged in but downloaded nothing; waits 1 min doubling to 30 min per version). A check skipped because one is still running is not counted |
+| `haruki_sekai_master_runs_total` | counter | `region`, `result` | Update checks: `ok` (new master data written), `no_change`, `failed`, `backoff` (a new version whose production failed before and is held back: the check logged in but downloaded nothing; waits 1 min doubling to 30 min per version), `maintenance` (the version-check login found the game under maintenance: not a failure, see below). A check skipped because one is still running is not counted |
 | `haruki_sekai_master_last_run_timestamp_seconds` | gauge | `region` | Unix time the last check finished |
 | `haruki_sekai_master_last_result` | gauge | `region`, `result` | 1 for the last check's result, 0 for the others |
 | `haruki_sekai_master_run_duration_seconds` | histogram | `region` | Check duration |
 | `haruki_sekai_master_data_version_info` | gauge | `region`, `data_version` | 1 for the data version last written to the version file; the version it replaced (in this process) drops to 0. Query with `== 1` |
 | `haruki_sekai_master_download_bytes_total` | counter | `region` | Encrypted master payload bytes downloaded (CP splits, Nuverse blob) |
 | `haruki_sekai_master_failures_total` | counter | `region`, `step` | Failed checks by where they failed: `version_file` (the version file could not be read), `version_check` (the login probe), `download` (download or decode), or the publish stage (`exports`, `prune`, `version`; `updater::publish`) |
-| `haruki_sekai_master_consecutive_failures` | gauge | `region` | Checks that failed in a row (a held-back `backoff` check neither adds nor resets; `ok`/`no_change` resets). Set after every check |
+| `haruki_sekai_master_consecutive_failures` | gauge | `region` | Checks that failed in a row (a held-back `backoff` check and a `maintenance` check neither add nor reset; `ok`/`no_change` resets). Set after every check |
 | `haruki_sekai_master_backoff_until_timestamp_seconds` | gauge | `region` | Unix time a failing version is attempted again; 0 when nothing is held back. Set after every check |
 | `haruki_sekai_asset_updater_calls_total` | counter | `region`, `outcome` | Asset-updater notifications (they run in the background, so the master never waits for them): `ok`, `error_status` (a non-2xx other than 409), `disabled` (409 "is disabled", not retried), `busy_gave_up` (409 after every retry), `network_error`, `already_running` (that version's calls were still running; not started again), `superseded` (a newer asset version stopped the older one's calls) |
 
 The same state is on `/health` under `producers` (informational; it never changes `status`):
 per region `lastCheckAt`, `lastResult`, `lastSuccessAt`, `lastError` (`step`, `kind`, `at`),
 `consecutiveFailures`, `backoffUntil` (unix ms) and the last published `dataVersion`.
+
+Game maintenance is not a producer failure. While the version-check login gets
+`UnderMaintenance` (the game's 503; for a remote-account producer, the account node's
+`kind: under_maintenance`), each check ends `maintenance`: `lastResult: "maintenance"`,
+no `master_failures_total`, `consecutiveFailures` and `lastError` stay as they were (a
+failure streak from before the maintenance neither grows nor resets), and the per-version
+backoff is neither started nor extended. The check still runs every tick, and the producer
+logs one warning when the checks start finding maintenance and one line when they stop, not
+one per check. A real failure after the maintenance counts as usual. So the alerts below do
+not fire for a maintenance; a maintenance that lasts unusually long shows as
+`haruki_sekai_master_last_result{result="maintenance"} == 1`.
 
 ### Registry (`master_registry`)
 

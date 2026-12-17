@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::client::credentials::{LoginCredential, LoginFailure, LoginStyle};
 use crate::client::egress::{EgressRoute, FailureKind};
@@ -177,6 +177,15 @@ impl SekaiClient {
                 session.mark_logged_in(epoch);
                 self.egress.note_login_success(epoch);
                 telemetry::version_probe_login(self.region, "ok");
+            }
+            // The game is down for maintenance: not a failure of anything
+            // here. The producer logs the maintenance once, not each check.
+            Err(AppError::UnderMaintenance) => {
+                debug!(
+                    "{} Version-check login: the game is under maintenance",
+                    self.region.as_str().to_uppercase()
+                );
+                telemetry::version_probe_login(self.region, "maintenance");
             }
             Err(error) => {
                 warn!(

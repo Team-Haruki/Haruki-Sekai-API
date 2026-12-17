@@ -2006,6 +2006,49 @@ async fn version_check_logins_never_close_the_gate_or_probe_standbys() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+// A version-check login the game answers with maintenance (503) is
+// counted as `maintenance`, not `failed`, and judges nothing: no switch, no
+// gate, no standby probe.
+#[tokio::test]
+async fn a_version_check_during_maintenance_is_counted_as_maintenance() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let primary = spawn_route(200, 200).await;
+    let standby = spawn_route(200, 200).await;
+    let (client, root) =
+        make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+    write_accounts(&root, &["10", "11"]);
+    client.reload_accounts().await.unwrap();
+
+    primary.set_login_status(503);
+    for _ in 0..4 {
+        let session = client.get_session().unwrap();
+        assert!(matches!(
+            client.probe_login(&session).await,
+            Err(AppError::UnderMaintenance)
+        ));
+    }
+    let status = client.egress.status();
+    assert_eq!(status.active, "primary");
+    assert!(!status.gated && status.switches == 0);
+    assert_eq!(standby.logins(), 0);
+    let en = ("region", "en");
+    assert_eq!(
+        capture.counter(
+            names::VERSION_PROBE_LOGINS,
+            &[en, ("result", "maintenance")]
+        ),
+        4
+    );
+    assert_eq!(
+        capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
+        0
+    );
+    primary.task.abort();
+    standby.task.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // A closed gate still stops a version check (no login leaves the node).
 // Once the backoff runs out the check is the half-open probe like any
 // login: it re-arms the gate with a doubled backoff, so a route that

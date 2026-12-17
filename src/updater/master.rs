@@ -154,6 +154,7 @@ impl MasterUpdater {
         if let Some((step, _)) = outcome.failure {
             crate::telemetry::master_failure(self.region, step);
         }
+        self.log_maintenance_transition(outcome.result);
         let retry_at = self.backoff.lock().retry_at(std::time::Instant::now());
         let snapshot = self.status.record(&outcome, retry_at);
         crate::telemetry::master_producer_state(
@@ -161,6 +162,24 @@ impl MasterUpdater {
             snapshot.consecutive_failures,
             snapshot.backoff_until,
         );
+    }
+
+    /// Log a maintenance once when the checks start finding it and once
+    /// when they stop, not on every check in between (the version sources
+    /// leave `UnderMaintenance` to this).
+    fn log_maintenance_transition(&self, result: MasterRunResult) {
+        let maintenance = MasterRunResult::Maintenance;
+        let was = self.status.last_result() == Some(maintenance.as_str());
+        let is = result == maintenance;
+        let region = self.region.as_str().to_uppercase();
+        if is && !was {
+            warn!(
+                "{} The game is under maintenance: version checks go on every tick without counting as failures until it ends",
+                region
+            );
+        } else if was && !is {
+            info!("{} The game's maintenance is over", region);
+        }
     }
 
     /// One update check under the update lock.
@@ -181,8 +200,15 @@ impl MasterUpdater {
             }
         };
         let started = std::time::Instant::now();
-        let Some(check) = self.versions.check().await else {
-            return CheckOutcome::failed("version_check", None);
+        let check = match self.versions.check().await {
+            Ok(check) => check,
+            // Not a failure: no streak, no failure count and no backoff
+            // (the per-version backoff is only ever keyed by a version a
+            // check returned).
+            Err(crate::error::AppError::UnderMaintenance) => {
+                return CheckOutcome::of(MasterRunResult::Maintenance);
+            }
+            Err(_) => return CheckOutcome::failed("version_check", None),
         };
         let login_response = &check.login;
         let (need_master_update, need_asset_update, need_version_save) =

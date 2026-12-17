@@ -199,9 +199,9 @@ pub fn login_throttled(region: ServerRegion, kind: &'static str) {
 }
 
 /// A version-check login (producer, `/internal/login-probe`), which never
-/// feeds the egress verdicts. `result`: `ok`, `failed`, `gated` (the login
-/// gate was closed, so no login was attempted). The login budget never
-/// refuses one.
+/// feeds the egress verdicts. `result`: `ok`, `failed`, `maintenance` (the
+/// game answered that it is under maintenance), `gated` (the login gate was
+/// closed, so no login was attempted). The login budget never refuses one.
 pub fn version_probe_login(region: ServerRegion, result: &'static str) {
     counter!(names::VERSION_PROBE_LOGINS, "region" => region.as_str(), "result" => result)
         .increment(1);
@@ -450,10 +450,19 @@ pub enum MasterRunResult {
     /// A new version was found but its production is held back after
     /// earlier failures (per-version backoff); nothing was downloaded.
     Backoff,
+    /// The version-check login found the game under maintenance. Not a
+    /// failure: no failure count, streak or backoff moves.
+    Maintenance,
 }
 
 impl MasterRunResult {
-    const ALL: [Self; 4] = [Self::Ok, Self::NoChange, Self::Failed, Self::Backoff];
+    const ALL: [Self; 5] = [
+        Self::Ok,
+        Self::NoChange,
+        Self::Failed,
+        Self::Backoff,
+        Self::Maintenance,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -461,6 +470,7 @@ impl MasterRunResult {
             Self::NoChange => "no_change",
             Self::Failed => "failed",
             Self::Backoff => "backoff",
+            Self::Maintenance => "maintenance",
         }
     }
 }

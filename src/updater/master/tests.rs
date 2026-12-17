@@ -1906,6 +1906,136 @@ async fn producer_status_records_checks_failures_and_backoff() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A version check that finds the game under maintenance is a result of
+/// its own: it adds no failure, neither extends nor resets the streak and
+/// leaves a failing version's backoff alone. A real failure after it still
+/// counts, and a success resets.
+#[tokio::test]
+async fn maintenance_is_not_a_failure_of_the_producer() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let maintenance = serde_json::to_vec(&LoginProbeResponse {
+        ok: false,
+        kind: Some("under_maintenance".to_string()),
+        message: Some("Server is under maintenance".to_string()),
+        data_version: String::new(),
+        asset_version: String::new(),
+        asset_hash: String::new(),
+        cdn_version: 0,
+        suite_master_split_path: Vec::new(),
+        app_version: String::new(),
+        app_hash: String::new(),
+    })
+    .unwrap();
+    let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+    let good_master = cryptor
+        .pack(&serde_json::json!({"cards": [{"id": 1}]}))
+        .unwrap();
+    // (probe, master) the fake account node and CDN answer with.
+    let reply = Arc::new(parking_lot::Mutex::new((
+        maintenance.clone(),
+        b"not a master payload".to_vec(),
+    )));
+    let app = Router::new().fallback({
+        let reply = reply.clone();
+        move |uri: axum::http::Uri| {
+            let (probe, master) = reply.lock().clone();
+            async move {
+                let (content_type, body) = if uri.path().ends_with("/internal/login-probe") {
+                    ("application/json", probe)
+                } else {
+                    ("application/octet-stream", master)
+                };
+                Response::builder()
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = temp_dir();
+    let updater = remote_updater(ServerRegion::Cn, &url, &root);
+    let cn = ("region", "cn");
+    let failures = || capture.counter(names::MASTER_FAILURES, &[cn]);
+
+    // Maintenance from the start: nothing counts.
+    for _ in 0..2 {
+        updater.check_update().await;
+    }
+    let snapshot = updater.status().snapshot();
+    assert_eq!(snapshot.last_result, Some("maintenance"));
+    assert_eq!(snapshot.consecutive_failures, 0);
+    assert!(snapshot.last_error.is_none() && snapshot.backoff_until.is_none());
+    assert_eq!(failures(), 0);
+    assert_eq!(
+        capture.counter(names::MASTER_RUNS, &[cn, ("result", "maintenance")]),
+        2
+    );
+    assert_eq!(
+        capture.gauge(names::MASTER_LAST_RESULT, &[cn, ("result", "maintenance")]),
+        Some(1.0)
+    );
+    assert_eq!(
+        capture.gauge(names::MASTER_LAST_RESULT, &[cn, ("result", "failed")]),
+        Some(0.0)
+    );
+    assert_eq!(
+        capture.gauge(names::MASTER_CONSECUTIVE_FAILURES, &[cn]),
+        Some(0.0)
+    );
+    assert!(updater.backoff.lock().state.is_none());
+
+    // The game is back with a new version whose payload is broken.
+    reply.lock().0 = nuverse_probe();
+    updater.check_update().await;
+    let failed = updater.status().snapshot();
+    assert_eq!(failed.last_result, Some("failed"));
+    assert_eq!(failed.consecutive_failures, 1);
+    let until = failed.backoff_until.expect("held back");
+    assert_eq!(failures(), 1);
+
+    // Maintenance again: the streak, the error and the backoff stay.
+    reply.lock().0 = maintenance.clone();
+    for _ in 0..3 {
+        updater.check_update().await;
+    }
+    let during = updater.status().snapshot();
+    assert_eq!(during.last_result, Some("maintenance"));
+    assert_eq!(during.consecutive_failures, 1);
+    assert_eq!(during.last_error, failed.last_error);
+    assert_eq!(during.backoff_until, Some(until));
+    assert_eq!(updater.backoff.lock().state.as_ref().unwrap().failures, 1);
+    assert_eq!(failures(), 1);
+    assert_eq!(
+        capture.gauge(names::MASTER_CONSECUTIVE_FAILURES, &[cn]),
+        Some(1.0)
+    );
+
+    // A real failure after the maintenance still counts.
+    reply.lock().0 = nuverse_probe();
+    updater.backoff.lock().expire();
+    updater.check_update().await;
+    let again = updater.status().snapshot();
+    assert_eq!(again.last_result, Some("failed"));
+    assert_eq!(again.consecutive_failures, 2);
+    assert_eq!(updater.backoff.lock().state.as_ref().unwrap().failures, 2);
+
+    // Recovery resets.
+    reply.lock().1 = good_master;
+    updater.backoff.lock().expire();
+    updater.check_update().await;
+    let ok = updater.status().snapshot();
+    assert_eq!(ok.last_result, Some("ok"));
+    assert_eq!(ok.consecutive_failures, 0);
+    assert!(ok.backoff_until.is_none());
+    assert!(root.join("master/cards.json").exists());
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Report §3.5 through the producer: an update re-run at the same version
 /// (an ingest retry, a save that failed) is not the second dump of the
 /// two-dump rule; the next version is.
