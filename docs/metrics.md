@@ -181,3 +181,23 @@ behind the game: add a bundle set for the new version (`docs/nuverse-schema-guid
 - `increase(haruki_sekai_nuverse_unmapped_array_positions_total[1h]) > 0`
 - `haruki_sekai_nuverse_schema_stale == 1`
 - `increase(haruki_sekai_nuverse_schema_reloads_total{result="failed"}[1h]) > 0`
+
+## Log context
+
+Console lines logged inside a span carry the span's fields after their own
+(`crates/sekai-http/src/logging.rs`). Two spans exist, both with bounded values only:
+
+- `haruki-sekai-api` runs every HTTP request (public listener and `internal_listen`) in a
+  `request` span whose one field, `path`, is the **route template** the request matched,
+  e.g. `path=/api/{server}/{user_id}/profile` or `path=/internal/sekai-api`, and
+  `path=<unmatched>` for a request no route matched (404). Never the request URI: no player
+  ids, no query strings. `master_registry`, `master_ingest` and `egress_relay` open no
+  request span.
+- A decoded game call (`SekaiClient::get_game_api`, `post_game_api_body`) adds its
+  `[REGION]` tag and `endpoint=<kind>` (the `endpoint` label of
+  `haruki_sekai_game_api_requests_total`: `profile`, `ranking`, `system`, ..., `other`), never
+  the game path. A call made for a request shows both, innermost first:
+  `... endpoint=profile path=/api/{server}/{user_id}/profile`.
+
+Log-based alerts should therefore match on templates, e.g.
+`path=/api/{server}/event/{event_id}/ranking-top100`.

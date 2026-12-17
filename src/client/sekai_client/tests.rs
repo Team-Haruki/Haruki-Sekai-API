@@ -651,6 +651,41 @@ async fn a_provider_first_login_refused_with_426_adopts_the_new_versions() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+// A game call's span names the region and the endpoint kind; the game path
+// (which holds the player id) is never a span field.
+#[tokio::test]
+async fn game_call_spans_carry_the_endpoint_kind_not_the_path() {
+    let (client, root) = make_client(ServerRegion::Jp, "http://127.0.0.1:1").await;
+    let capture = crate::test_support::SpanCapture::default();
+    {
+        let _guard = capture.install();
+        let result = client
+            .get_game_api("/user/{userId}/123456789/profile", None)
+            .await;
+        assert!(matches!(result, Err(AppError::NoClientAvailable)));
+        let result = client
+            .post_game_api_body("/user/{userId}/123456789/thing", &json!({}), None)
+            .await;
+        assert!(matches!(result, Err(AppError::NoClientAvailable)));
+    }
+    let spans = capture.spans();
+    let get = spans.iter().find(|s| s.name == "get_game_api").unwrap();
+    assert_eq!(get.field("region"), Some("Jp"));
+    assert_eq!(get.field("endpoint"), Some("profile"));
+    let post = spans
+        .iter()
+        .find(|s| s.name == "post_game_api_body")
+        .unwrap();
+    assert_eq!(post.field("endpoint"), Some("other"));
+    for span in &spans {
+        assert!(span.field("path").is_none(), "{span:?}");
+        for (name, value) in &span.fields {
+            assert!(!value.contains("123456789"), "{name}={value}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn public_housing_images_need_no_session_and_preserve_failures() {
     for status in [200, 404, 503] {

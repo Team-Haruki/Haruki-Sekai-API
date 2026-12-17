@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{
-    extract::State,
+    extract::{MatchedPath, State},
     middleware,
     routing::{get, post, put, MethodRouter},
     Json, Router,
@@ -257,11 +257,11 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
         routes = routes.merge(internal_routes(&state));
     }
     let app = with_layers(routes.nest("/api", api_routes), state.clone());
-    if separate_internal {
+    traced(if separate_internal {
         app
     } else {
         app.merge(metrics_routes(&state))
-    }
+    })
 }
 
 /// The router of the internal listener (`backend.internal_listen`):
@@ -272,18 +272,42 @@ pub fn create_internal_router(state: Arc<MainAppState>) -> Option<Router> {
     START_TIME.get_or_init(Instant::now);
     state.config.backend.internal_listen()?;
     let app = with_layers(internal_routes(&state), state.clone());
-    Some(app.merge(metrics_routes(&state)))
+    Some(traced(app.merge(metrics_routes(&state))))
 }
 
-/// Compression and tracing, then the state.
+/// The `path` of a request no route matched (a 404).
+pub const UNMATCHED_ROUTE: &str = "<unmatched>";
+
+/// The span a request runs in. Its one field, `path`, is the route
+/// template the request matched (`/api/{server}/{user_id}/profile`,
+/// `/internal/sekai-api`), or [`UNMATCHED_ROUTE`]: never the request URI,
+/// so log lines carry no player ids and no query strings. Lines logged
+/// while the request is handled show it after their own fields
+/// (`sekai_http::logging`).
+fn request_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or(UNMATCHED_ROUTE, MatchedPath::as_str);
+    tracing::info_span!("request", path = %path)
+}
+
+/// Compression, then the state.
 fn with_layers(routes: Router<Arc<MainAppState>>, state: Arc<MainAppState>) -> Router {
     routes
         // Compress responses when the client sends Accept-Encoding — both end
         // users and peer nodes forwarding over WAN links benefit; the default
         // predicate already skips small and incompressible (image) bodies.
         .layer(CompressionLayer::new().compress_when(compression_predicate()))
-        .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Tracing around a listener's whole router, `/metrics` and the 404
+/// fallback included (a layer added before a merge does not wrap the
+/// fallback the merge keeps). A layer on the router runs after routing, so
+/// the span sees the matched route (`request_span`).
+fn traced(app: Router) -> Router {
+    app.layer(TraceLayer::new_for_http().make_span_with(request_span))
 }
 
 /// Node-to-node endpoints, built from `sekai_internal::paths::ENDPOINTS`:
@@ -640,6 +664,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauthorized.status(), 401);
+    }
+
+    /// The `request` spans `app` opened for `GET uri`.
+    async fn request_spans(app: &Router, uri: &str) -> Vec<crate::test_support::CapturedSpan> {
+        use tower::ServiceExt as _;
+        let capture = crate::test_support::SpanCapture::default();
+        let _guard = capture.install();
+        let request = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        // The span lives until the body is done.
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        capture
+            .spans()
+            .into_iter()
+            .filter(|span| span.name == "request")
+            .collect()
+    }
+
+    // Log lines inside a request carry the route template, never the player
+    // id in the URI or its query string.
+    #[tokio::test]
+    async fn the_request_span_records_the_route_template_not_the_uri() {
+        let app = create_router(empty_state());
+        let spans = request_spans(&app, "/api/jp/123456789/profile?cache=false").await;
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(
+            spans[0].field("path"),
+            Some("/api/{server}/{user_id}/profile")
+        );
+        assert_eq!(spans[0].fields.len(), 1, "{spans:?}");
+
+        let spans = request_spans(
+            &app,
+            "/api/jp/user/987654321/custom-music-score/published/search/42",
+        )
+        .await;
+        assert_eq!(
+            spans[0].field("path"),
+            Some("/api/{server}/user/{user_id}/custom-music-score/published/search/{score_id}")
+        );
+
+        let spans = request_spans(&app, "/internal/egress").await;
+        assert_eq!(spans[0].field("path"), Some("/internal/egress"));
+        let spans = request_spans(&app, "/metrics").await;
+        assert_eq!(spans[0].field("path"), Some("/metrics"));
+
+        let spans = request_spans(&app, "/user/123456789/nothing-here?token=secret").await;
+        assert_eq!(spans[0].field("path"), Some(UNMATCHED_ROUTE));
+
+        for uri in ["/api/jp/123456789/profile", "/user/123456789/x"] {
+            for span in request_spans(&app, uri).await {
+                for (name, value) in &span.fields {
+                    assert!(!value.contains("123456789"), "{name}={value}");
+                }
+            }
+        }
+    }
+
+    // The internal listener's router runs requests in the same span.
+    #[tokio::test]
+    async fn the_internal_listener_records_route_templates_too() {
+        let app = create_internal_router(state_listening("127.0.0.1:0")).unwrap();
+        let spans = request_spans(&app, "/internal/egress").await;
+        assert_eq!(spans[0].field("path"), Some("/internal/egress"));
+        let spans = request_spans(&app, "/api/jp/123456789/profile").await;
+        assert_eq!(spans[0].field("path"), Some(UNMATCHED_ROUTE));
     }
 
     #[tokio::test]

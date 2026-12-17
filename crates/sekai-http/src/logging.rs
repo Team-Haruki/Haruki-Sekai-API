@@ -411,9 +411,9 @@ mod tests {
         tracing::subscriber::with_default(subscriber(filter(), out.clone()), || {
             let span = tracing::info_span!(
                 target: "haruki_sekai_api::client::sekai_client",
-                "get_game_api",
+                "request",
                 region = ?"Jp",
-                path = "/system"
+                path = "/api/{server}/system"
             );
             let _entered = span.enter();
             tracing::info!(target: "haruki_sekai_api::client::sekai_client", "inside");
@@ -422,8 +422,8 @@ mod tests {
         assert_eq!(
             out.lines(),
             vec![
-                "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mJP\x1b[0m] \x1b[37minside path=/system\x1b[0m",
-                "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mKR\x1b[0m] \x1b[37mown region wins path=/system\x1b[0m",
+                "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mJP\x1b[0m] \x1b[37minside path=/api/{server}/system\x1b[0m",
+                "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mKR\x1b[0m] \x1b[37mown region wins path=/api/{server}/system\x1b[0m",
             ]
         );
     }

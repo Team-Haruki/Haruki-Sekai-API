@@ -231,3 +231,68 @@ pub(crate) fn restored_field(
         .unwrap();
     row.as_object().unwrap().keys().next().unwrap().clone()
 }
+
+/// The spans opened while a [`SpanCapture`] subscriber is the default: each
+/// span's name and its fields as `(name, value)`, values formatted as the
+/// console formatter would see them (strings bare, `Debug` values as is).
+#[derive(Clone, Default)]
+pub(crate) struct SpanCapture(Arc<parking_lot::Mutex<Vec<CapturedSpan>>>);
+
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedSpan {
+    pub name: &'static str,
+    pub fields: Vec<(String, String)>,
+}
+
+impl CapturedSpan {
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[derive(Default)]
+struct FieldList(Vec<(String, String)>);
+
+impl tracing::field::Visit for FieldList {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.push((field.name().to_string(), value.to_string()));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .push((field.name().to_string(), format!("{value:?}")));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanCapture {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = FieldList::default();
+        attrs.record(&mut fields);
+        self.0.lock().push(CapturedSpan {
+            name: attrs.metadata().name(),
+            fields: fields.0,
+        });
+    }
+}
+
+impl SpanCapture {
+    /// Make this capture the current thread's default subscriber (every
+    /// level enabled) until the guard drops. A current-thread tokio test
+    /// polls everything on this thread.
+    pub fn install(&self) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+
+    pub fn spans(&self) -> Vec<CapturedSpan> {
+        self.0.lock().clone()
+    }
+}

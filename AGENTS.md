@@ -1074,6 +1074,11 @@ Rules:
 - The console formatter prints the fields of enclosing spans after the event's own (an
   event's `region`/`user_id` wins over a span's); a line outside any span is unchanged
   (`sekai_http::logging::tests` pins its bytes)
+- Span fields are bounded, never player ids, URIs or query strings: the API's `request`
+  span (`api::routes::request_span`) records `path` = the matched route template
+  (`MatchedPath`, `<unmatched>` for a 404); the game-call spans record `region` and
+  `endpoint` (`telemetry::endpoint_kind`), never the game path (`docs/metrics.md`,
+  "Log context")
 - Region-specific messages: prefix with `"{} message", region.as_str().to_uppercase()`
 - Log levels: `error` for unrecoverable failures, `warn` for handled failures, `info` for state changes, `debug` for diagnostics
 
