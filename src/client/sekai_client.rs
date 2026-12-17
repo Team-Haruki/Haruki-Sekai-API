@@ -15,7 +15,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::config::{AccountProviderConfig, ServerConfig, ServerRegion};
-use crate::error::{AppError, SekaiHttpStatus};
+use crate::error::AppError;
 use crate::telemetry::{self, ReloginTrigger};
 use sekai_crypto::SekaiCryptor;
 
@@ -29,6 +29,10 @@ use super::token_utils;
 use super::transport::{Exchange, GameRequest, GameTransport, SendFailure};
 use super::version_state::{DataVersions, IdentityHeaders, VersionState};
 use sekai_core::version::VersionInfo;
+
+mod recovery;
+
+use recovery::{Attempt, Decoded, Raw, RecoveryDriver};
 
 pub struct SekaiClient {
     pub region: ServerRegion,
@@ -63,6 +67,10 @@ pub struct SekaiClient {
     /// How long a CP image fetch may wait for its response headers
     /// ([`IMAGE_HEADER_TIMEOUT`]; tests shorten it).
     image_header_timeout: Duration,
+    /// How long a 426 recovery whose relogin was refused with 426 waits for
+    /// an app version update ([`recovery::UPGRADE_RETRY_WAIT`]; tests
+    /// shorten it).
+    upgrade_retry_wait: Duration,
 }
 
 /// Bound on a CP image fetch's response headers. The fetch holds the
@@ -250,6 +258,7 @@ impl SekaiClient {
             accounts_changed: tokio::sync::Notify::new(),
             cookie_lock: tokio::sync::Mutex::new(()),
             image_header_timeout: IMAGE_HEADER_TIMEOUT,
+            upgrade_retry_wait: recovery::UPGRADE_RETRY_WAIT,
         };
         Ok(client)
     }
@@ -1149,70 +1158,18 @@ impl SekaiClient {
             .await
     }
 
-    /// Read an octet-stream game response: classify the Sekai HTTP status, then
-    /// decode the encrypted body with `decode`. Shared by the typed, ordered,
-    /// and value response handlers so status/error classification lives once.
+    /// Read a game response whole, classify its status
+    /// (`recovery::classify_status`), then decode the encrypted body with
+    /// `decode`. Shared by the typed, ordered, and value response handlers;
+    /// a recoverable rejection is returned as its error.
     async fn handle_octet_response<R>(
         &self,
         resp: Response,
         decode: impl FnOnce(&[u8]) -> Result<R, AppError>,
     ) -> Result<(R, u16), AppError> {
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-        let content_encoding = resp
-            .headers()
-            .get("content-encoding")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| {
-                let is_timeout = e.is_timeout();
-                AppError::NetworkError(format!(
-                    "failed to read response body (status={}, content-type={}, content-encoding={}, timeout={}): {}",
-                    status, content_type, content_encoding, is_timeout, e
-                ))
-            })?;
-
-        if content_type.contains("octet-stream") || content_type.contains("binary") {
-            let sekai_status = SekaiHttpStatus::from_code(status)?;
-            match sekai_status {
-                SekaiHttpStatus::Ok
-                | SekaiHttpStatus::ClientError
-                | SekaiHttpStatus::NotFound
-                | SekaiHttpStatus::Conflict => Ok((decode(&body)?, status)),
-                SekaiHttpStatus::SessionError => Err(AppError::SessionError),
-                SekaiHttpStatus::GameUpgrade => Err(AppError::UpgradeRequired),
-                SekaiHttpStatus::UnderMaintenance => Err(AppError::UnderMaintenance),
-                _ => Err(AppError::Unknown {
-                    status,
-                    body: String::from_utf8_lossy(&body).to_string(),
-                }),
-            }
-        } else {
-            let sekai_status = SekaiHttpStatus::from_code(status)?;
-            match sekai_status {
-                SekaiHttpStatus::UnderMaintenance => Err(AppError::UnderMaintenance),
-                SekaiHttpStatus::ServerError => Err(AppError::Unknown {
-                    status,
-                    body: String::from_utf8_lossy(&body).to_string(),
-                }),
-                SekaiHttpStatus::SessionError if content_type.contains("xml") => {
-                    Err(AppError::CookieExpired)
-                }
-                _ => Err(AppError::Unknown {
-                    status,
-                    body: String::from_utf8_lossy(&body).to_string(),
-                }),
-            }
+        match self.read_game_response(resp, decode).await? {
+            Attempt::Done(decoded) => Ok(decoded),
+            Attempt::Recover(error) => Err(error),
         }
     }
 
@@ -1795,10 +1752,9 @@ impl SekaiClient {
         result
     }
 
-    /// Shared driver for game-API calls: sends the request via `call_api`, decodes
-    /// the response, and runs the retry / single-flight relogin / version-refresh
-    /// state machine. `restore` enables Nuverse array->dict restoration on the
-    /// response (GET path only); POST callers pass `false`.
+    /// Decoded game-API calls through the recovery driver
+    /// (`recovery::RecoveryDriver`). `restore` enables Nuverse array->dict
+    /// restoration on the response (GET path only); POST callers pass `false`.
     async fn drive_game_api<T: serde::Serialize>(
         &self,
         session: &AccountSession,
@@ -1808,219 +1764,13 @@ impl SekaiClient {
         params: Option<&HashMap<String, String>>,
         restore: bool,
     ) -> Result<(JsonValue, u16), AppError> {
-        let max_retries = 4;
-        let mut retry_count = 0;
-        // Kind of the error the previous attempt recovered from. Meeting it
-        // again right after a successful relogin means relogin does not help,
-        // and repeating it would only add logins.
-        let mut recovered: Option<&'static str> = None;
-        while retry_count < max_retries {
-            let epoch = self.egress.epoch();
-            let (resp, sent) = self
-                .send_api(
-                    session,
-                    method.clone(),
-                    Target::Api(path),
-                    body,
-                    params,
-                    SendTimeouts::default(),
-                )
-                .await?;
-            match self.handle_response_value(resp).await {
-                Ok((mut json_value, upstream_status)) => {
-                    self.egress.note_api_success(epoch);
-                    if restore && !self.region.is_cp_server() {
-                        json_value = self.restore_nuverse_api_response(path, json_value)?;
-                    }
-                    return Ok((json_value, upstream_status));
-                }
-                Err(e @ (AppError::SessionError | AppError::UpgradeRequired)) => {
-                    let kind = e.kind();
-                    if recovered == Some(kind) {
-                        return Err(self.futile_recovery(session, e));
-                    }
-                    let logged_in = if matches!(e, AppError::SessionError) {
-                        self.recover_session(session, &sent).await?
-                    } else {
-                        self.recover_upgrade(session, &sent).await?
-                    };
-                    // Only a relogin this request performed can be futile; a
-                    // retry riding on another request's recovery is not.
-                    if logged_in {
-                        recovered = Some(kind);
-                    }
-                }
-                Err(AppError::CookieExpired) => self.recover_cookies().await?,
-                Err(e) => {
-                    return Err(e);
-                }
-            }
-            retry_count += 1;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        let (mut json_value, upstream_status) = RecoveryDriver::new(self, session, Decoded)
+            .run(method, path, body, params)
+            .await?;
+        if restore && !self.region.is_cp_server() {
+            json_value = self.restore_nuverse_api_response(path, json_value)?;
         }
-        Err(AppError::Internal(format!(
-            "Game API call gave up after {} session recovery attempts",
-            max_retries
-        )))
-    }
-
-    /// The game rejected a call with `error` again right after the session
-    /// recovered from it. Count it toward the login gate and give up on this
-    /// request.
-    fn futile_recovery(&self, session: &AccountSession, error: AppError) -> AppError {
-        telemetry::futile_recovery(self.region, &error);
-        warn!(
-            "{} Account #{} still rejected ({}) right after recovering",
-            self.region.as_str().to_uppercase(),
-            session.user_id(),
-            error
-        );
-        self.egress.note_futile(
-            self.egress.epoch(),
-            session.key(),
-            &error,
-            self.session_count(),
-        );
-        error
-    }
-
-    /// Recover from a 403 on a call sent with `sent`. Returns whether this
-    /// call logged in; `false` means another request already replaced the
-    /// token the failed call used, so a plain retry is enough.
-    async fn recover_session(
-        &self,
-        session: &AccountSession,
-        sent: &Sent,
-    ) -> Result<bool, AppError> {
-        let _login_guard = session.lock_login().await;
-        let _api_guard = session.lock_api().await;
-        if session.get_session_token() != sent.token {
-            return Ok(false);
-        }
-        warn!(
-            "{} Session expired, re-logging in...",
-            self.region.as_str().to_uppercase()
-        );
-        telemetry::relogin(self.region, ReloginTrigger::Session);
-        self.login_locked(session).await.map(|_| true).map_err(|e| {
-            error!(
-                "{} Re-login failed: {}",
-                self.region.as_str().to_uppercase(),
-                e
-            );
-            AppError::SessionError
-        })
-    }
-
-    async fn recover_cookies(&self) -> Result<(), AppError> {
-        if !self.config.require_cookies {
-            return Err(AppError::CookieExpired);
-        }
-        warn!(
-            "{} Cookies expired, refreshing...",
-            self.region.as_str().to_uppercase()
-        );
-        let cookie_before = self.headers.lock().get("Cookie").cloned();
-        let _guard = self.cookie_lock.lock().await;
-        if self.headers.lock().get("Cookie").cloned() == cookie_before {
-            telemetry::relogin(self.region, ReloginTrigger::Cookies);
-            self.refresh_cookies().await?;
-        }
-        Ok(())
-    }
-
-    /// Recover from a 426 on a call sent with `sent`. Returns whether this
-    /// call logged in; `false` means the failed call went out with versions
-    /// or a token that another request has replaced since, so a plain retry
-    /// is enough. That keeps a data update to about one relogin per account
-    /// in flight instead of one per request.
-    async fn recover_upgrade(
-        &self,
-        session: &AccountSession,
-        sent: &Sent,
-    ) -> Result<bool, AppError> {
-        let _guard = session.lock_login().await;
-        let login = {
-            let _api_guard = session.lock_api().await;
-            if self.data_version_header() != sent.data_version
-                || session.get_session_token() != sent.token
-            {
-                return Ok(false);
-            }
-            warn!(
-                "{} Server upgrade required, refreshing version and re-logging in...",
-                self.region.as_str().to_uppercase()
-            );
-            telemetry::relogin(self.region, ReloginTrigger::Upgrade);
-            self.refresh_version().await?;
-            self.login_locked(session).await
-        };
-        match login {
-            Ok(login) => self.adopt_login_versions(session, login).await,
-            // With the gate closed the login was not attempted, so waiting
-            // for an app version update here would only stall the request.
-            Err(AppError::UpgradeRequired) if self.egress.is_gated() => {
-                return Err(AppError::UpgradeRequired);
-            }
-            Err(AppError::UpgradeRequired) => self.retry_upgrade_login(session).await?,
-            Err(e) => {
-                error!(
-                    "{} Re-login after version refresh failed: {}",
-                    self.region.as_str().to_uppercase(),
-                    e
-                );
-                return Err(AppError::UpgradeRequired);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Put the data/asset versions of a fresh login into the request headers.
-    /// Nuverse logins since 6.4 no longer carry them, so they are read from
-    /// the login metadata endpoint instead. Without this a data update leaves
-    /// the headers stale: the game answers 426, the relogin succeeds, the
-    /// retry is 426 again, and every request repeats that.
-    async fn adopt_login_versions(&self, session: &AccountSession, login: LoginResponse) {
-        let complete = !login.data_version.is_empty() && !login.asset_version.is_empty();
-        if self.region.is_cp_server() || complete {
-            self.update_version_headers_from_login(&login);
-            return;
-        }
-        // The fetch spends the session's one-time token like any call, so it
-        // takes the account's api lock (callers hold only the login lock).
-        // It updates the headers itself.
-        let _api_guard = session.lock_api().await;
-        if let Err(e) = self.fetch_nuverse_version_metadata(session).await {
-            warn!(
-                "{} Could not read versions after re-login: {}",
-                self.region.as_str().to_uppercase(),
-                e
-            );
-        }
-    }
-
-    async fn retry_upgrade_login(&self, session: &AccountSession) -> Result<(), AppError> {
-        warn!(
-            "{} Login returned 426, waiting for app version update...",
-            self.region.as_str().to_uppercase()
-        );
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        self.refresh_version().await?;
-        telemetry::relogin(self.region, ReloginTrigger::Upgrade);
-        match self.login(session).await {
-            Ok(login) => {
-                self.adopt_login_versions(session, login).await;
-                Ok(())
-            }
-            Err(e) => {
-                error!(
-                    "{} Re-login after waiting for app update failed: {}",
-                    self.region.as_str().to_uppercase(),
-                    e
-                );
-                Err(AppError::UpgradeRequired)
-            }
-        }
+        Ok((json_value, upstream_status))
     }
 
     #[tracing::instrument(skip(self, body, params), fields(region = ?self.region))]
@@ -2051,11 +1801,11 @@ impl SekaiClient {
 
     /// Authenticated game GET that returns the raw [`Response`] with its
     /// encrypted body untouched, for relaying to a peer node as a byte stream.
-    /// Runs a status-code-only version of `drive_game_api`'s recovery (relogin
-    /// on 403, cookie refresh on XML-403, version refresh + relogin on 426) —
-    /// the body is never read on the success path, so classification that
-    /// requires decoding is out of scope; game-level statuses that the decode
-    /// path accepts (200/400/404/409 octet-stream) are returned as-is.
+    /// Same status classification and recovery as `get_game_api` (relogin on
+    /// 403, cookie refresh on XML-403, version refresh + relogin on 426, the
+    /// same futility and gate rules; `recovery::RecoveryDriver`); only the
+    /// body is never read on the success path. Game-level statuses that the
+    /// decode path accepts (200/400/404/409 octet-stream) are returned as-is.
     pub async fn get_game_api_raw(
         &self,
         path: &str,
@@ -2086,175 +1836,9 @@ impl SekaiClient {
         path: &str,
         timeouts: RawTimeouts,
     ) -> Result<Response, AppError> {
-        let max_retries = 4;
-        let mut retry_count = 0;
-        let mut recovered: Option<&'static str> = None;
-        while retry_count < max_retries {
-            let epoch = self.egress.epoch();
-            let (resp, sent) = self
-                .send_api::<()>(
-                    session,
-                    reqwest::Method::GET,
-                    Target::Api(path),
-                    None,
-                    None,
-                    SendTimeouts {
-                        total: Some(timeouts.total),
-                        headers: Some(timeouts.headers),
-                    },
-                )
-                .await?;
-            match self.classify_raw_response(resp, timeouts.headers).await? {
-                RawResponse::Success(resp) => {
-                    self.egress.note_api_success(epoch);
-                    return Ok(resp);
-                }
-                RawResponse::Recover { error, status } => {
-                    let kind = matches!(error, AppError::SessionError | AppError::UpgradeRequired)
-                        .then(|| error.kind());
-                    if kind.is_some() && recovered == kind {
-                        return Err(self.futile_recovery(session, error));
-                    }
-                    if self
-                        .recover_raw_response(session, error, status, &sent)
-                        .await?
-                    {
-                        recovered = kind;
-                    }
-                }
-            }
-            retry_count += 1;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        Err(AppError::Internal(format!(
-            "Raw game GET gave up after {} recovery attempts",
-            max_retries
-        )))
-    }
-
-    /// `body_wait` bounds reading the body of a rejected response, which is
-    /// only kept for the error message; a success is returned unread.
-    async fn classify_raw_response(
-        &self,
-        resp: Response,
-        body_wait: Duration,
-    ) -> Result<RawResponse, AppError> {
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|header| header.to_str().ok())
-            .unwrap_or_default()
-            .to_lowercase();
-        if content_type.contains("octet-stream") || content_type.contains("binary") {
-            return match SekaiHttpStatus::from_code(status)? {
-                SekaiHttpStatus::Ok
-                | SekaiHttpStatus::ClientError
-                | SekaiHttpStatus::NotFound
-                | SekaiHttpStatus::Conflict => Ok(RawResponse::Success(resp)),
-                SekaiHttpStatus::SessionError => {
-                    Ok(RawResponse::recover(AppError::SessionError, status))
-                }
-                SekaiHttpStatus::GameUpgrade => {
-                    Ok(RawResponse::recover(AppError::UpgradeRequired, status))
-                }
-                SekaiHttpStatus::UnderMaintenance => Err(AppError::UnderMaintenance),
-                _ => Err(AppError::Unknown {
-                    status,
-                    body: String::new(),
-                }),
-            };
-        }
-        if status == 403 && content_type.contains("xml") {
-            return Ok(RawResponse::recover(AppError::CookieExpired, status));
-        }
-        if status == 503 {
-            return Err(AppError::UnderMaintenance);
-        }
-        // The request's total timeout is a hard cap sized for a master
-        // split; an error page that stalls must not hold the caller that long.
-        let body = tokio::time::timeout(body_wait, resp.bytes())
+        RecoveryDriver::new(self, session, Raw(timeouts))
+            .run::<()>(reqwest::Method::GET, path, None, None)
             .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        Err(AppError::Unknown {
-            status,
-            body: String::from_utf8_lossy(&body).to_string(),
-        })
-    }
-
-    /// Returns whether the recovery logged this session in.
-    async fn recover_raw_response(
-        &self,
-        session: &AccountSession,
-        error_value: AppError,
-        status: u16,
-        sent: &Sent,
-    ) -> Result<bool, AppError> {
-        match error_value {
-            AppError::SessionError => self.recover_raw_session(session, false, status, sent).await,
-            AppError::UpgradeRequired => {
-                self.recover_raw_session(session, true, status, sent).await
-            }
-            AppError::CookieExpired => self.recover_cookies().await.map(|_| false),
-            other => Err(other),
-        }
-    }
-
-    async fn recover_raw_session(
-        &self,
-        session: &AccountSession,
-        refresh_version: bool,
-        status: u16,
-        sent: &Sent,
-    ) -> Result<bool, AppError> {
-        let _guard = session.lock_login().await;
-        let login = {
-            let _api_guard = session.lock_api().await;
-            if session.get_session_token() != sent.token
-                || (refresh_version && self.data_version_header() != sent.data_version)
-            {
-                return Ok(false);
-            }
-            warn!(
-                "{} Raw game GET hit {} — recovering session...",
-                self.region.as_str().to_uppercase(),
-                status
-            );
-            telemetry::relogin(
-                self.region,
-                if refresh_version {
-                    ReloginTrigger::Upgrade
-                } else {
-                    ReloginTrigger::Session
-                },
-            );
-            if refresh_version {
-                self.refresh_version().await?;
-            }
-            self.login_locked(session).await
-        };
-        match login {
-            Ok(login) => {
-                if refresh_version {
-                    self.adopt_login_versions(session, login).await;
-                }
-                Ok(true)
-            }
-            Err(e) => {
-                error!(
-                    "{} Re-login during raw GET failed: {}",
-                    self.region.as_str().to_uppercase(),
-                    e
-                );
-                Err(if refresh_version {
-                    AppError::UpgradeRequired
-                } else {
-                    AppError::SessionError
-                })
-            }
-        }
     }
 
     /// GET an image or blob on the CP API host with an account's session,
@@ -2453,17 +2037,6 @@ const EGRESS_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a region on a standby route checks whether failback is due.
 const EGRESS_TICK_INTERVAL: Duration = Duration::from_secs(30);
-
-enum RawResponse {
-    Success(Response),
-    Recover { error: AppError, status: u16 },
-}
-
-impl RawResponse {
-    fn recover(error: AppError, status: u16) -> Self {
-        Self::Recover { error, status }
-    }
-}
 
 /// Whether a login failure during an account reload indicts the path to the
 /// game server rather than the account itself. Transient failures keep the
@@ -3952,31 +3525,34 @@ mod tests {
     // one relogin per request, then the gate, then no logins at all.
     #[tokio::test]
     async fn futile_relogins_are_cut_off() {
-        let game = spawn_route(200, 426).await;
-        let (client, root) = make_client(ServerRegion::En, &game.url).await;
-        write_accounts(&root, &["10", "11"]);
-        client.reload_accounts().await.unwrap();
-        assert_eq!(game.logins(), 2);
+        // The same on the decoded and the raw path.
+        for raw in [false, true] {
+            let game = spawn_route(200, 426).await;
+            let (client, root) = make_client(ServerRegion::En, &game.url).await;
+            write_accounts(&root, &["10", "11"]);
+            client.reload_accounts().await.unwrap();
+            assert_eq!(game.logins(), 2);
 
-        for expected_logins in [3, 4] {
+            for expected_logins in [3, 4] {
+                assert!(matches!(
+                    call_path(&client, raw).await,
+                    Err(AppError::UpgradeRequired)
+                ));
+                assert_eq!(game.logins(), expected_logins, "one relogin per request");
+            }
+            assert!(client.egress.is_gated(), "raw={raw}");
             assert!(matches!(
-                client.get_game_api(PROFILE, None).await,
+                call_path(&client, raw).await,
                 Err(AppError::UpgradeRequired)
             ));
-            assert_eq!(game.logins(), expected_logins, "one relogin per request");
-        }
-        assert!(client.egress.is_gated());
-        assert!(matches!(
-            client.get_game_api(PROFILE, None).await,
-            Err(AppError::UpgradeRequired)
-        ));
-        assert_eq!(game.logins(), 4, "gated: no further logins");
+            assert_eq!(game.logins(), 4, "gated: no further logins");
 
-        game.set_api_status(200);
-        client.get_game_api(PROFILE, None).await.unwrap();
-        assert!(!client.egress.is_gated(), "a working call reopens the gate");
-        game.task.abort();
-        std::fs::remove_dir_all(root).unwrap();
+            game.set_api_status(200);
+            call_path(&client, raw).await.unwrap();
+            assert!(!client.egress.is_gated(), "a working call reopens the gate");
+            game.task.abort();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     // The login rate, its failures by reason, the standby probe and the
@@ -5165,34 +4741,34 @@ mod tests {
         };
         assert!(!client.recover_upgrade(&account, &behind).await.unwrap());
         assert!(!client
-            .recover_raw_session(&account, true, 426, &behind)
+            .recover(&account, AppError::UpgradeRequired, &behind)
             .await
             .unwrap());
 
         account.set_session_token(Some("old-3".to_string()));
         assert!(client
-            .recover_raw_session(&account, false, 403, &client.sent(&account))
+            .recover(&account, AppError::SessionError, &client.sent(&account))
             .await
             .unwrap());
         account.set_session_token(Some("old-4".to_string()));
         assert!(client
-            .recover_raw_session(&account, true, 426, &client.sent(&account))
+            .recover(&account, AppError::UpgradeRequired, &client.sent(&account))
             .await
             .unwrap());
         let sent = client.sent(&account);
-        assert!(client
-            .recover_raw_response(
-                &account,
-                AppError::ParseError("bad".to_string()),
-                400,
-                &sent
-            )
-            .await
-            .is_err());
-        assert!(client
-            .recover_raw_response(&account, AppError::CookieExpired, 403, &sent)
-            .await
-            .is_err());
+        assert!(matches!(
+            client
+                .recover(&account, AppError::ParseError("bad".to_string()), &sent)
+                .await,
+            Err(AppError::ParseError(_))
+        ));
+        // Cookies are not required in this region: nothing to refresh.
+        assert!(matches!(
+            client
+                .recover(&account, AppError::CookieExpired, &sent)
+                .await,
+            Err(AppError::CookieExpired)
+        ));
         server.abort();
 
         let (broken, broken_root) = make_client(ServerRegion::En, "http://127.0.0.1:1").await;
@@ -5204,7 +4780,7 @@ mod tests {
         ));
         assert!(matches!(
             broken
-                .recover_raw_session(&broken_session, false, 403, &sent)
+                .recover(&broken_session, AppError::SessionError, &sent)
                 .await,
             Err(AppError::SessionError)
         ));
@@ -5251,7 +4827,8 @@ mod tests {
                     )
                 }),
             );
-        // A rejection whose body never finishes.
+        // A rejection whose body never finishes (a 500 is reported with its
+        // body; a proxy's 502 would be `InvalidHttpStatus` without one).
         let app = app.route(
             "/api/stalled-error",
             axum::routing::get(|| async {
@@ -5259,10 +4836,10 @@ mod tests {
                     if i == 1 {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                     }
-                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"bad gateway"))
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"server error"))
                 });
                 (
-                    StatusCode::BAD_GATEWAY,
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     [("content-type", "text/plain")],
                     Body::from_stream(chunks),
                 )
@@ -5309,7 +4886,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, AppError::Unknown { status: 502, .. }),
+            matches!(&error, AppError::Unknown { status: 500, body } if body.is_empty()),
             "{error}"
         );
         assert!(started.elapsed() < Duration::from_secs(15));
@@ -5317,56 +4894,140 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    const RAW_TIMEOUTS: RawTimeouts = RawTimeouts {
+        headers: Duration::from_secs(5),
+        total: Duration::from_secs(20),
+    };
+
+    /// A game call through the decoded (`get_game_api`) or the raw
+    /// (`get_game_api_raw`) path, reduced to the game status it returned.
+    async fn call_path(client: &SekaiClient, raw: bool) -> Result<u16, AppError> {
+        if raw {
+            client
+                .get_game_api_raw(PROFILE, RAW_TIMEOUTS)
+                .await
+                .map(|resp| resp.status().as_u16())
+        } else {
+            client
+                .get_game_api(PROFILE, None)
+                .await
+                .map(|(_, status)| status)
+        }
+    }
+
+    fn outcome(result: &Result<u16, AppError>) -> String {
+        match result {
+            Ok(status) => format!("ok:{status}"),
+            Err(AppError::InvalidHttpStatus(status)) => format!("invalid:{status}"),
+            Err(AppError::Unknown { status, body }) => format!("unknown:{status}:{body}"),
+            Err(error) => error.kind().to_string(),
+        }
+    }
+
+    // Both paths run one recovery driver over one status table: every answer
+    // ends the same on both, through recovery included (a static host
+    // answers the relogin like the call). A proxy's 502/504/429 used to be
+    // `Unknown` on the raw path (no failover) and `InvalidHttpStatus` on the
+    // decoded one (a target fault); it is `InvalidHttpStatus` on both.
     #[tokio::test]
-    async fn classifies_all_raw_response_statuses() {
+    async fn decoded_and_raw_calls_end_alike_for_every_status() {
+        let octet = "application/octet-stream";
         let cases = [
-            (403, "application/octet-stream", "recover-session"),
-            (426, "application/octet-stream", "recover-upgrade"),
-            (503, "application/octet-stream", "maintenance"),
-            (500, "application/octet-stream", "unknown"),
-            (403, "application/xml", "recover-cookie"),
-            (503, "text/plain", "maintenance"),
-            (500, "text/plain", "unknown"),
+            (200, octet, "ok:200"),
+            (400, octet, "ok:400"),
+            (404, octet, "ok:404"),
+            (409, octet, "ok:409"),
+            (403, octet, "session_error"),
+            (426, octet, "upgrade_required"),
+            (503, octet, "under_maintenance"),
+            (500, octet, "unknown:500:error"),
+            (403, "application/xml", "cookie_expired"),
+            (403, "text/html", "unknown:403:error"),
+            (503, "text/plain", "under_maintenance"),
+            (500, "text/plain", "unknown:500:error"),
+            (200, "text/plain", "unknown:200:error"),
+            (502, "text/html", "invalid:502"),
+            (504, "text/html", "invalid:504"),
+            (429, "text/plain", "invalid:429"),
+            (502, octet, "invalid:502"),
         ];
         for (status, content_type, expected) in cases {
+            let body = if content_type == octet && expected.starts_with("ok:") {
+                encrypted(json!({"status": status}))
+            } else {
+                b"error".to_vec()
+            };
             let (url, server) = spawn_server(StaticResponse {
                 status,
                 content_type,
-                body: b"error".to_vec(),
+                body,
                 session_token: None,
             })
             .await;
-            let (client, root) = make_client(ServerRegion::En, &url).await;
-            let response = client.http_client.get(&url).send().await.unwrap();
-            let result = client
-                .classify_raw_response(response, Duration::from_secs(5))
-                .await;
-            match expected {
-                "recover-session" => assert!(matches!(
-                    result,
-                    Ok(RawResponse::Recover {
-                        error: AppError::SessionError,
-                        status: 403
-                    })
-                )),
-                "recover-upgrade" => assert!(matches!(
-                    result,
-                    Ok(RawResponse::Recover {
-                        error: AppError::UpgradeRequired,
-                        status: 426
-                    })
-                )),
-                "recover-cookie" => assert!(matches!(
-                    result,
-                    Ok(RawResponse::Recover {
-                        error: AppError::CookieExpired,
-                        status: 403
-                    })
-                )),
-                "maintenance" => assert!(matches!(result, Err(AppError::UnderMaintenance))),
-                _ => assert!(matches!(result, Err(AppError::Unknown { .. }))),
+            for raw in [false, true] {
+                let (mut client, root) = make_client(ServerRegion::En, &url).await;
+                client.upgrade_retry_wait = Duration::from_millis(10);
+                client.sessions.write().push(session(ServerRegion::En, "1"));
+                let result = call_path(&client, raw).await;
+                assert_eq!(
+                    outcome(&result),
+                    expected,
+                    "{status} {content_type} raw={raw}"
+                );
+                std::fs::remove_dir_all(root).unwrap();
             }
             server.abort();
+        }
+    }
+
+    // A 426 whose relogin is refused with 426 waits once for an app version
+    // update and logs in again, on both paths; behind a closed login gate it
+    // fails at once without a login. The raw path (CP master splits,
+    // `/internal/game-stream`) used to give up on the first refused login.
+    #[tokio::test]
+    async fn upgrade_recovery_waits_for_an_app_update_unless_the_gate_is_closed() {
+        for raw in [false, true] {
+            let game = spawn_route(200, 426).await;
+            let (mut client, root) = make_client(ServerRegion::En, &game.url).await;
+            client.upgrade_retry_wait = Duration::from_millis(200);
+            write_accounts(&root, &["10"]);
+            client.reload_accounts().await.unwrap();
+            assert_eq!(game.logins(), 1);
+
+            // The relogin is refused; the app update lands during the wait.
+            game.set_login_status(426);
+            let update = async {
+                while game.logins() < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                game.set_login_status(200);
+                game.set_api_status(200);
+            };
+            let (result, ()) = tokio::join!(call_path(&client, raw), update);
+            assert_eq!(result.unwrap(), 200, "raw={raw}");
+            assert_eq!(game.logins(), 3, "refused relogin + one after the wait");
+            assert!(!client.egress.is_gated());
+
+            // No update comes: the second refusal closes the gate.
+            game.set_login_status(426);
+            game.set_api_status(426);
+            assert!(matches!(
+                call_path(&client, raw).await,
+                Err(AppError::UpgradeRequired)
+            ));
+            assert_eq!(game.logins(), 5);
+            assert!(client.egress.is_gated(), "raw={raw}");
+
+            // Behind the closed gate: no login and no wait.
+            client.upgrade_retry_wait = Duration::from_secs(60);
+            let started = std::time::Instant::now();
+            assert!(matches!(
+                call_path(&client, raw).await,
+                Err(AppError::UpgradeRequired)
+            ));
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert_eq!(game.logins(), 5, "gated: no login");
+            game.task.abort();
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -5415,8 +5076,6 @@ mod tests {
             Duration::from_millis(1)
         ));
 
-        let raw = RawResponse::recover(AppError::SessionError, 403);
-        assert!(matches!(raw, RawResponse::Recover { status: 403, .. }));
         let header = HeaderValue::from_static("test");
         assert_eq!(header.to_str().unwrap(), "test");
     }

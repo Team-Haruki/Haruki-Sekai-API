@@ -102,6 +102,10 @@ src/
                              capability tokens, auth-before-body and the protocol header
   client/
     sekai_client.rs        – Core game client (login, encrypted API calls, retry)
+    sekai_client/recovery.rs – RecoveryDriver<M>: the one recovery state machine for
+                             decoded and raw game calls (ResponseMode Decoded / Raw),
+                             classify_status (the one game status table), relogin /
+                             cookie / 426 recoveries
     egress.rs              – EgressPool: per-region egress routes, differential
                              standby probe, login gate, failback
     transport.rs           – GameTransport: the one place a request to the game API host
@@ -286,6 +290,26 @@ standby/failback probes, the Nuverse login metadata, CP images and blobs. Rules:
   that long
 - The transport is a borrowed view built per call (`SekaiClient::transport`), so it always
   sees the client's current `egress` pool and `headers`
+
+### Game-Call Recovery (`client/sekai_client/recovery.rs`)
+Every game call that recovers goes through `RecoveryDriver<M>`: decoded calls
+(`get_game_api`, `post_game_api_body`, mode `Decoded`) and raw GETs (`get_game_api_raw`: CP
+master splits, `/internal/game-stream`; mode `Raw`). Rules:
+
+- One status table, `classify_status(status, content_type)`, for every game response (decoded
+  and raw calls, logins, the login metadata). 200/400/404/409 octet-stream are answers;
+  403/426 octet-stream and XML-403 are recovered (relogin, version refresh + relogin, cookie
+  refresh); 503 is `UnderMaintenance` whatever the type; a status the game never sends (a
+  proxy's 502/504/429) is `InvalidHttpStatus`, a target fault, so routers fail over (the
+  standby also covers primary IP bans); anything else is `Unknown` with the body. Never
+  classify a game response anywhere else
+- A mode decides only what it reads: `Decoded` reads the body whole before classifying;
+  `Raw` returns an answer unread and reads a rejection's body only for the message, within
+  the header bound
+- Recoveries are the same on both paths: the `Sent` single-flight check, futility (one
+  relogin per request and error kind), and the gate-aware 426 branch (a relogin refused with
+  426 waits `UPGRADE_RETRY_WAIT` (10 s) and logs in once more, unless the login gate is
+  closed: then it fails at once)
 
 ### Version Identity (`client/version_state.rs`)
 A region's version identity is the version file (`servers.<region>.version_path`), the state

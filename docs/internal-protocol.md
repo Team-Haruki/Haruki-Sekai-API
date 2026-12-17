@@ -22,7 +22,9 @@ peer URL says otherwise, and some carry credentials (`POST /internal/accounts`).
   `sekai_core::ErrorKind` strings; the receiving node rebuilds the same error class from it.
 - **Byte endpoints** (`sekai-image`, `game-stream`, `master/{server}/bundle`) answer a
   non-JSON content type on success, so `application/json` on a 200 is always an envelope.
-  `game-stream` carries the game's own HTTP status in `x-haruki-game-status`.
+  `game-stream` carries the game's own HTTP status in `x-haruki-game-status`. Its error
+  envelopes use the same kinds as `sekai-api` for the same game answer (one status table
+  and one recovery for both; a proxy's 502/504/429 is `invalid_http_status`).
 - **Protocol header.** Callers send `x-haruki-internal-proto: 1`. Receivers accept requests
   without it (nodes older than the `sekai-internal` crate do not send it).
 - **Additive changes only.** Receivers ignore unknown fields and default missing optional
