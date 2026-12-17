@@ -24,12 +24,9 @@ use tokio::io::AsyncWriteExt;
 use tracing::{error, info, warn};
 
 use super::git::GitHelper;
-use super::master::{
-    adopt_peer_app_identity, is_safe_path_component, persist_app_identity, persist_version_file,
-    AppIdentity,
-};
+use super::master::{is_safe_path_component, AppIdentity};
 use super::prune::{prune_stale_master_files, PrunePolicy};
-use crate::client::SekaiClient;
+use crate::client::{SekaiClient, VersionError, VersionEvent, VersionState};
 use crate::config::{Config, ServerRegion};
 use crate::error::AppError;
 use sekai_core::version::VersionInfo;
@@ -57,19 +54,17 @@ pub struct MasterSyncer {
     source: sekai_internal::InternalClient,
     /// Let the owner compress the bundle (see `MasterSyncConfig`).
     compress_bundle: bool,
-    /// The region's `pin_app_version_patch_to_zero`, applied to the owner's
-    /// app identity when it is adopted.
-    pin_app_version_patch_to_zero: bool,
     master_db: Option<sea_orm::DatabaseConnection>,
     /// Files ingested at once when `master_db` is set.
     ingest_concurrency: usize,
     git_helper: Option<GitHelper>,
-    /// The local client, when this node also serves the region itself; its
-    /// in-memory version (and, on an app-identity change, its login headers)
-    /// is updated after a pull.
+    /// The local client, when this node also serves the region itself (its
+    /// version state is then `version_state`).
     client: Option<Arc<SekaiClient>>,
-    /// Serializes version-file writes with any local updaters for the region.
-    version_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The region's version identity: every version-file write of the sync
+    /// goes through it, serialized with any local updaters for the region,
+    /// and a local client's headers follow.
+    version_state: Arc<VersionState>,
     /// Collapses concurrent triggers (webhook + poll) into one running sync.
     sync_lock: tokio::sync::Mutex<()>,
     /// Set when a sync was skipped because the lock was held, so whoever
@@ -218,29 +213,23 @@ impl MasterSyncer {
 
         self.ingest().await;
 
-        let merged = {
-            let _vguard = self.version_lock.lock().await;
-            // The owner's appVersion/appHash (what its accounts logged in
-            // with) replace this node's before the merge, which otherwise lets
-            // on-disk values win; forward only, like every peer adoption.
-            self.adopt_owner_app_identity(&version).await?;
-            let merged = persist_version_file(
-                self.region,
-                self.pin_app_version_patch_to_zero,
-                &self.version_path,
-                &version,
-            )
-            .await?;
-            // Like the producer (`save_and_apply_version`): serving requests
-            // need the synced data/asset headers too, not only a new app
-            // identity, or every call goes out with the old data version and
-            // the game answers 426 until a relogin supplies the new one.
-            // Applied under the version lock, as there.
-            if let Some(ref client) = self.client {
-                client.apply_version(merged.clone());
-            }
-            merged
-        };
+        // The owner's appVersion/appHash (what its accounts logged in with)
+        // replace this node's before the merge, which otherwise lets on-disk
+        // values win; forward only, like every peer adoption.
+        match self.adopt_owner_app_identity(&version).await {
+            // Written; the merge below applies the file.
+            Ok(_) | Err(VersionError::Apply { .. }) => {}
+            Err(VersionError::Persist(e)) => return Err(e),
+        }
+        // Like the producer (`save_and_apply_version`): serving requests need
+        // the synced data/asset headers too, not only a new app identity, or
+        // every call goes out with the old data version and the game answers
+        // 426 until a relogin supplies the new one.
+        let merged = self
+            .version_state
+            .apply(VersionEvent::Published(version))
+            .await?
+            .version;
         self.unpack_incomplete.store(false, Ordering::Release);
         self.git_push(&merged.data_version).await;
         info!(
@@ -267,53 +256,63 @@ impl MasterSyncer {
     }
 
     /// Adopt the owner's app identity from `owner` (its version file or the
-    /// bundle's copy) under [`adopt_peer_app_identity`]'s forward-only rule.
-    /// Callers hold the version lock. A missing local version file is left
-    /// to the version merge, which takes the owner's identity as is.
-    async fn adopt_owner_app_identity(&self, owner: &VersionInfo) -> Result<bool, AppError> {
+    /// bundle's copy) forward only (`VersionEvent::OwnerAdopt`). A missing
+    /// local version file is left to the version merge, which takes the
+    /// owner's identity as is. Returns whether the file changed.
+    async fn adopt_owner_app_identity(&self, owner: &VersionInfo) -> Result<bool, VersionError> {
         let owner_app = AppIdentity {
             app_version: owner.app_version.clone(),
             app_hash: owner.app_hash.clone(),
         };
-        if !owner_app.is_known()
-            || !tokio::fs::try_exists(&self.version_path)
-                .await
-                .unwrap_or(false)
-        {
+        if !owner_app.is_known() || !self.version_file_exists().await {
             return Ok(false);
         }
-        adopt_peer_app_identity(
-            self.region,
-            self.pin_app_version_patch_to_zero,
-            &self.version_path,
-            &owner_app,
-            "owner",
-        )
-        .await
+        self.version_state
+            .apply(VersionEvent::OwnerAdopt {
+                identity: owner_app,
+                source: "owner",
+            })
+            .await
+            .map(|applied| applied.file_changed)
+    }
+
+    async fn version_file_exists(&self) -> bool {
+        tokio::fs::try_exists(&self.version_path)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The outcome of a version write that only a local client re-applies:
+    /// without one, a failed re-read after the write is not an error.
+    fn written(&self, result: Result<bool, VersionError>) -> Result<bool, AppError> {
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(VersionError::Apply {
+                file_changed,
+                error,
+            }) => match self.client {
+                Some(_) => Err(error),
+                None => Ok(file_changed),
+            },
+            Err(VersionError::Persist(e)) => Err(e),
+        }
     }
 
     /// Write an authoritative app identity (the registry's own `PUT /v1/app`)
-    /// into this node's version file unconditionally, a downgrade included,
-    /// so the forward-only adoption cannot keep a corrected version out of it.
-    /// Returns whether the file changed; a missing file is left alone.
+    /// into this node's version file unconditionally, a downgrade included
+    /// (`VersionEvent::Pushed`), so the forward-only adoption cannot keep a
+    /// corrected version out of it. Returns whether the file changed; a
+    /// missing file is left alone.
     pub async fn store_app_identity(&self, app: &AppIdentity) -> Result<bool, AppError> {
-        let changed = {
-            let _vguard = self.version_lock.lock().await;
-            if !tokio::fs::try_exists(&self.version_path)
-                .await
-                .unwrap_or(false)
-            {
-                return Ok(false);
-            }
-            persist_app_identity(self.pin_app_version_patch_to_zero, &self.version_path, app)
-                .await?
-        };
-        if changed {
-            if let Some(ref client) = self.client {
-                client.refresh_version().await?;
-            }
+        if !self.version_file_exists().await {
+            return Ok(false);
         }
-        Ok(changed)
+        let result = self
+            .version_state
+            .apply(VersionEvent::Pushed(app.clone()))
+            .await
+            .map(|applied| applied.file_changed);
+        self.written(result)
     }
 
     /// Follow an app-identity change on the owner while its master data is
@@ -321,16 +320,8 @@ impl MasterSyncer {
     /// for the next master update would leave this node (and a registry's
     /// `current`) on the old appVersion.
     async fn follow_owner_app_identity(&self, owner: &VersionInfo) -> Result<(), AppError> {
-        let changed = {
-            let _vguard = self.version_lock.lock().await;
-            self.adopt_owner_app_identity(owner).await?
-        };
-        if changed {
-            if let Some(ref client) = self.client {
-                client.refresh_version().await?;
-            }
-        }
-        Ok(())
+        let result = self.adopt_owner_app_identity(owner).await;
+        self.written(result).map(|_| ())
     }
 
     /// The owner's version file. Its endpoint answers the bare file on
@@ -637,13 +628,14 @@ fn same_file_contents(path: &Path, expected: &[u8]) -> bool {
 }
 
 /// Build the per-region syncers for every region that configures a
-/// `master_sync.source_url`. `version_locks` must be the same instances handed
-/// to the scheduler so version-file writers stay serialized.
+/// `master_sync.source_url`. `version_states` must be the same instances
+/// handed to the scheduler and `AppState`, so version-file writers stay
+/// serialized; a region missing there uses its client's state, else its own.
 pub fn build_syncers(
     config: &Config,
     clients: &HashMap<ServerRegion, Arc<crate::client::SekaiClient>>,
     master_db: Option<sea_orm::DatabaseConnection>,
-    version_locks: &HashMap<ServerRegion, Arc<tokio::sync::Mutex<()>>>,
+    version_states: &HashMap<ServerRegion, Arc<VersionState>>,
 ) -> HashMap<ServerRegion, Arc<MasterSyncer>> {
     let proxy = if config.proxy.is_empty() {
         None
@@ -678,10 +670,11 @@ pub fn build_syncers(
             );
             continue;
         }
-        let version_lock = version_locks
+        let version_state = version_states
             .get(region)
             .cloned()
-            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+            .or_else(|| clients.get(region).map(|c| c.version_state().clone()))
+            .unwrap_or_else(|| Arc::new(VersionState::for_server(*region, server_config)));
         syncers.insert(
             *region,
             Arc::new(MasterSyncer {
@@ -694,12 +687,11 @@ pub fn build_syncers(
                     &sync.source_token,
                 ),
                 compress_bundle: sync.compress_bundle,
-                pin_app_version_patch_to_zero: server_config.pin_app_version_patch_to_zero,
                 master_db: master_db.clone(),
                 ingest_concurrency: config.master_database.ingest_concurrency,
                 git_helper: git_helper.clone(),
                 client: clients.get(region).cloned(),
-                version_lock,
+                version_state,
                 sync_lock: tokio::sync::Mutex::new(()),
                 skipped_sync: AtomicBool::new(false),
                 unpack_incomplete: AtomicBool::new(false),
@@ -1115,7 +1107,11 @@ mod tests {
             .unwrap(),
         );
         // What `init` leaves behind: the file's state applied to the headers.
-        client.apply_version(local.clone());
+        client
+            .version_state()
+            .apply(VersionEvent::FileReread(local.clone()))
+            .await
+            .unwrap();
         server_config.master_sync.source_url = url;
         config.servers.insert(ServerRegion::Cn, server_config);
         let clients = HashMap::from([(ServerRegion::Cn, client.clone())]);
@@ -1124,11 +1120,11 @@ mod tests {
             .unwrap();
 
         assert!(syncer.sync_once().await.unwrap());
-        let header = |name: &str| client.headers.lock().get(name).cloned();
+        let header = |name: &str| client.wire_header(name);
         assert_eq!(header("X-Data-Version").as_deref(), Some("2.0.0.1"));
         assert_eq!(header("X-Asset-Version").as_deref(), Some("2.0.0.2"));
         assert_eq!(header("X-App-Version").as_deref(), Some("6.0.1"));
-        assert_eq!(client.version_helper.get().data_version, "2.0.0.1");
+        assert_eq!(client.version().data_version, "2.0.0.1");
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1578,12 +1574,15 @@ mod tests {
                 "",
             ),
             compress_bundle: true,
-            pin_app_version_patch_to_zero: false,
             master_db: None,
             ingest_concurrency: crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
             git_helper: None,
             client: None,
-            version_lock: Arc::new(tokio::sync::Mutex::new(())),
+            version_state: Arc::new(VersionState::new(
+                ServerRegion::Jp,
+                &root.join("missing.json").to_string_lossy(),
+                false,
+            )),
             sync_lock: tokio::sync::Mutex::new(()),
             skipped_sync: AtomicBool::new(false),
             unpack_incomplete: AtomicBool::new(false),

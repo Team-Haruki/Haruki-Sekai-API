@@ -216,7 +216,7 @@ mod tests {
             clients: HashMap::from([(ServerRegion::En, standby)]),
             routers: HashMap::new(),
             syncers: HashMap::new(),
-            version_locks: HashMap::new(),
+            version_states: HashMap::new(),
             db: None,
             master_db: None,
             master_db_pending: Default::default(),

@@ -8,9 +8,9 @@ use tracing::{error, info, warn};
 use super::git::GitHelper;
 use super::master_stream::{walk_master_payload, MasterTableWriter};
 use crate::client::helper::{
-    cmp_version, compare_version, effective_app_version, stream_response_to_file, VersionInfo,
+    compare_version, effective_app_version, stream_response_to_file, VersionInfo,
 };
-use crate::client::{AccountSession, LoginResponse, SekaiClient};
+use crate::client::{AccountSession, LoginResponse, SekaiClient, VersionError, VersionEvent};
 use crate::config::{AssetUpdaterInfo, GitConfig, MasterRemoteSourceConfig, ServerRegion};
 use crate::error::AppError;
 use crate::upstream::GameStreamRequest;
@@ -149,172 +149,13 @@ struct AssetUpdaterPayload {
 /// Defined in `sekai-core` (shared with the registry).
 pub use sekai_core::version::AppIdentity;
 
-/// Overwrite the appVersion/appHash fields of the version file at `path`
-/// with `app` (non-empty fields only; appVersion through
-/// [`effective_app_version`] with the region's `pin_patch_to_zero`).
-/// Returns whether the file changed. Callers must hold the region's version
-/// lock. Used when another node's identity is authoritative: the account
-/// node for a remote-account producer, the owner node for a syncer.
-pub(crate) async fn persist_app_identity(
-    pin_patch_to_zero: bool,
-    path: &str,
-    app: &AppIdentity,
-) -> Result<bool, AppError> {
-    // A partial identity must never replace a missing or unreadable version
-    // file with a two-field stub: refuse and leave the file untouched.
-    let data = tokio::fs::read(path)
-        .await
-        .map_err(|e| AppError::IoError(format!("version file {path}: {e}")))?;
-    let mut existing: serde_json::Map<String, serde_json::Value> = sonic_rs::from_slice(&data)
-        .map_err(|e| AppError::ParseError(format!("version file {path}: {e}")))?;
-    let mut changed = false;
-    if !app.app_version.trim().is_empty() {
-        let version = effective_app_version(pin_patch_to_zero, &app.app_version);
-        if existing.get("appVersion").and_then(|v| v.as_str()) != Some(version.as_str()) {
-            existing.insert("appVersion".to_string(), serde_json::Value::String(version));
-            changed = true;
-        }
-    }
-    if !app.app_hash.trim().is_empty()
-        && existing.get("appHash").and_then(|v| v.as_str()) != Some(app.app_hash.as_str())
-    {
-        existing.insert(
-            "appHash".to_string(),
-            serde_json::Value::String(app.app_hash.clone()),
-        );
-        changed = true;
-    }
-    if !changed {
-        return Ok(false);
-    }
-    if let Some(parent) = Path::new(path).parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let json =
-        sonic_rs::to_string_pretty(&existing).map_err(|e| AppError::ParseError(e.to_string()))?;
-    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
-    Ok(true)
-}
-
-/// Whether another node's app identity may replace this node's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AdoptDecision {
-    /// Newer appVersion, nothing recorded locally yet, or the same appVersion
-    /// with a different appHash.
-    Adopt,
-    /// Already the same identity (or nothing to take).
-    Unchanged,
-    /// Older appVersion: never roll back.
-    Older,
-    /// No appVersion to compare, or one side does not parse.
-    Incomparable,
-}
-
-/// Decide whether `incoming` (a peer's identity, appVersion already through
-/// the region's patch pin) may replace `local`. Only the app-identity push
-/// and the registry's `PUT /v1/app` set an identity unconditionally; a peer's
-/// copy can be stale (a push reaches the owner first), so adoption only moves
-/// forward. The same appVersion with another appHash is adopted: both copies
-/// come from the same authority for that version, and the peer's is the one a
-/// login (or the owner's) actually used.
-pub(crate) fn adopt_decision(local: &AppIdentity, incoming: &AppIdentity) -> AdoptDecision {
-    let (local_version, local_hash) = (local.app_version.trim(), local.app_hash.trim());
-    let (version, hash) = (incoming.app_version.trim(), incoming.app_hash.trim());
-    if version.is_empty() {
-        // A bare appHash cannot be placed against a version: only fill a gap.
-        return if !hash.is_empty() && local_hash.is_empty() {
-            AdoptDecision::Adopt
-        } else if hash.is_empty() || hash == local_hash {
-            AdoptDecision::Unchanged
-        } else {
-            AdoptDecision::Incomparable
-        };
-    }
-    if local_version.is_empty() {
-        return AdoptDecision::Adopt;
-    }
-    match cmp_version(version, local_version) {
-        Ok(std::cmp::Ordering::Greater) => AdoptDecision::Adopt,
-        Ok(std::cmp::Ordering::Less) => AdoptDecision::Older,
-        Ok(std::cmp::Ordering::Equal) if !hash.is_empty() && hash != local_hash => {
-            AdoptDecision::Adopt
-        }
-        Ok(std::cmp::Ordering::Equal) => AdoptDecision::Unchanged,
-        Err(_) => AdoptDecision::Incomparable,
-    }
-}
-
-/// Adopt a peer's app identity (`source` names it in the log: the account
-/// node, the owner) into the version file at `path` when [`adopt_decision`]
-/// allows it. Returns whether the file changed. Callers must hold the
-/// region's version lock and refresh the running client's headers on `true`.
-pub(crate) async fn adopt_peer_app_identity(
-    region: ServerRegion,
-    pin_patch_to_zero: bool,
-    path: &str,
-    incoming: &AppIdentity,
-    source: &str,
-) -> Result<bool, AppError> {
-    let data = tokio::fs::read(path)
-        .await
-        .map_err(|e| AppError::IoError(format!("version file {path}: {e}")))?;
-    let local: serde_json::Map<String, serde_json::Value> = sonic_rs::from_slice(&data)
-        .map_err(|e| AppError::ParseError(format!("version file {path}: {e}")))?;
-    let field = |key: &str| {
-        local
-            .get(key)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
-    let local = AppIdentity {
-        app_version: effective_app_version(pin_patch_to_zero, &field("appVersion")),
-        app_hash: field("appHash"),
-    };
-    let incoming = AppIdentity {
-        app_version: effective_app_version(pin_patch_to_zero, incoming.app_version.trim()),
-        app_hash: incoming.app_hash.trim().to_string(),
-    };
-    let short = |hash: &str| hash.chars().take(16).collect::<String>();
-    let region_name = region.as_str().to_uppercase();
-    match adopt_decision(&local, &incoming) {
-        AdoptDecision::Adopt => {
-            let changed = persist_app_identity(pin_patch_to_zero, path, &incoming).await?;
-            if changed {
-                info!(
-                    "{} Adopting {} app identity: appVersion {} -> {}, appHash {} -> {}",
-                    region_name,
-                    source,
-                    local.app_version,
-                    incoming.app_version,
-                    short(&local.app_hash),
-                    short(&incoming.app_hash)
-                );
-            }
-            Ok(changed)
-        }
-        AdoptDecision::Unchanged => Ok(false),
-        AdoptDecision::Older => {
-            warn!(
-                "{} Keeping appVersion {}: {} reports the older {} (never downgraded by a peer)",
-                region_name, local.app_version, source, incoming.app_version
-            );
-            Ok(false)
-        }
-        AdoptDecision::Incomparable => {
-            warn!(
-                "{} Keeping app identity {} ({}): {} reports {:?} ({}), not comparable",
-                region_name,
-                local.app_version,
-                short(&local.app_hash),
-                source,
-                incoming.app_version,
-                short(&incoming.app_hash)
-            );
-            Ok(false)
-        }
-    }
-}
+// The version file writes moved to `client::version_file`; only
+// `client::version_state::VersionState` performs them.
+#[cfg(test)]
+use crate::client::version_file::{
+    adopt_decision, adopt_peer_app_identity, existing_or_non_empty, merge_version_state,
+    non_empty_or_existing, persist_app_identity, persist_version_file, AdoptDecision,
+};
 
 /// What a remote login probe yields: the version metadata as a LoginResponse
 /// plus the account node's app identity.
@@ -458,9 +299,6 @@ pub struct MasterUpdater {
     pub asset_updater_servers: Vec<AssetUpdaterInfo>,
     http_client: reqwest::Client,
     update_lock: tokio::sync::Mutex<()>,
-    /// Serializes version-file writes with the app-identity webhook for the same region
-    /// so their read-modify-writes do not clobber each other's fields.
-    version_lock: Arc<tokio::sync::Mutex<()>>,
     db: Option<sea_orm::DatabaseConnection>,
     /// Files ingested at once when `db` is set.
     ingest_concurrency: usize,
@@ -482,7 +320,6 @@ impl MasterUpdater {
         asset_updater_servers: Vec<AssetUpdaterInfo>,
         db: Option<sea_orm::DatabaseConnection>,
         ingest_concurrency: usize,
-        version_lock: Arc<tokio::sync::Mutex<()>>,
         remote_source: Option<RemoteMasterSource>,
     ) -> Self {
         let git_helper = git_config
@@ -502,7 +339,6 @@ impl MasterUpdater {
             asset_updater_servers,
             http_client,
             update_lock: tokio::sync::Mutex::new(()),
-            version_lock,
             db,
             ingest_concurrency,
             ingest_failed: std::sync::atomic::AtomicBool::new(false),
@@ -533,7 +369,7 @@ impl MasterUpdater {
             "{} Checking for master data updates...",
             self.region.as_str().to_uppercase()
         );
-        let current_version = match self.client.version_helper.load().await {
+        let current_version = match self.client.version_state().read_file().await {
             Ok(v) => v,
             Err(e) => {
                 error!(
@@ -820,23 +656,28 @@ impl MasterUpdater {
     }
 
     /// Record the account node's app identity in this node's version file
-    /// before the version merge, so the committed snapshot carries the
-    /// appVersion/appHash the master was actually produced with. The on-disk
-    /// values otherwise win the merge (they are owned by the app-identity
-    /// push), so this is an explicit override, taken under the same lock, and
-    /// only forward: an account node that has not received a push yet must
-    /// not roll this node back (see [`adopt_decision`]). Returns whether the
-    /// identity changed.
+    /// before the version merge (`VersionEvent::OwnerAdopt`), so the
+    /// committed snapshot carries the appVersion/appHash the master was
+    /// actually produced with. The on-disk values otherwise win the merge
+    /// (they are owned by the app-identity push), so this is an explicit
+    /// override, and only forward: an account node that has not received a
+    /// push yet must not roll this node back (`version_file::adopt_decision`).
+    /// Returns whether the identity changed.
     async fn adopt_app_identity(&self, app: &AppIdentity) -> Result<bool, AppError> {
-        let _guard = self.version_lock.lock().await;
-        adopt_peer_app_identity(
-            self.region,
-            self.client.config.pin_app_version_patch_to_zero,
-            &self.client.config.version_path,
-            app,
-            "account node",
-        )
-        .await
+        match self
+            .client
+            .version_state()
+            .apply(VersionEvent::OwnerAdopt {
+                identity: app.clone(),
+                source: "account node",
+            })
+            .await
+        {
+            Ok(applied) => Ok(applied.file_changed),
+            // Written; the version save right after applies the file.
+            Err(VersionError::Apply { file_changed, .. }) => Ok(file_changed),
+            Err(VersionError::Persist(e)) => Err(e),
+        }
     }
 
     async fn push_master_changes(&self, data_version: &str) {
@@ -906,7 +747,7 @@ treating difference as an update",
                 app.app_version.trim(),
             ),
             Some(_) => String::new(),
-            None => self.client.version_helper.get().app_version.clone(),
+            None => self.client.version().app_version,
         }
     }
 
@@ -1386,28 +1227,23 @@ treating difference as an update",
         )))
     }
 
-    /// Persist the master/asset version fields, preserving whatever
-    /// `appVersion`/`appHash` are currently on disk: those belong to the
-    /// app-identity webhook, and our in-memory copy may be minutes stale (snapshotted
-    /// before a long download), so overwriting them here would revert a
-    /// concurrent app-hash update. Returns the merged state as written.
+    /// Persist the master/asset version fields (`VersionEvent::Published`),
+    /// preserving whatever `appVersion`/`appHash` are currently on disk:
+    /// those belong to the app-identity webhook, and our in-memory copy may
+    /// be minutes stale (snapshotted before a long download), so overwriting
+    /// them here would revert a concurrent app-hash update. Serving requests
+    /// get the published data and asset headers even when the app identity
+    /// is unchanged. Returns the merged state as written.
     async fn save_and_apply_version(
         &self,
         version: &VersionInfo,
     ) -> Result<VersionInfo, crate::error::AppError> {
-        // Serialize with the app-identity webhook so neither clobbers the other's fields.
-        let _guard = self.version_lock.lock().await;
-        let merged = persist_version_file(
-            self.region,
-            self.client.config.pin_app_version_patch_to_zero,
-            &self.client.config.version_path,
-            version,
-        )
-        .await?;
-        // Serving requests need the published data and asset headers even when
-        // the app identity is unchanged. Apply while the version lock is held.
-        self.client.apply_version(merged.clone());
-        Ok(merged)
+        let applied = self
+            .client
+            .version_state()
+            .apply(VersionEvent::Published(version.clone()))
+            .await?;
+        Ok(applied.version)
     }
 
     /// Webhook peer nodes that pull this region's master data from us, so they
@@ -1464,45 +1300,6 @@ pub(crate) async fn notify_sync_peers(
     }
 }
 
-/// Merge `version` into the on-disk version file at `path` and write it
-/// atomically, plus a `<dataVersion>.json` snapshot next to it. Callers must
-/// hold the region's version lock. Shared by the master updater (own download)
-/// and the master syncer (pulled from a peer node).
-pub(crate) async fn persist_version_file(
-    region: ServerRegion,
-    pin_patch_to_zero: bool,
-    path: &str,
-    version: &VersionInfo,
-) -> Result<VersionInfo, crate::error::AppError> {
-    if let Some(parent) = Path::new(path).parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut existing: serde_json::Map<String, serde_json::Value> = if Path::new(path).exists() {
-        let data = tokio::fs::read(path).await?;
-        sonic_rs::from_slice(&data).unwrap_or_default()
-    } else {
-        serde_json::Map::new()
-    };
-    let merged_version = merge_version_state(region, pin_patch_to_zero, &mut existing, version);
-    let json = sonic_rs::to_string_pretty(&existing)
-        .map_err(|e| crate::error::AppError::ParseError(e.to_string()))?;
-    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
-    // The versioned snapshot filename embeds a server-supplied string; refuse
-    // anything that could escape the version directory.
-    if is_safe_path_component(&merged_version.data_version) {
-        let dir = Path::new(path).parent().unwrap_or(Path::new("."));
-        let versioned_path = dir.join(format!("{}.json", merged_version.data_version));
-        sekai_core::fs::write_file_atomic(&versioned_path, json.as_bytes()).await?;
-    } else {
-        warn!(
-            "{} Skipping versioned snapshot: dataVersion {:?} is not a safe filename",
-            region.as_str().to_uppercase(),
-            merged_version.data_version
-        );
-    }
-    Ok(merged_version)
-}
-
 fn check_nuverse_versions(login: &LoginResponse, current: &VersionInfo) -> (bool, bool, bool) {
     let need_cdn_update = login.cdn_version > current.cdn_version;
     let need_asset_update = need_cdn_update && !login.asset_version.trim().is_empty();
@@ -1510,109 +1307,6 @@ fn check_nuverse_versions(login: &LoginResponse, current: &VersionInfo) -> (bool
         !login.data_version.trim().is_empty() && login.data_version != current.data_version;
     let need_version_save = need_cdn_update || need_data_version_save;
     (need_cdn_update, need_asset_update, need_version_save)
-}
-
-fn non_empty_or_existing(
-    incoming: &str,
-    existing: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> String {
-    if !incoming.trim().is_empty() {
-        return incoming.to_string();
-    }
-    existing
-        .get(key)
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn existing_or_non_empty(
-    existing: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    fallback: &str,
-) -> String {
-    existing
-        .get(key)
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| {
-            if fallback.trim().is_empty() {
-                ""
-            } else {
-                fallback
-            }
-        })
-        .to_string()
-}
-
-fn merge_version_state(
-    region: ServerRegion,
-    pin_patch_to_zero: bool,
-    existing: &mut serde_json::Map<String, serde_json::Value>,
-    incoming: &VersionInfo,
-) -> VersionInfo {
-    // The app-identity webhook owns these two fields, so the on-disk values win unless
-    // they are empty. appVersion still goes through the region's patch pin.
-    let app_version = effective_app_version(
-        pin_patch_to_zero,
-        &existing_or_non_empty(existing, "appVersion", &incoming.app_version),
-    );
-    let app_hash = existing_or_non_empty(existing, "appHash", &incoming.app_hash);
-    let data_version = non_empty_or_existing(&incoming.data_version, existing, "dataVersion");
-    let asset_version = non_empty_or_existing(&incoming.asset_version, existing, "assetVersion");
-    // Nuverse legitimately returns an empty assetHash. CP servers do not, so an
-    // empty CP value is treated as missing and preserves the previous hash.
-    let asset_hash = if region.is_cp_server() {
-        non_empty_or_existing(&incoming.asset_hash, existing, "assetHash")
-    } else {
-        incoming.asset_hash.clone()
-    };
-    let cdn_version = if incoming.cdn_version > 0 {
-        incoming.cdn_version
-    } else {
-        existing
-            .get("cdnVersion")
-            .and_then(|value| value.as_i64())
-            .and_then(|value| i32::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .unwrap_or_default()
-    };
-
-    existing.insert(
-        "appVersion".to_string(),
-        serde_json::Value::String(app_version.clone()),
-    );
-    existing.insert(
-        "appHash".to_string(),
-        serde_json::Value::String(app_hash.clone()),
-    );
-    existing.insert(
-        "dataVersion".to_string(),
-        serde_json::Value::String(data_version.clone()),
-    );
-    existing.insert(
-        "assetVersion".to_string(),
-        serde_json::Value::String(asset_version.clone()),
-    );
-    existing.insert(
-        "assetHash".to_string(),
-        serde_json::Value::String(asset_hash.clone()),
-    );
-    existing.insert(
-        "cdnVersion".to_string(),
-        serde_json::Value::Number(cdn_version.into()),
-    );
-
-    VersionInfo {
-        app_version,
-        app_hash,
-        data_version,
-        asset_version,
-        asset_hash,
-        cdn_version,
-    }
 }
 
 /// Defined in `sekai-core` (shared with the registry).
@@ -1738,7 +1432,6 @@ mod tests {
             asset_updaters,
             None,
             crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
-            Arc::new(tokio::sync::Mutex::new(())),
             None,
         )
     }
@@ -1962,11 +1655,11 @@ mod tests {
             .save_publish_and_notify(version_info(), &login, None, true)
             .await
             .unwrap();
-        assert_eq!(updater.client.version_helper.get().data_version, "6.0.0.49");
+        assert_eq!(updater.client.version().data_version, "6.0.0.49");
         {
-            let headers = updater.client.headers.lock();
-            assert_eq!(headers["X-Data-Version"], login.data_version);
-            assert_eq!(headers["X-Asset-Version"], login.asset_version);
+            let headers = updater.client.identity_headers();
+            assert_eq!(headers.get("X-Data-Version").unwrap(), login.data_version);
+            assert_eq!(headers.get("X-Asset-Version").unwrap(), login.asset_version);
         }
         updater.push_master_changes("6.0.0.49").await;
         updater.notify_sync_peers("6.0.0.49").await;
@@ -2071,7 +1764,12 @@ mod tests {
         };
         assert_eq!(updater.login_app_version(Some(&remote(" 6.5.1 "))), "6.5.1");
         assert_eq!(updater.login_app_version(Some(&remote(""))), "");
-        updater.client.version_helper.update(version_info());
+        updater
+            .client
+            .version_state()
+            .apply(VersionEvent::FileReread(version_info()))
+            .await
+            .unwrap();
         assert_eq!(updater.login_app_version(None), "6.0.2");
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
@@ -2830,13 +2528,10 @@ mod tests {
             assert_eq!(persisted.app_version, expected_version, "{remote_version}");
             assert_eq!(persisted.app_hash, expected_hash, "{remote_version}");
             // The running client logs in with what the file now says.
-            let headers = updater.client.headers.lock().clone();
-            assert_eq!(headers["X-App-Version"], expected_version);
-            assert_eq!(headers["X-App-Hash"], expected_hash);
-            assert_eq!(
-                updater.client.version_helper.get().app_version,
-                expected_version
-            );
+            let headers = updater.client.identity_headers();
+            assert_eq!(headers.get("X-App-Version").unwrap(), expected_version);
+            assert_eq!(headers.get("X-App-Hash").unwrap(), expected_hash);
+            assert_eq!(updater.client.version().app_version, expected_version);
             server.abort();
             std::fs::remove_dir_all(root).unwrap();
         }

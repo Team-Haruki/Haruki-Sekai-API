@@ -182,6 +182,10 @@ impl CookieHelper {
     }
 }
 
+/// A standalone reader of a version file with an in-memory copy, kept for
+/// library users. Nothing in the service uses it: a region's version identity
+/// (file, applied state, headers) is owned by
+/// [`super::version_state::VersionState`].
 pub struct VersionHelper {
     version_file_path: String,
     version_info: Arc<Mutex<VersionInfo>>,

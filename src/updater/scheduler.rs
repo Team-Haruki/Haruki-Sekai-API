@@ -7,7 +7,7 @@ use tracing::{error, info, warn};
 
 use super::master::{MasterUpdater, RemoteMasterSource};
 use super::sync::MasterSyncer;
-use crate::client::SekaiClient;
+use crate::client::{SekaiClient, VersionState};
 use crate::config::{Config, ServerRegion};
 
 /// UTC, every 8 h at half past (01:30, 09:30, 17:30). The previous `0 0 */20 * * *`
@@ -16,28 +16,23 @@ use crate::config::{Config, ServerRegion};
 const DEFAULT_COOKIE_REFRESH_CRON: &str = "0 30 1,9,17 * * *";
 
 type ClientMap = HashMap<ServerRegion, Arc<SekaiClient>>;
-type VersionLocks = HashMap<ServerRegion, Arc<tokio::sync::Mutex<()>>>;
+type VersionStates = HashMap<ServerRegion, Arc<VersionState>>;
 type SyncerMap = HashMap<ServerRegion, Arc<MasterSyncer>>;
 
+/// Start every cron job. `version_states` must be the instances `AppState`
+/// and the syncers hold (a served region's is its client's), so a remote-
+/// account producer writes its region's version file through the same state.
 pub async fn start_scheduler(
     clients: &ClientMap,
     config: &Config,
     db: Option<DatabaseConnection>,
-    version_locks: &VersionLocks,
+    version_states: &VersionStates,
     syncers: &SyncerMap,
 ) -> Result<JobScheduler, JobSchedulerError> {
     let scheduler = JobScheduler::new().await?;
     let proxy = (!config.proxy.is_empty()).then(|| config.proxy.clone());
     schedule_cookie_refreshes(&scheduler, clients).await;
-    schedule_local_master_updates(
-        &scheduler,
-        clients,
-        config,
-        db.clone(),
-        version_locks,
-        &proxy,
-    )
-    .await;
+    schedule_local_master_updates(&scheduler, clients, config, db.clone(), &proxy).await;
     for setting in config.deprecated_app_hash_settings() {
         warn!(
             "{} is deprecated and ignored: the polling AppHash updater was removed; push app \
@@ -45,7 +40,7 @@ identity to POST /internal/app-identity instead",
             setting
         );
     }
-    schedule_remote_master_updates(&scheduler, clients, config, db, version_locks, &proxy).await;
+    schedule_remote_master_updates(&scheduler, clients, config, db, version_states, &proxy).await;
     schedule_master_syncs(&scheduler, config, syncers).await;
     scheduler.start().await?;
     info!("Scheduler started");
@@ -108,7 +103,6 @@ async fn schedule_local_master_updates(
     clients: &ClientMap,
     config: &Config,
     db: Option<DatabaseConnection>,
-    version_locks: &VersionLocks,
     proxy: &Option<String>,
 ) {
     for (region, client) in clients {
@@ -125,7 +119,6 @@ async fn schedule_local_master_updates(
             config.asset_updater_servers.clone(),
             db.clone(),
             config.master_database.ingest_concurrency,
-            version_lock(version_locks, *region),
             None,
         ));
         info!(
@@ -146,7 +139,7 @@ async fn schedule_remote_master_updates(
     clients: &ClientMap,
     config: &Config,
     db: Option<DatabaseConnection>,
-    version_locks: &VersionLocks,
+    version_states: &VersionStates,
     proxy: &Option<String>,
 ) {
     let mut shared_http = None;
@@ -154,7 +147,9 @@ async fn schedule_remote_master_updates(
         if !remote_master_enabled(*region, server, clients) {
             continue;
         }
-        let Some(client) = build_headless_client(*region, server, proxy, &mut shared_http).await
+        let version_state = version_state(version_states, *region, server);
+        let Some(client) =
+            build_headless_client(*region, server, proxy, &mut shared_http, version_state).await
         else {
             continue;
         };
@@ -176,7 +171,6 @@ async fn schedule_remote_master_updates(
             config.asset_updater_servers.clone(),
             db.clone(),
             config.master_database.ingest_concurrency,
-            version_lock(version_locks, *region),
             Some(remote),
         ));
         let job = Job::new_async(cron.as_str(), move |_uuid, _lock| {
@@ -203,6 +197,7 @@ async fn build_headless_client(
     server: &crate::config::ServerConfig,
     proxy: &Option<String>,
     shared_http: &mut Option<reqwest::Client>,
+    version_state: Arc<VersionState>,
 ) -> Option<Arc<SekaiClient>> {
     let http = match shared_http.clone() {
         Some(http) => http,
@@ -221,17 +216,25 @@ async fn build_headless_client(
         }
     };
     let schema = load_headless_schema(region, server)?;
-    SekaiClient::new(region, server.clone(), proxy.clone(), None, http, schema)
-        .await
-        .map(Arc::new)
-        .map_err(|e| {
-            error!(
-                "{} Failed to build headless client: {}",
-                region.as_str().to_uppercase(),
-                e
-            );
-        })
-        .ok()
+    SekaiClient::with_version_state(
+        region,
+        server.clone(),
+        proxy.clone(),
+        None,
+        http,
+        schema,
+        version_state,
+    )
+    .await
+    .map(Arc::new)
+    .map_err(|e| {
+        error!(
+            "{} Failed to build headless client: {}",
+            region.as_str().to_uppercase(),
+            e
+        );
+    })
+    .ok()
 }
 
 fn load_headless_schema(
@@ -295,11 +298,15 @@ async fn schedule_master_syncs(scheduler: &JobScheduler, config: &Config, syncer
     }
 }
 
-fn version_lock(locks: &VersionLocks, region: ServerRegion) -> Arc<tokio::sync::Mutex<()>> {
-    locks
+fn version_state(
+    states: &VersionStates,
+    region: ServerRegion,
+    server: &crate::config::ServerConfig,
+) -> Arc<VersionState> {
+    states
         .get(&region)
         .cloned()
-        .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())))
+        .unwrap_or_else(|| Arc::new(VersionState::for_server(region, server)))
 }
 
 #[cfg(test)]
@@ -364,15 +371,50 @@ mod tests {
         assert!(load_headless_schema(ServerRegion::Cn, &server).is_none());
         assert!(build_remote_source(ServerRegion::Jp, &server.master_remote_source).is_some());
 
-        let locks = HashMap::from([(ServerRegion::Jp, Arc::new(tokio::sync::Mutex::new(())))]);
+        let states = HashMap::from([(
+            ServerRegion::Jp,
+            Arc::new(VersionState::for_server(ServerRegion::Jp, &server)),
+        )]);
         assert!(Arc::ptr_eq(
-            &version_lock(&locks, ServerRegion::Jp),
-            locks.get(&ServerRegion::Jp).unwrap()
+            &version_state(&states, ServerRegion::Jp, &server),
+            states.get(&ServerRegion::Jp).unwrap()
         ));
         assert!(!Arc::ptr_eq(
-            &version_lock(&locks, ServerRegion::Cn),
-            locks.get(&ServerRegion::Jp).unwrap()
+            &version_state(&states, ServerRegion::Cn, &server),
+            states.get(&ServerRegion::Jp).unwrap()
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A remote-account producer has no served client for its region, so its
+    // headless client must write through the region's shared version state
+    // (the one `/internal/app-identity` uses), not a private one.
+    #[tokio::test]
+    async fn a_headless_client_uses_the_regions_version_state() {
+        let root =
+            std::env::temp_dir().join(format!("haruki_scheduler_vs_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let server = server_config(&root);
+        let states = HashMap::from([(
+            ServerRegion::Cn,
+            Arc::new(VersionState::for_server(ServerRegion::Cn, &server)),
+        )]);
+        let state = version_state(&states, ServerRegion::Cn, &server);
+        let mut http = None;
+        let client = build_headless_client(ServerRegion::Cn, &server, &None, &mut http, state)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            client.version_state(),
+            states.get(&ServerRegion::Cn).unwrap()
+        ));
+        // A state belongs to one client.
+        let state = version_state(&states, ServerRegion::Cn, &server);
+        assert!(
+            build_headless_client(ServerRegion::Cn, &server, &None, &mut http, state)
+                .await
+                .is_none()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -432,12 +474,12 @@ mod tests {
                 "servers.cn.app_hash_updater_cron".to_string()
             ]
         );
-        let locks = HashMap::new();
-        let syncers = super::super::sync::build_syncers(&config, &clients, None, &locks);
+        let states = HashMap::new();
+        let syncers = super::super::sync::build_syncers(&config, &clients, None, &states);
         let scheduler = JobScheduler::new().await.unwrap();
         schedule_cookie_refreshes(&scheduler, &clients).await;
-        schedule_local_master_updates(&scheduler, &clients, &config, None, &locks, &None).await;
-        schedule_remote_master_updates(&scheduler, &clients, &config, None, &locks, &None).await;
+        schedule_local_master_updates(&scheduler, &clients, &config, None, &None).await;
+        schedule_remote_master_updates(&scheduler, &clients, &config, None, &states, &None).await;
         schedule_master_syncs(&scheduler, &config, &syncers).await;
         add_job(
             &scheduler,

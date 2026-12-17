@@ -29,7 +29,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
-use haruki_sekai_api::client::SekaiClient;
+use haruki_sekai_api::client::{DataVersions, SekaiClient, VersionEvent};
 use haruki_sekai_api::config::{Config, ServerRegion};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -154,7 +154,7 @@ fn apply_header_overrides(client: &SekaiClient) {
         ("X-Data-Version", "BENCH_DATA_VERSION"),
         ("X-Asset-Version", "BENCH_ASSET_VERSION"),
     ];
-    let mut headers = client.headers.lock();
+    let mut set = Vec::new();
     for (header, env_key) in overrides {
         if let Ok(value) = std::env::var(env_key) {
             let shown = if header.contains("Hash") && value.len() > 8 {
@@ -163,9 +163,12 @@ fn apply_header_overrides(client: &SekaiClient) {
                 value.clone()
             };
             println!("header override: {header} = '{shown}'");
-            headers.insert(header.to_string(), value);
+            set.push((header, value));
         }
     }
+    client
+        .version_state()
+        .override_headers_for_diagnostics(&set);
 }
 
 async fn build_client(region: ServerRegion, region_key: &str) -> anyhow::Result<SekaiClient> {
@@ -244,13 +247,21 @@ async fn backfill_version_headers(client: &SekaiClient) -> anyhow::Result<()> {
         login.data_version,
         login.asset_version
     );
-    let mut headers = client.headers.lock();
-    if std::env::var("BENCH_DATA_VERSION").is_err() && !login.data_version.is_empty() {
-        headers.insert("X-Data-Version".to_string(), login.data_version);
-    }
-    if std::env::var("BENCH_ASSET_VERSION").is_err() && !login.asset_version.is_empty() {
-        headers.insert("X-Asset-Version".to_string(), login.asset_version);
-    }
+    // What a login supplied, unless overridden from the environment.
+    let keep = |env_key: &str, value: String| {
+        if std::env::var(env_key).is_err() {
+            value
+        } else {
+            String::new()
+        }
+    };
+    client
+        .version_state()
+        .apply(VersionEvent::LoginSupplied(DataVersions {
+            data_version: keep("BENCH_DATA_VERSION", login.data_version),
+            asset_version: keep("BENCH_ASSET_VERSION", login.asset_version),
+        }))
+        .await?;
     Ok(())
 }
 

@@ -285,7 +285,7 @@ mod tests {
             clients: HashMap::new(),
             routers: HashMap::from([(region, Arc::new(router))]),
             syncers: HashMap::new(),
-            version_locks: HashMap::new(),
+            version_states: HashMap::new(),
             db: None,
             master_db: None,
             master_db_pending: Default::default(),
