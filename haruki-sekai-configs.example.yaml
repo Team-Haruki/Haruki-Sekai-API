@@ -23,10 +23,22 @@ backend:
   log_level: "INFO" # default filter for this crate's logs (console); RUST_LOG wins when set
   sekai_user_jwt_signing_key: ""
   # Shared secret other Haruki nodes must present (Authorization: Bearer ...)
-  # to call this node's /internal/* endpoints. Empty disables them entirely.
+  # to call this node's /internal/* endpoints. Grants every capability (legacy).
+  # With it and internal_tokens empty the endpoints are disabled entirely (404).
   # It also gates GET /metrics (Prometheus, docs/metrics.md) on this server and,
   # when set, on master_registry and master_ingest started with this file.
   internal_token: ""
+  # Optional per-capability tokens; each grants only its endpoints, in addition
+  # to internal_token (docs/internal-protocol.md: endpoint table, rollout order).
+  # A capability with no token here and no internal_token answers 404.
+  # internal_tokens:
+  #   game_relay: ""    # sekai-api, sekai-image, login-probe, game-stream
+  #   account_push: ""  # POST /internal/accounts
+  #   app_identity: ""  # POST /internal/app-identity
+  #   master_read: ""   # GET /internal/master/{server}/version|bundle|manifest
+  #   master_notify: "" # POST /internal/master-updated
+  #   egress_admin: ""  # GET/PUT /internal/egress
+  #   metrics: ""       # GET /metrics (also on master_registry / master_ingest)
   # Keys of the old Go server (ssl, ssl_cert, ssl_key, main_log_file, access_log,
   # access_log_path, enable_trust_proxy, trusted_proxies, proxy_header, and `driver`
   # under database/master_database) are ignored; existing files that still carry
@@ -73,7 +85,7 @@ registry: # master data manager (`master_registry` binary); ignored by the API s
   # other node-to-node URL here, use private-network (VPN) addresses only — the bearer
   # token is sent in clear over that already-encrypted overlay, never over the public internet
   # - url: "http://<account-node>:9999"
-  #   token: "that node's backend.internal_token"
+  #   token: "that node's internal_tokens.app_identity, or its backend.internal_token"
   music_metas: # the registry pulls music_metas*.json for consumers (served under /v1/metas)
     enabled: true
     cron: "0 */30 * * * *"
@@ -247,7 +259,7 @@ servers:
     # server). A region with upstreams but enabled: false is served remote-only.
     # upstreams:
     #   - url: "http://<remote-node>:9999"
-    #     token: "" # must match that node's backend.internal_token
+    #     token: "" # that node's internal_tokens.game_relay, or its backend.internal_token
     #     priority: -1
     #     name: "near-game-server"
     # local_priority: 0
@@ -296,7 +308,7 @@ servers:
     # account_sync:
     #   peers:
     #     - url: "http://<standby-node>:9999"
-    #       token: "" # the standby's backend.internal_token
+    #       token: "" # the standby's internal_tokens.account_push, or its backend.internal_token
     #       name: "standby-a"
     #   receive: false
     #
@@ -308,12 +320,12 @@ servers:
     # webhooked immediately after each master update.
     # master_sync:
     #   source_url: "http://<owner-node>:9999"
-    #   source_token: "" # owner's backend.internal_token
+    #   source_token: "" # owner's internal_tokens.master_read, or its backend.internal_token
     #   poll_cron: "0 */5 * * * *"
     #   compress_bundle: true # false when the owner is on the same host/network
     #   notify:
     #     - url: "http://<peer-node>:9999"
-    #       token: "" # that peer's backend.internal_token
+    #       token: "" # that peer's internal_tokens.master_notify, or its backend.internal_token
     #
     # Remote-account master production: run this region's master updater on
     # this node (download, unpack, ingest, git push all local) while borrowing
@@ -324,7 +336,7 @@ servers:
     # node that has no local accounts for this region. Empty url disables it.
     # master_remote_source:
     #   url: "http://<account-node>:9999"
-    #   token: "" # that node's backend.internal_token
+    #   token: "" # that node's internal_tokens.game_relay, or its backend.internal_token
     require_cookies: false
     headers:
       Host: ""

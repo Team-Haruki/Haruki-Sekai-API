@@ -101,7 +101,7 @@ a standby route should page someone. A `routers` map lists every region router's
 in priority order with their breaker state (`closed`, `open`, `half_open`) and
 `consecutiveFailures`; it is informational and never changes `status`.
 
-`GET /metrics` (bearer `backend.internal_token`) has the same picture as time series: login
+`GET /metrics` (bearer `backend.internal_tokens.metrics` or `backend.internal_token`) has the same picture as time series: login
 attempts and failures, relogins by trigger, the gate, the active route, standby/failback
 probes and router fallbacks. See `docs/metrics.md`.
 
@@ -153,6 +153,10 @@ servers:
 - A call that reaches the standby goes to the master first. Only when the master cannot
   serve it does the standby log an account in and serve the call itself. When the master
   is back, calls go to it again and its sessions log in again on their next use.
+- The tokens above can be narrowed to one capability each (`docs/internal-protocol.md`):
+  the master pushes with the standby's `internal_tokens.account_push`, and the standby
+  forwards with the master's `internal_tokens.game_relay`. The legacy `internal_token`
+  keeps working for both until it is removed.
 - The standby needs the region's AES keys, version file and (Nuverse) schema bundle like
   any node that serves the region. App identity pushes must reach it too: add it to the
   registry's `account_nodes`.

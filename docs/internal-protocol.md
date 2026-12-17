@@ -1,0 +1,123 @@
+# Node-to-node protocol (`/internal`)
+
+Haruki nodes talk to each other over `/internal/*` on the API listener (`backend.port`).
+Everything about it lives in `crates/sekai-internal`: the bodies (`dto.rs`), the paths and
+which capability each endpoint needs (`paths.rs`), the token check (`auth.rs`) and the typed
+client every caller uses (`client.rs`). The exact wire bytes are pinned by the golden tests in
+`src/api/wire_tests.rs` against `src/testdata/wire/`.
+
+Reach it over a private network only (VPN / tailnet). Requests are plain HTTP unless the
+peer URL says otherwise, and some carry credentials (`POST /internal/accounts`).
+
+## Conventions
+
+- **Transport status means the node.** A non-2xx answer means the node itself failed or
+  refused the caller (404: the endpoint is disabled there, 401: wrong or missing token). A
+  router treats it as a node fault and fails over.
+- **Request and game failures are a 200 envelope**:
+  `{"ok":false,"kind":"<kind>","message":"..."}` (plus `status` for an
+  `invalid_http_status` / `unknown` game status). `kind` is one of the stable
+  `sekai_core::ErrorKind` strings; the receiving node rebuilds the same error class from it.
+- **Byte endpoints** (`sekai-image`, `game-stream`, `master/{server}/bundle`) answer a
+  non-JSON content type on success, so `application/json` on a 200 is always an envelope.
+  `game-stream` carries the game's own HTTP status in `x-haruki-game-status`.
+- **Protocol header.** Callers send `x-haruki-internal-proto: 1`. Receivers accept requests
+  without it (nodes older than the `sekai-internal` crate do not send it).
+- **Additive changes only.** Receivers ignore unknown fields and default missing optional
+  ones; a new field must be optional. Never rename a field, a `kind` string or a path.
+
+## Endpoints and capabilities
+
+| Method | Path | Capability | Who calls it |
+|---|---|---|---|
+| POST | `/internal/sekai-api` | `game_relay` | region routers (`upstreams`) |
+| POST | `/internal/sekai-image` | `game_relay` | region routers (`upstreams`) |
+| POST | `/internal/login-probe` | `game_relay` | remote-account producers (`master_remote_source`) |
+| POST | `/internal/game-stream` | `game_relay` | remote-account producers (`master_remote_source`) |
+| POST | `/internal/accounts` | `account_push` | the master pushing to standbys (`account_sync.peers`) |
+| POST | `/internal/app-identity` | `app_identity` | sekai-apphash, the registry (`registry.account_nodes`) |
+| GET | `/internal/master/{server}/version` | `master_read` | syncers, the registry (`master_sync.source_token`) |
+| GET | `/internal/master/{server}/bundle` | `master_read` | syncers, the registry (`master_sync.source_token`) |
+| GET | `/internal/master/{server}/manifest` | `master_read` | consumers pinning a version |
+| POST | `/internal/master-updated` | `master_notify` | the owner (`master_sync.notify`) |
+| GET, PUT | `/internal/egress` | `egress_admin` | operators |
+| GET | `/metrics` | `metrics` | Prometheus |
+
+`game_relay` covers `login-probe` and `game-stream` as well: `game-stream` runs an arbitrary
+authenticated game GET, so a separate capability would not grant less.
+
+### Tokens
+
+A node accepts, for each capability:
+
+- its own token, `backend.internal_tokens.<capability>` (optional), and
+- the legacy `backend.internal_token`, which keeps granting **every** capability.
+
+A capability with neither is disabled: its endpoints answer an empty **404**, like an unknown
+route. A missing or wrong bearer is an empty **401**. The check is a tower layer on the routes
+(`sekai_internal::RequireCapability`), so it runs before the handler reads the body: an
+unauthorized request with a malformed body is 401/404, never the JSON extractor's 4xx.
+Tokens are compared in constant time.
+
+```yaml
+backend:
+  internal_token: "<legacy: every capability>"
+  internal_tokens:           # all optional
+    game_relay: ""
+    account_push: ""
+    app_identity: ""
+    master_read: ""
+    master_notify: ""
+    egress_admin: ""
+    metrics: ""
+```
+
+The startup log names how each capability is enabled (`own`, `legacy`, `own+legacy`, `off`),
+never a token.
+
+On the calling side nothing new is configured: every peer entry is used for exactly one
+capability (table above), so its existing `token` field is that capability's token. Set it to
+the receiver's `internal_tokens.<capability>` value, or to the receiver's legacy
+`internal_token` while that is still in use. An empty peer token sends no `Authorization`
+header.
+
+`master_registry` and `master_ingest` started with the same file accept the `metrics`
+token and the legacy token on their `/metrics` too; with neither set they keep using
+`registry.token` / `ingest.webhook_token`. Their own `POST /internal/master-updated`
+webhooks are gated by `registry.token` / `ingest.webhook_token`, unchanged.
+
+### Rollout order
+
+1. Upgrade every node. Nothing changes: no node has `internal_tokens` yet, so the legacy
+   token is the only token and grants everything, as before.
+2. On each receiving node, add `backend.internal_tokens` (keep `internal_token`). Both are
+   now accepted. Restart.
+3. On each calling node, switch every peer entry's `token` to the receiver's capability token:
+   `upstreams[].token` and `master_remote_source.token` to `game_relay`,
+   `account_sync.peers[].token` to `account_push`, `registry.account_nodes[].token` and the
+   sekai-apphash timer to `app_identity`, `master_sync.source_token` to `master_read`,
+   `master_sync.notify[].token` to `master_notify`, Prometheus to `metrics`, operator tooling
+   to `egress_admin`. Watch for 401s (`... returned 401` in the callers' logs).
+4. Only when every caller uses capability tokens: remove `backend.internal_token` from the
+   receivers. A capability you did not give a token is then disabled (404).
+
+Rolling back a step means restoring the previous token values; no step changes a wire body.
+
+## `GET /internal/master/{server}/version`
+
+Success is the bare version file (`VersionInfo`, re-serialized in field order), not an
+envelope; that body is unchanged. Every failure (unknown region, region not configured, no
+`version_path`, unreadable or invalid file) is the error envelope above, like every other
+endpoint. A version file never has an `ok` field, which is how a reader tells the two apart:
+`sekai_internal::decode_master_version` reads both shapes (and a future success envelope
+with the file as `data`), so a syncer whose owner cannot read its version file now reports
+`sync source version endpoint reported io: ...` instead of a decode error.
+
+## Adding an endpoint
+
+1. DTOs in `crates/sekai-internal/src/dto.rs`, path and capability in `paths.rs`
+   (`ENDPOINTS`), a method on `InternalClient`.
+2. The handler in `src/api/internal.rs`, routed in `src/api/routes.rs` inside the group of
+   its capability (the group's `route_layer` does the auth; handlers never check tokens).
+3. A golden fixture in `src/testdata/wire/` and a test in `src/api/wire_tests.rs`.
+4. This table.

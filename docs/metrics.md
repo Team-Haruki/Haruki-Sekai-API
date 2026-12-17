@@ -16,12 +16,14 @@ bearer **401**. There is no unauthenticated variant.
 
 | Binary | Token |
 |---|---|
-| `haruki-sekai-api` | `backend.internal_token` |
-| `master_registry` | `backend.internal_token`, else `registry.token` |
-| `master_ingest` | `backend.internal_token`, else `ingest.webhook_token` |
+| `haruki-sekai-api` | `backend.internal_tokens.metrics` or `backend.internal_token` |
+| `master_registry` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `registry.token` |
+| `master_ingest` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `ingest.webhook_token` |
 
-No new config key: a node that already has its internal (or admin/webhook) token gets
-`/metrics` on the next start. Scrape it over the private network only, like `/internal`.
+`backend.internal_tokens.metrics` is the optional `metrics` capability token
+(`docs/internal-protocol.md`): give Prometheus that token instead of the all-capability
+internal token. A node that already has its internal (or admin/webhook) token gets
+`/metrics` without any new key. Scrape it over the private network only, like `/internal`.
 
 ```yaml
 scrape_configs:
