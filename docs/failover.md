@@ -163,3 +163,8 @@ servers:
 
 Callers reach the standby only if they know its address. Each caller needs the standby's
 URL as a backup that is used when the master's address does not answer.
+
+When the master moves its `/internal` endpoints to a separate listener
+(`backend.internal_listen`), the standby's `upstreams` entry for it must move too, without a
+gap, or the standby logs the accounts in meanwhile: follow "Rollout without a gap" in
+`docs/internal-protocol.md`.

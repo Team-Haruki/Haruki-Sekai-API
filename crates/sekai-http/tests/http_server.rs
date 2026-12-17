@@ -183,3 +183,42 @@ async fn shutdown_lets_an_in_flight_response_finish() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// Two listeners, two routers, one shutdown: each listener serves only its own
+// router, and the one signal drains both (an in-flight response included).
+#[tokio::test]
+async fn serve_all_serves_each_router_and_stops_them_together() -> anyhow::Result<()> {
+    let public = TcpListener::bind("127.0.0.1:0").await?;
+    let internal = TcpListener::bind("127.0.0.1:0").await?;
+    let (public_addr, internal_addr) = (public.local_addr()?, internal.local_addr()?);
+    let internal_app = Router::new().route("/internal/ping", get(|| async { "pong" }));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(server::serve_all(
+        vec![(public, app()), (internal, internal_app)],
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+
+    let client = reqwest::Client::new();
+    let get = |addr: SocketAddr, path: &str| client.get(format!("http://{addr}{path}")).send();
+    assert_eq!(get(public_addr, "/hello").await?.text().await?, "hello");
+    assert_eq!(get(public_addr, "/internal/ping").await?.status(), 404);
+    assert_eq!(
+        get(internal_addr, "/internal/ping").await?.text().await?,
+        "pong"
+    );
+    assert_eq!(get(internal_addr, "/hello").await?.status(), 404);
+
+    let slow = get(public_addr, "/slow").await?;
+    stop.send(()).ok();
+    assert_eq!(slow.text().await?, "chunk0;chunk1;chunk2;chunk3;");
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    for addr in [public_addr, internal_addr] {
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "{addr} closed after shutdown"
+        );
+    }
+    Ok(())
+}

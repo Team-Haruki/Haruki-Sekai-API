@@ -20,6 +20,10 @@ bearer **401**. There is no unauthenticated variant.
 | `master_registry` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `registry.token` |
 | `master_ingest` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `ingest.webhook_token` |
 
+On `haruki-sekai-api`, `/metrics` moves with `/internal/*` to the separate internal listener
+when `backend.internal_listen` is set (the public listener then answers 404 for it): scrape
+that address instead (`docs/internal-protocol.md`, "Separate internal listener").
+
 `backend.internal_tokens.metrics` is the optional `metrics` capability token
 (`docs/internal-protocol.md`): give Prometheus that token instead of the all-capability
 internal token. A node that already has its internal (or admin/webhook) token gets

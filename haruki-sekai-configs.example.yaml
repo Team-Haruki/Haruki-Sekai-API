@@ -39,6 +39,12 @@ backend:
   #   master_notify: "" # POST /internal/master-updated
   #   egress_admin: ""  # GET/PUT /internal/egress
   #   metrics: ""       # GET /metrics (also on master_registry / master_ingest)
+  # Optional second listener for /internal/* and /metrics (host:port, e.g. a
+  # tailnet address). When set they are served only there and the listener
+  # above answers 404 for them; every peer URL, Prometheus target and operator
+  # script that reaches them must then use this address (docs/internal-protocol.md,
+  # "Separate internal listener"). Empty (default): everything on host:port.
+  # internal_listen: "<private-ip>:9990"
   # Keys of the old Go server (ssl, ssl_cert, ssl_key, main_log_file, access_log,
   # access_log_path, enable_trust_proxy, trusted_proxies, proxy_header, and `driver`
   # under database/master_database) are ignored; existing files that still carry

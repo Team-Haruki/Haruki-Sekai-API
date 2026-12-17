@@ -11,6 +11,8 @@ description = "Shared HTTP server loop, bootstrap, metrics and caching helpers o
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
+# `serve_all`: one shutdown future shared by several listeners.
+futures.workspace = true
 # Own HTTP/1 accept loop (`server.rs`): axum::serve exposes neither TCP
 # keepalive on accepted sockets nor hyper's header-read timeout.
 hyper.workspace = true
@@ -27,7 +29,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-futures.workspace = true
 reqwest.workspace = true
 tower.workspace = true
 # Keepalive getters for the `server` unit test (not available on Windows).

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tracing::{error, info, warn};
 
-use haruki_sekai_api::api::create_router;
+use haruki_sekai_api::api::{create_internal_router, create_router};
 use haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore;
 use haruki_sekai_api::client::SekaiClient;
 use haruki_sekai_api::config::{Config, ServerRegion};
@@ -52,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let app = create_router(state.clone());
+    let internal_app = create_internal_router(state.clone());
     let _scheduler = match updater::start_scheduler(
         &state.clients,
         &state.config,
@@ -75,7 +76,20 @@ async fn main() -> anyhow::Result<()> {
     .expect("Invalid address");
     info!("Starting HTTP server at {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    server::serve(listener, app, server::shutdown_signal()).await;
+    let mut servers = vec![(listener, app)];
+    if let (Some(internal_app), Some(listen)) =
+        (internal_app, state.config.backend.internal_listen())
+    {
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to bind backend.internal_listen {listen}: {e}"))?;
+        info!(
+            "Starting internal HTTP server at {} (/internal/* and /metrics are served only here)",
+            listener.local_addr()?
+        );
+        servers.push((listener, internal_app));
+    }
+    server::serve_all(servers, server::shutdown_signal()).await;
     info!("Server shutdown complete");
     Ok(())
 }

@@ -139,6 +139,23 @@ where
     serve_with(listener, app, shutdown, ServerOptions::default()).await;
 }
 
+/// [`serve`] on several listeners at once (the API's public listener and its
+/// optional internal one): each gets the same connection limits, and one
+/// `shutdown` stops them all. Returns when every listener has drained.
+pub async fn serve_all<F>(servers: Vec<(TcpListener, Router)>, shutdown: F)
+where
+    F: Future<Output = ()>,
+{
+    use futures::FutureExt as _;
+    let shutdown = shutdown.shared();
+    futures::future::join_all(
+        servers
+            .into_iter()
+            .map(|(listener, app)| serve(listener, app, shutdown.clone())),
+    )
+    .await;
+}
+
 /// [`serve`] with explicit connection limits (tests use short timeouts).
 pub async fn serve_with<F>(listener: TcpListener, app: Router, shutdown: F, options: ServerOptions)
 where

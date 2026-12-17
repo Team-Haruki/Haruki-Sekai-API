@@ -43,12 +43,24 @@ pub struct BackendConfig {
     /// capability, in addition to `internal_token`.
     #[serde(default)]
     pub internal_tokens: sekai_internal::CapabilityTokens,
+    /// Optional second listener (`host:port`, e.g. a tailnet address) for
+    /// `/internal/*` and `/metrics`. When set they are served only there and
+    /// the public listener (`host`/`port`) answers 404 for them; empty (the
+    /// default) serves everything on the public listener.
+    #[serde(default)]
+    pub internal_listen: String,
 }
 
 impl BackendConfig {
     /// The tokens this node accepts on `/internal/*` and `/metrics`.
     pub fn internal_auth(&self) -> sekai_internal::InternalAuth {
         sekai_internal::InternalAuth::new(&self.internal_token, &self.internal_tokens)
+    }
+
+    /// `internal_listen` when set (surrounding whitespace ignored).
+    pub fn internal_listen(&self) -> Option<&str> {
+        let listen = self.internal_listen.trim();
+        (!listen.is_empty()).then_some(listen)
     }
 }
 
@@ -1243,5 +1255,16 @@ ingest:
             let parsed: Wrapper = serde_yaml::from_str(yaml).unwrap();
             assert_eq!(parsed.format, expected);
         }
+    }
+
+    #[test]
+    fn internal_listen_is_optional() {
+        let config: Config = serde_yaml::from_str("backend: {}").unwrap();
+        assert_eq!(config.backend.internal_listen(), None);
+        let config: Config = serde_yaml::from_str("backend: {internal_listen: '  '}").unwrap();
+        assert_eq!(config.backend.internal_listen(), None, "blank is unset");
+        let config: Config =
+            serde_yaml::from_str("backend: {internal_listen: ' 100.64.0.1:9990 '}").unwrap();
+        assert_eq!(config.backend.internal_listen(), Some("100.64.0.1:9990"));
     }
 }

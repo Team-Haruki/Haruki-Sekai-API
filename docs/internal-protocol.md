@@ -1,6 +1,8 @@
 # Node-to-node protocol (`/internal`)
 
-Haruki nodes talk to each other over `/internal/*` on the API listener (`backend.port`).
+Haruki nodes talk to each other over `/internal/*` on the API listener (`backend.port`), or
+only on a separate internal listener when `backend.internal_listen` is set (see "Separate
+internal listener" below).
 Everything about it lives in `crates/sekai-internal`: the bodies (`dto.rs`), the paths and
 which capability each endpoint needs (`paths.rs`), the token check (`auth.rs`) and the typed
 client every caller uses (`client.rs`). The exact wire bytes are pinned by the golden tests in
@@ -122,6 +124,60 @@ webhooks are gated by `registry.token` / `ingest.webhook_token`, unchanged.
    it. A capability you did not give a token is then disabled (404).
 
 Rolling back a step means restoring the previous token values; no step changes a wire body.
+
+## Separate internal listener
+
+`backend.internal_listen` (`host:port`, optional) opens a second listener that serves
+`/internal/*` and `/metrics` and nothing else. While it is set, the public listener
+(`backend.host`/`backend.port`) answers **404** for those paths, as for any unknown route, and
+keeps `/health`, `/image/*` and `/api/*`. Both listeners use the same connection limits
+(`sekai_http::server`), the same tokens and capability checks, and stop together on
+shutdown. Unset (the default), everything stays on the one listener as before. A bind failure
+of either listener stops the process at startup.
+
+### What to change on a node
+
+- **Listener.** In a container on a bridge network set `internal_listen: "0.0.0.0:9990"` and
+  publish the port on the private (VPN / tailnet) address only:
+  `ports: ["<private ip>:9990:9990"]`, next to the existing public port mapping. With host
+  networking set `internal_listen: "<private ip>:9990"` instead. Never publish it on
+  `0.0.0.0`. A reverse proxy in front of the public port needs no change; it now gets 404 for
+  `/internal/*` and `/metrics` even if it forwards them.
+- **Callers.** Everything that reaches the node's `/internal/*` or `/metrics` moves to
+  `http://<private ip>:9990`:
+
+  | On | Setting | When it points at this node |
+  |---|---|---|
+  | any node with a region router (a standby for its master) | `servers.<r>.upstreams[].url` | always |
+  | the master | `servers.<r>.account_sync.peers[].url` | this node is its standby |
+  | syncers and the registry | `servers.<r>.master_sync.source_url` | this node owns the region |
+  | the owner | `servers.<r>.master_sync.notify[].url` | the entry is this API node |
+  | the registry | `registry.account_nodes[].url`, `registry.subscribers[]` entries | the entry is this API node |
+  | remote-account producers | `servers.<r>.master_remote_source.url` | this node lends its accounts |
+  | outside the service | sekai-apphash push URL, Prometheus target, operator scripts for `/internal/egress` | always |
+
+  `/health` stays on the public listener: monitors of it need no change.
+
+### Rollout without a gap
+
+A standby whose master entry stops answering falls back to logging in the shared accounts, so
+move a master's internal endpoints in this order:
+
+1. Upgrade the node and its callers with `internal_listen` unset. Nothing changes.
+2. On every node whose region router points at the node, add a second `upstreams` entry for
+   the new address right after the old one (for example old priority 0, new 1, local 10) and
+   restart it. Until the node moves, the old entry serves.
+3. Set `internal_listen` on the node, publish the port, restart it. Its old entries now answer
+   404, a target fault, so routers go on to the new entry instead of their local client
+   (each pays one extra round trip until the old entry's breaker opens).
+4. Point the remaining callers (table above) at the new address and restart them. Anything
+   that missed the node meanwhile catches up on its own: account pushes repeat every 10
+   minutes, a missed `master-updated` notice is covered by `poll_cron`. Re-send an app
+   identity push that fell into the window.
+5. Remove the old router entries from step 2.
+
+Rolling back is unsetting `internal_listen` and restarting the node; keep the step 2 entries
+until then.
 
 ## `GET /internal/master/{server}/version`
 

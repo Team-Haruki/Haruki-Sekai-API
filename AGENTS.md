@@ -30,7 +30,8 @@ crates/
                              msgpack -> ordered JSON; its Error maps onto AppError
   sekai-http/              – Shared by every listening binary:
     server.rs              – HTTP/1 accept loop: TCP keepalive, header-read (idle)
-                             timeout, graceful shutdown; `shutdown_signal` (Ctrl-C or SIGTERM)
+                             timeout, graceful shutdown; `serve_all` (several listeners,
+                             one shutdown); `shutdown_signal` (Ctrl-C or SIGTERM)
     logging.rs             – Tracing setup, custom console formatter; events inside a span
                              inherit its region/user and fields
     telemetry.rs           – Prometheus recorder install, token-gated GET /metrics router
@@ -38,7 +39,7 @@ crates/
     coalescer.rs           – RequestCoalescer<V> (single-flight)
     swr.rs                 – Stale-while-revalidate cache entry format (`<ms>|<json>`)
     tests/                 – http_server.rs (idle close, long streamed responses, graceful
-                             shutdown), shutdown_signal.rs (SIGTERM, own process)
+                             shutdown, serve_all), shutdown_signal.rs (SIGTERM, own process)
   sekai-internal/          – The node-to-node /internal protocol (docs/internal-protocol.md):
     dto.rs                 – Every /internal body (requests, envelopes, typed results),
                              decode_master_version (bare file or error envelope)
@@ -50,7 +51,8 @@ crates/
                              (bearer, x-haruki-internal-proto header, typed CallError)
     tests/client.rs        – The client against a stand-in peer (sent bytes, every reply shape)
 src/
-  main.rs                  – App bootstrap (config, server, graceful shutdown)
+  main.rs                  – App bootstrap (config, public + optional internal listener,
+                             graceful shutdown)
   lib.rs                   – Public modules, AppState struct, RequestCoalescer alias
   config.rs                – YAML config structs with serde defaults
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
@@ -78,7 +80,9 @@ src/
                              targets (local client + remote Haruki nodes), circuit breakers,
                              per-target status for /health
   api/
-    routes.rs              – Axum router (health, image, protected API, internal routes)
+    routes.rs              – Axum routers: `create_router` (health, image, protected API, and
+                             internal routes + /metrics unless `backend.internal_listen`),
+                             `create_internal_router` (internal routes + /metrics only)
     apis.rs                – Handler functions (profile, system, ranking proxies)
     middleware.rs           – JWT auth middleware with Redis caching
     image.rs               – Image/blob proxies (MySekai, housing/profile-card
@@ -328,7 +332,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
   startup and serve `GET /metrics`, gated like `/internal`: bearer
   `backend.internal_tokens.metrics` or `backend.internal_token` (registry/ingest with
   neither: `registry.token` / `ingest.webhook_token`; `telemetry::metrics_tokens`), 404 when
-  no token, 401 on a wrong one. Never add an unauthenticated metrics path
+  no token, 401 on a wrong one. Never add an unauthenticated metrics path. On the API it moves
+  with `/internal/*` to `backend.internal_listen` when that is set
 - Emit through the helpers in `telemetry.rs` (names live in `telemetry::names`) and add every
   new metric to `docs/metrics.md`. Labels are bounded sets only: region, config names (route,
   target, ingest target; an unnamed upstream is `upstream<n>`, never its URL), error kinds,
@@ -345,7 +350,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `app_identity`, `master_read`, `master_notify`, `egress_admin`, `metrics`). A node accepts
   the capability's own token (`backend.internal_tokens.<capability>`, optional) and the legacy
   `backend.internal_token`, which grants every capability; with neither the endpoints answer
-  an empty 404, a wrong bearer an empty 401. `api/routes.rs` builds the `/internal` routes
+  an empty 404, a wrong bearer an empty 401. With `backend.internal_listen` set, `/internal/*`
+  and `/metrics` are served only on that second listener (`create_internal_router`, same
+  layers and checks) and the public one answers 404 for them; unset, one listener serves
+  everything (`docs/internal-protocol.md` has the per-node URL changes and the gap-free
+  rollout). `api/routes.rs` builds the `/internal` routes
   from `paths::ENDPOINTS` (handler per entry in `internal_handler`), one group per
   capability behind its `RequireCapability` route layer: it runs before body extraction, and
   handlers never check tokens themselves. Comparisons are constant time
@@ -555,7 +564,7 @@ See `docs/failover.md` for the three roles and their config. Rules:
   connection, `db::STATEMENT_CACHE_CAPACITY`; never 0, which leaks named statements). sqlx's
   default of 100 grew an ingest backend to 520 MB. `db::tests` checks each pool `db` opens
   (PostgreSQL-gated)
-- Serve through `sekai_http::server::serve`, never `axum::serve`: it enables TCP keepalive on accepted
+- Serve through `sekai_http::server::serve` (`serve_all` for several listeners), never `axum::serve`: it enables TCP keepalive on accepted
   sockets and an HTTP/1 header-read timeout (also the idle timeout between requests), so
   half-open connections cannot pile up until the process runs out of file descriptors.
   Never add a total-request timeout: the registry and the API stream long responses.
