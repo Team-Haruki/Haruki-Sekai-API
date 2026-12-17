@@ -690,8 +690,9 @@ Where the implementation refines the design above:
 - **Failure recording.** `status=failed` keeps the last good `content_hash`
   and `data_version`; `error` names the attempted `contentHash`.
 - **`/health`** of the ingester lists the last outcome per target and region
-  (`upToDate`, `ingested`, `busy`, `skipped`, `failed`) and reports `degraded`
-  when any is `skipped` or `failed`.
+  (`upToDate`, `ingested`, `busy`, `skipped`, `failed`, and `waiting` for a
+  local source whose directory is being written: docs/deprecations.md) and
+  reports `degraded` when any is `skipped` or `failed`.
 - **Equivalence.** Tests ingest a real-data fixture through the new role into
   two targets and compare every table (row count and a digest of all rows
   except the serial `id`) with the old path's output; the same check over a

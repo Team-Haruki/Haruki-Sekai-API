@@ -157,7 +157,7 @@ Checks per binary:
 - **master_ingest**: no `ingest` section; an invalid `reconcile_cron` (trimmed, as the timer reads
   it; blank disables the timer); with `source: registry` (the default) an empty `registry_url`;
   with `source: local` a `registry_url` (ignored) and every region a target ingests without
-  `servers.<region>.master_dir`
+  `servers.<region>.master_dir` or `version_path`
 - **egress_relay**: no `egress_relay` section; a `listen` that is not an `ip:port` on a private
   address (loopback, RFC 1918, 100.64.0.0/10 tailnet, link-local, IPv6 ULA); an empty `token` or
   `allow_hosts`

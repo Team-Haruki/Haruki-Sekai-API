@@ -170,7 +170,8 @@ ingest: # registry-driven ingest (`master_ingest` binary); absent = role off. Ig
   # and the registry. Requires the registry to run `blob_store: pg` (checked via its /health).
   # Cutover from the in-sync ingest: docs/master-registry-storage-and-ingest.md, part B.
   source: registry # registry | local: no registry, read servers.<region>.master_dir + version_path
-  # of this file for every region a target ingests (registry_url unused; webhook = an owner's
+  # of this file (both required) for every region a target ingests, only between master updates
+  # (outcome `waiting` while the producer writes; registry_url unused; webhook = an owner's
   # master_sync.notify entry). docs/deprecations.md#without-a-registry-single-node
   registry_url: "http://127.0.0.1:9998" # source registry: reads only current and blob/{sha256}
   listen: "127.0.0.1:9997" # POST /internal/master-updated, POST /v1/ingest/{target}/{region}/allow-shrink, GET /health

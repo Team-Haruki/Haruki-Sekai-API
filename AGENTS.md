@@ -917,11 +917,13 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - Reads only its source (`ingest/source.rs`; a run talks to `ManifestSource` / `BlobSource`,
   never to a concrete source). `registry` (default): the registry's HTTP surface (`/health` must
   report `blobStore: pg`, then `current` and `blob/{sha256}`). `local`: for every region a target
-  ingests, `servers.<region>.master_dir` / `version_path` of the same file (`LocalSource`: the
-  manifest is `build_master_manifest` of the directory, a file removed or rewritten since it is
-  `Gone` and restarts the run, the reader verifies what it read); the single-node replacement of
-  the in-sync ingest. The webhook (`POST /internal/master-updated`, bearer
-  `ingest.webhook_token`) and the cron only trigger a reconcile of the source's current manifest.
+  ingests, `servers.<region>.master_dir` / `version_path` of the same file, both required
+  (`LocalSource`: the manifest is `build_master_manifest` of the directory, taken only while it is
+  settled, i.e. no `*.json` newer than the version file, which the producer and the syncer write
+  last, and the version file unchanged during the build; else `NotSettled` and the run's outcome is
+  `waiting`, not degraded. A file removed or rewritten since the manifest is `Gone` and restarts
+  the run; the reader verifies what it read); the single-node replacement of the in-sync ingest.
+  The webhook (`POST /internal/master-updated`, bearer `ingest.webhook_token`) and the cron only trigger a reconcile of the source's current manifest.
   A registry source's `/health` body stays byte for byte (a test pins it); a local one adds
   `"source": "local"` with `"registry": null`
 - Per target (`ingest.targets[]`, state keyed by target `name`): `master_ingest_state` (per-file

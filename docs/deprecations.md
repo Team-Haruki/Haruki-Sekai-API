@@ -96,17 +96,45 @@ ingest:
       regions: [jp]
 ```
 
+Both settings are required for every region a target ingests.
+
 Each run builds the directory's manifest the way the registry would (every
 `*.json` with its SHA-256; digests are cached by mtime and size, so an unchanged
-file is not hashed again) and ingests the files that changed. A file the
-producer rewrites while a run reads it restarts the run from the directory's
-new state. A region whose directory holds no `*.json` yet is skipped
-(`region not published`) until it does.
+file is not hashed again) and ingests the files that changed. A region whose
+directory holds no `*.json` yet is skipped (`region not published`) until it
+does.
 
-To ingest right after each new master version instead of on the next
-`reconcile_cron`, add the ingester to the producer's notify list
+The producer (and the syncer) writes a new version straight into this
+directory, one table at a time, then deletes stale tables, and writes the
+version file last. A run therefore only reads a **settled** directory: no
+`*.json` newer than the version file, and the version file unchanged while the
+manifest was built. Otherwise the run reads nothing and its outcome is
+`waiting` (with the reason; `/health` stays `ok`) until the next trigger:
+
+- while an update is being written, and
+- after an update that failed part-way (the directory then mixes two versions),
+  until an update completes.
+
+A file that changes after the manifest was taken (an update starts during the
+run) is caught when it is read: the run restarts from a new manifest, which is
+`waiting` until the update completes.
+
+Add the ingester to the producer's notify list
 (`servers.<region>.master_sync.notify`, url `http://127.0.0.1:9997`, token =
-`webhook_token`).
+`webhook_token`): each completed version is then ingested at once, and the
+`reconcile_cron` only catches what a notify missed.
+
+Limits of the settle check, which compares file times:
+
+- Do not copy master files into the directory with their original times
+  (`cp -p`, `rsync -a`) after the version file: write the version file last.
+- The in-sync ingest's retry (`master_database`, deprecated) rewrites the files
+  without rewriting the version file, so the directory stays `waiting` until the
+  next version. Do not run both on one node.
+- A version-file write that is not a new master version (an app-identity push)
+  in the middle of an update makes the half-written directory look settled for
+  that moment. The run that the completed update notifies ingests the complete
+  version.
 
 ### Switching over
 
@@ -217,7 +245,15 @@ them.
 **Added**
 
 - `master_ingest`: `ingest.source: local` ingests from
-  `servers.<region>.master_dir` without a registry.
+  `servers.<region>.master_dir` and `version_path` without a registry. It reads
+  a directory only between master updates (outcome `waiting` meanwhile).
+
+**Library (Rust crate)**
+
+- `Ingester` has a `source: IngestSource` field instead of `registry:
+  RegistryClient`. `Ingester::registry()` (deprecated) returns the registry
+  client of a registry source; `check_registry()` is kept as an alias of
+  `check_source()`.
 
 **Removed**
 
@@ -242,7 +278,14 @@ them.
 **新增**
 
 - `master_ingest`：`ingest.source: local` 无需 registry，直接从
-  `servers.<region>.master_dir` 入库。
+  `servers.<region>.master_dir` 和 `version_path` 入库；只在两次 master 更新之间读取
+  目录（更新进行中结果为 `waiting`）。
+
+**库（Rust crate）**
+
+- `Ingester` 的 `registry: RegistryClient` 字段改为 `source: IngestSource`。
+  `Ingester::registry()`（已弃用）返回 registry 来源的客户端；`check_registry()`
+  保留为 `check_source()` 的别名。
 
 **移除**
 

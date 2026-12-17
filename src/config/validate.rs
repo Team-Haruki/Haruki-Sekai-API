@@ -236,15 +236,22 @@ impl Config {
                 regions.sort();
                 regions.dedup();
                 for region in regions {
-                    let set = self
-                        .servers
-                        .get(&region)
-                        .is_some_and(|s| !s.master_dir.trim().is_empty());
-                    if !set {
+                    let server = self.servers.get(&region);
+                    let master_dir = server.map(|s| s.master_dir.as_str()).unwrap_or("");
+                    let version_path = server.map(|s| s.version_path.as_str()).unwrap_or("");
+                    if master_dir.trim().is_empty() {
                         problems.push(
                             format!("{}.master_dir", base(region)),
                             "is not set: ingest.source local reads the region's master files \
                              from it, master_ingest refuses to start",
+                        );
+                    }
+                    if version_path.trim().is_empty() {
+                        problems.push(
+                            format!("{}.version_path", base(region)),
+                            "is not set: ingest.source local reads the region's versions from \
+                             it and waits while a master file is newer, master_ingest refuses \
+                             to start",
                         );
                     }
                 }

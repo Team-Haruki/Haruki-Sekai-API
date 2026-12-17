@@ -10,11 +10,13 @@
 //!
 //! A run never chooses the data: it reads the source's manifest, writes the
 //! files that changed, and restarts from a new manifest when a file it
-//! listed is gone ([`Gone`]).
+//! listed is gone ([`Gone`]). A local directory that is not one complete
+//! version right now is [`NotSettled`]: the run waits for the next trigger.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Result};
 
@@ -86,12 +88,29 @@ impl BlobSource for RegistryClient {
     }
 }
 
+/// A local master directory that is not one complete version right now: a
+/// `*.json` file is newer than the version file (the producer or syncer is
+/// writing a new version, or its last update stopped part-way), or the
+/// version file kept changing while the manifest was built. The run ingests
+/// nothing and waits for the next trigger (`TargetOutcome::Waiting`).
+#[derive(Debug)]
+pub struct NotSettled(pub String);
+
+impl std::fmt::Display for NotSettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "master directory is not settled: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotSettled {}
+
 /// One region's master directory and version file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDir {
     pub master_dir: String,
-    /// The version file the manifest's versions come from; empty leaves
-    /// them empty.
+    /// The version file the manifest's versions come from. Empty leaves them
+    /// empty and turns the settle check off ([`LocalSource`]);
+    /// [`LocalSource::from_config`] requires one.
     pub version_path: String,
 }
 
@@ -99,6 +118,13 @@ pub struct LocalDir {
 /// manifest is built the way the registry builds one (`build_master_manifest`:
 /// every `*.json`, digests cached by mtime and size, versions from the
 /// version file); a file is read from the directory and checked against it.
+///
+/// The producer and the syncer write a new version into the live directory
+/// one file at a time (temp file and rename), prune, and only then write the
+/// version file. A manifest is therefore taken only from a settled directory
+/// (else [`NotSettled`]): no `*.json` newer than the version file, and the
+/// version file unchanged while the manifest was built. A directory whose
+/// update failed part-way stays unsettled until an update completes.
 #[derive(Debug, Clone, Default)]
 pub struct LocalSource {
     dirs: BTreeMap<ServerRegion, LocalDir>,
@@ -112,20 +138,27 @@ impl LocalSource {
     }
 
     /// The directories of `regions` from `servers.<region>`; a region without
-    /// a `master_dir` is an error.
+    /// a `master_dir` or a `version_path` is an error.
     pub fn from_config(config: &Config, regions: &[ServerRegion]) -> Result<Self> {
         let mut dirs = BTreeMap::new();
         for region in regions {
-            let Some(server) = config
-                .servers
-                .get(region)
-                .filter(|s| !s.master_dir.trim().is_empty())
-            else {
+            let Some(server) = config.servers.get(region) else {
                 bail!(
                     "ingest.source is local, but servers.{}.master_dir is not set",
                     region.as_str()
                 );
             };
+            for (key, value) in [
+                ("master_dir", &server.master_dir),
+                ("version_path", &server.version_path),
+            ] {
+                if value.trim().is_empty() {
+                    bail!(
+                        "ingest.source is local, but servers.{}.{key} is not set",
+                        region.as_str()
+                    );
+                }
+            }
             dirs.insert(
                 *region,
                 LocalDir {
@@ -158,17 +191,86 @@ impl ManifestSource for LocalSource {
     }
 
     /// `None` while the directory holds no `*.json` yet (the producer has not
-    /// written its first dump).
+    /// written its first dump); [`NotSettled`] while it is not one complete
+    /// version.
     async fn current(&self, region: ServerRegion) -> Result<Option<MasterManifest>> {
         let dir = self.dir(region)?.clone();
-        let manifest = tokio::task::spawn_blocking(move || {
-            build_master_manifest(region, &dir.master_dir, &dir.version_path)
-        })
-        .await
-        .map_err(|e| anyhow!("manifest task: {e}"))?
-        .map_err(|e| anyhow!("{e}"))?;
+        let manifest = tokio::task::spawn_blocking(move || settled_manifest(region, &dir))
+            .await
+            .map_err(|e| anyhow!("manifest task: {e}"))??;
         Ok((!manifest.files.is_empty()).then_some(manifest))
     }
+}
+
+/// Manifests built before giving up on a version file that keeps changing
+/// (each change is a write of the version file during the build).
+const MANIFEST_ATTEMPTS: usize = 3;
+
+/// The directory's manifest, taken only while it is settled: the version
+/// file did not change while the manifest was built, and no `*.json` is newer
+/// than it. A new file renamed in before the manifest read it is still there
+/// (with its mtime) when the directory is checked afterwards, so a manifest
+/// that mixes two versions is never returned while the version file is the
+/// one written before the update.
+fn settled_manifest(region: ServerRegion, dir: &LocalDir) -> Result<MasterManifest> {
+    let build = || {
+        build_master_manifest(region, &dir.master_dir, &dir.version_path)
+            .map_err(|e| anyhow!("{e}"))
+    };
+    if dir.version_path.is_empty() {
+        return build();
+    }
+    for _ in 0..MANIFEST_ATTEMPTS {
+        let before = version_stamp(&dir.version_path)?;
+        let manifest = build()?;
+        if version_stamp(&dir.version_path)? != before {
+            continue;
+        }
+        if let Some(name) = newer_than(&dir.master_dir, before.0)? {
+            return Err(NotSettled(format!(
+                "{name} is newer than the version file (a new version is being written, or the last update did not finish)"
+            ))
+            .into());
+        }
+        return Ok(manifest);
+    }
+    Err(NotSettled("the version file kept changing while the manifest was built".into()).into())
+}
+
+/// The version file's (mtime, size).
+fn version_stamp(path: &str) -> Result<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).map_err(|e| anyhow!("version file: {e}"))?;
+    let modified = meta
+        .modified()
+        .map_err(|e| anyhow!("version file mtime: {e}"))?;
+    Ok((modified, meta.len()))
+}
+
+/// The newest `*.json` of `master_dir` (the files a manifest lists) modified
+/// after `since`, if any.
+fn newer_than(master_dir: &str, since: SystemTime) -> Result<Option<String>> {
+    let mut newest: Option<(SystemTime, String)> = None;
+    for entry in std::fs::read_dir(master_dir).map_err(|e| anyhow!("{master_dir}: {e}"))? {
+        let entry = entry.map_err(|e| anyhow!("{master_dir}: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".json") || name.starts_with('.') {
+            continue;
+        }
+        let meta = match std::fs::metadata(entry.path()) {
+            Ok(meta) => meta,
+            // Pruned since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(anyhow!("{name}: {e}")),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().map_err(|e| anyhow!("{name} mtime: {e}"))?;
+        if modified > since && newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+            newest = Some((modified, name));
+        }
+    }
+    Ok(newest.map(|(_, name)| name))
 }
 
 impl BlobSource for LocalSource {
@@ -331,6 +433,27 @@ mod tests {
         )])
     }
 
+    /// Set a file's mtime, `secs` from now.
+    fn set_mtime(path: &Path, secs: i64) {
+        let now = std::time::SystemTime::now();
+        let at = if secs >= 0 {
+            now + std::time::Duration::from_secs(secs as u64)
+        } else {
+            now - std::time::Duration::from_secs(secs.unsigned_abs())
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// The version file written after the files (a completed update).
+    fn settle(root: &Path) {
+        set_mtime(&root.join("version.json"), 0);
+    }
+
     async fn read_all(reader: BlobReader) -> std::io::Result<Vec<u8>> {
         let mut reader = reader;
         tokio::task::spawn_blocking(move || {
@@ -354,6 +477,7 @@ mod tests {
         std::fs::write(root.join("master/cards.json"), b"[{\"id\":1}]").unwrap();
         std::fs::write(root.join("master/events.json"), b"[]").unwrap();
         std::fs::write(root.join("master/notes.txt"), b"ignored").unwrap();
+        settle(&root);
         let manifest = local.current(JP).await.unwrap().unwrap();
         let expected = build_master_manifest(
             JP,
@@ -392,6 +516,7 @@ mod tests {
         let body = b"[{\"id\":1},{\"id\":2}]".to_vec();
         std::fs::write(root.join("master/cards.json"), &body).unwrap();
         std::fs::write(root.join("master/events.json"), b"[]").unwrap();
+        settle(&root);
         let manifest = local.current(JP).await.unwrap().unwrap();
         let cards = manifest
             .files
@@ -422,6 +547,83 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A directory the producer is writing (or whose update stopped
+    /// part-way) has a `*.json` newer than the version file: no manifest
+    /// until the version file is written after it. Dot-files and other
+    /// extensions do not count.
+    #[tokio::test]
+    async fn a_file_newer_than_the_version_file_is_not_settled() {
+        let root = temp_dir();
+        let local = source(&root);
+        std::fs::write(root.join("master/cards.json"), b"[]").unwrap();
+        std::fs::write(root.join("master/events.json"), b"[]").unwrap();
+        set_mtime(&root.join("master/cards.json"), -120);
+        set_mtime(&root.join("master/events.json"), -120);
+        set_mtime(&root.join("version.json"), -60);
+        assert!(local.current(JP).await.unwrap().is_some());
+
+        // Ignored: temp files, dot-files, other extensions.
+        for name in [".cards.0.tmp", ".hidden.json", "notes.txt"] {
+            std::fs::write(root.join("master").join(name), b"x").unwrap();
+        }
+        assert!(local.current(JP).await.unwrap().is_some());
+
+        // A new table renamed in: one version's cards, the other's events.
+        std::fs::write(root.join("master/cards.json"), b"[{\"id\":1}]").unwrap();
+        let err = local.current(JP).await.unwrap_err();
+        let not_settled = err.downcast_ref::<NotSettled>().expect("NotSettled");
+        assert!(not_settled.0.starts_with("cards.json is newer"), "{err:#}");
+        assert!(err
+            .to_string()
+            .starts_with("master directory is not settled: "));
+        // Still mixed after a failed update: the version file stays old.
+        assert!(local.current(JP).await.is_err());
+
+        // The update completes: the version file is written last.
+        settle(&root);
+        let manifest = local.current(JP).await.unwrap().unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The newest of several newer files is named.
+    #[test]
+    fn newer_than_names_the_newest_json() {
+        let root = temp_dir();
+        let dir = root.join("master");
+        for (name, secs) in [("a.json", -30), ("b.json", -10), ("c.json", -300)] {
+            std::fs::write(dir.join(name), b"[]").unwrap();
+            set_mtime(&dir.join(name), secs);
+        }
+        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let dir = dir.to_string_lossy().into_owned();
+        assert_eq!(newer_than(&dir, since).unwrap().as_deref(), Some("b.json"));
+        assert_eq!(
+            newer_than(&dir, std::time::SystemTime::now()).unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Without a version file there is nothing to settle against: the
+    /// manifest is the directory as it is (`LocalSource::new` only).
+    #[tokio::test]
+    async fn no_version_path_skips_the_settle_check() {
+        let root = temp_dir();
+        std::fs::write(root.join("master/cards.json"), b"[]").unwrap();
+        set_mtime(&root.join("master/cards.json"), 60);
+        let local = LocalSource::new([(
+            JP,
+            LocalDir {
+                master_dir: root.join("master").to_string_lossy().into_owned(),
+                version_path: String::new(),
+            },
+        )]);
+        let manifest = local.current(JP).await.unwrap().unwrap();
+        assert_eq!(manifest.data_version, "");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Bytes other than the manifest's (a file rewritten in place while it
     /// is read) fail the read at its end.
     #[tokio::test]
@@ -438,9 +640,9 @@ mod tests {
     }
 
     #[test]
-    fn from_config_needs_a_master_dir_for_every_region() {
+    fn from_config_needs_a_master_dir_and_version_path_for_every_region() {
         let config: Config = serde_yaml::from_str(
-            "backend: {}\nservers:\n  jp: {master_dir: ./m/jp, version_path: ./v/jp.json}\n  en: {}\n",
+            "backend: {}\nservers:\n  jp: {master_dir: ./m/jp, version_path: ./v/jp.json}\n  en: {}\n  tw: {master_dir: ./m/tw}\n",
         )
         .unwrap();
         let local = LocalSource::from_config(&config, &[JP]).unwrap();
@@ -455,6 +657,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("servers.en.master_dir"), "{err}");
+        let err = LocalSource::from_config(&config, &[ServerRegion::Tw])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("servers.tw.version_path"), "{err}");
         assert!(LocalSource::from_config(&config, &[ServerRegion::Cn]).is_err());
     }
 }

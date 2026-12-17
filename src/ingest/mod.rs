@@ -29,7 +29,7 @@ use tracing::{error, info, warn};
 use crate::config::{IngestConfig, IngestSourceKind, ServerRegion};
 pub use registry_client::RegistryClient;
 pub use run::TargetOutcome;
-pub use source::{BlobSource, IngestSource, LocalDir, LocalSource, ManifestSource};
+pub use source::{BlobSource, IngestSource, LocalDir, LocalSource, ManifestSource, NotSettled};
 pub use target::Target;
 
 /// Coalesces triggers of one region: a trigger during a run schedules
@@ -246,6 +246,18 @@ impl Ingester {
         self.check_source().await
     }
 
+    /// The registry client that was the `registry` field before local
+    /// sources (now [`Ingester::source`]); `None` for `ingest.source: local`.
+    #[deprecated(
+        note = "use the `source` field (`IngestSource::Registry`); removed in the next major version"
+    )]
+    pub fn registry(&self) -> Option<&RegistryClient> {
+        match &self.source {
+            IngestSource::Registry(client) => Some(client),
+            IngestSource::Local(_) => None,
+        }
+    }
+
     /// Reconcile one region now (all targets), waiting for a slot.
     pub async fn reconcile_region(&self, region: ServerRegion) -> Vec<(String, TargetOutcome)> {
         let _slot = self.slots.acquire().await;
@@ -263,13 +275,20 @@ impl Ingester {
         let mut status = self.status.lock();
         for (target, outcome) in &outcomes {
             crate::telemetry::ingest_run(target, region, outcome.label());
-            if let TargetOutcome::Skipped { reason } = outcome {
-                warn!(
+            match outcome {
+                TargetOutcome::Skipped { reason } => warn!(
                     "{} Target {} skipped: {}",
                     region.as_str().to_uppercase(),
                     target,
                     reason
-                );
+                ),
+                TargetOutcome::Waiting { reason } => info!(
+                    "{} Target {} waiting: {}; retrying on the next trigger",
+                    region.as_str().to_uppercase(),
+                    target,
+                    reason
+                ),
+                _ => {}
             }
             status.entry(target.clone()).or_default().insert(
                 region.as_str().to_string(),

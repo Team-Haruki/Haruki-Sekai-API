@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use super::registry_client::Gone;
-use super::source::{BlobSource, ManifestSource};
+use super::source::{BlobSource, ManifestSource, NotSettled};
 use super::target::{write_file, RegionLock, StateRow, TablePlan, Target, VersionRow};
 use crate::config::ServerRegion;
 use crate::ingest_engine::{is_legacy_skipped_table, stream_rows, CHANNEL_DEPTH, ROWS_PER_BATCH};
@@ -54,6 +54,12 @@ pub enum TargetOutcome {
     },
     /// Another ingester holds the (target, region) lock.
     Busy,
+    /// The local master directory is not one complete version yet
+    /// ([`NotSettled`]): nothing was read; the next trigger tries again. Not
+    /// a failure (`/health` stays `ok`).
+    Waiting {
+        reason: String,
+    },
     Skipped {
         reason: String,
     },
@@ -69,6 +75,7 @@ impl TargetOutcome {
             Self::UpToDate { .. } => "up_to_date",
             Self::Ingested { .. } => "ingested",
             Self::Busy => "busy",
+            Self::Waiting { .. } => "waiting",
             Self::Skipped { .. } => "skipped",
             Self::Failed { .. } => "failed",
         }
@@ -160,9 +167,14 @@ pub(crate) async fn reconcile_region<S: ManifestSource + BlobSource>(
                 })
             }
             Err(e) => {
+                if let Some(not_settled) = e.downcast_ref::<NotSettled>() {
+                    return all(TargetOutcome::Waiting {
+                        reason: not_settled.to_string(),
+                    });
+                }
                 return all(TargetOutcome::Skipped {
                     reason: format!("{} unavailable: {e:#}", source.kind()),
-                })
+                });
             }
         };
         let manifest = Arc::new(manifest);

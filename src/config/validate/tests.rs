@@ -640,8 +640,8 @@ fn private_addresses_include_tailnet_ranges() {
     assert_eq!(cleartext_public_host(""), None);
 }
 
-/// `ingest.source: local` reads `servers.<region>.master_dir` for every
-/// region a target ingests, and no registry; the registry source needs its
+/// `ingest.source: local` reads `servers.<region>.master_dir` and
+/// `version_path` for every region a target ingests, and no registry; the registry source needs its
 /// URL.
 #[test]
 fn ingest_source_needs_its_inputs() {
@@ -651,7 +651,12 @@ fn ingest_source_needs_its_inputs() {
     let two_regions = local.replace("regions: [jp]", "regions: [jp, en]");
     assert_eq!(
         paths(&two_regions, Program::Ingest),
-        ["servers.en.master_dir"]
+        ["servers.en.master_dir", "servers.en.version_path"]
+    );
+    let no_version = local.replace(", version_path: ./v/jp.json", "");
+    assert_eq!(
+        paths(&no_version, Program::Ingest),
+        ["servers.jp.version_path"]
     );
     let with_url = local.replace(
         "  source: local\n",
