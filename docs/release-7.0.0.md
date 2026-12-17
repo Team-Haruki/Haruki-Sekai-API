@@ -104,7 +104,8 @@
   - `crates/sekai-internal`
   - `crates/sekai-schema`
 - 发布归档现在包含 `egress_relay` 和 `Data/structures`，与镜像内容一致。
-- 默认日志过滤（不设 `RUST_LOG` 时）同时覆盖这几个 crate。
+- 默认日志过滤（不设 `RUST_LOG` 时）同时覆盖 `sekai_core`、`sekai_crypto`、`sekai_http`、
+  `sekai_internal`，搬进 crate 的代码照旧输出日志。
 
 ### 2.4 `/internal` 协议与能力 token
 
