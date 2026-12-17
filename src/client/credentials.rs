@@ -13,11 +13,11 @@
 //!   configured key, read from the account provider and re-read every
 //!   [`POLL_INTERVAL`]. Logs in on first use, under the api lock of the call.
 //!
-//! The source owns loading and reloading, the login credential (payload and
-//! device id), the per-call decoration and how a login failure is judged
-//! ([`LoginFailure`]). The client owns the session pool, the egress verdicts
-//! and the recoveries, and asks the source instead of branching on the
-//! account kind.
+//! The source owns loading and reloading, the login credential (payload,
+//! device id and [`LoginStyle`]), the per-call decoration and how a login
+//! failure is judged ([`LoginFailure`]). The client owns the session pool,
+//! the egress verdicts and the recoveries, and asks the source instead of
+//! branching on the account kind.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,14 +109,31 @@ pub(crate) enum Updates {
     Poll(Duration),
 }
 
-/// What a login sends: the login payload, and the device id header that
-/// replaces a configured `device_id` (a Provider credential). A login with
-/// a device id authenticates with its credential alone: it sends no session
-/// token, takes its token from the response and accepts only a 200.
-/// Holds credentials: never log it.
+/// How a login authenticates, and so how the client sends it and reads its
+/// answer. Chosen by the source, never inferred from the device id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginStyle {
+    /// Inside the account's session (file accounts): the session token is
+    /// sent and the rotated one stored (`Exchange::Login`), the response is
+    /// judged like any game response, and a Nuverse login adopts the user id
+    /// the response registers.
+    Session,
+    /// With its credential alone (a Provider credential,
+    /// `Exchange::CredentialLogin`): no session token is sent and none is
+    /// rotated in; only a 200 is accepted (426 is `UpgradeRequired`, 503
+    /// `UnderMaintenance`, anything else `InvalidHttpStatus`); the token is
+    /// the body's `sessionToken` or the `x-session-token` header, and a
+    /// login without one fails.
+    Credential,
+}
+
+/// What a login sends: the login payload, the device id header that
+/// replaces a configured `device_id` (a Provider credential), and how it
+/// authenticates ([`LoginStyle`]). Holds credentials: never log it.
 pub(crate) struct LoginCredential {
     pub(crate) payload: Vec<u8>,
     pub(crate) device_id: Option<String>,
+    pub(crate) style: LoginStyle,
 }
 
 /// A region's accounts: see the module docs.
@@ -180,6 +197,13 @@ pub(crate) trait CredentialSource: Send + Sync {
         FirstUse::LoginLock
     }
 
+    /// Whether a Nuverse MySekai photo read goes through the recovery driver
+    /// (relogin on 403, 426 recovery) like a game call. File accounts read a
+    /// photo with one call, as they always have.
+    fn recovers_photo_reads(&self) -> bool {
+        false
+    }
+
     /// What a login of `session` sends.
     fn login_credential(&self, session: &AccountSession) -> Result<LoginCredential, AppError>;
 
@@ -236,6 +260,7 @@ fn file_login_credential(session: &AccountSession) -> Result<LoginCredential, Ap
     Ok(LoginCredential {
         payload: session.dump_account()?,
         device_id: None,
+        style: LoginStyle::Session,
     })
 }
 
@@ -512,6 +537,10 @@ impl CredentialSource for ProviderSource {
         FirstUse::UnderApiLock
     }
 
+    fn recovers_photo_reads(&self) -> bool {
+        true
+    }
+
     fn login_credential(&self, session: &AccountSession) -> Result<LoginCredential, AppError> {
         let account = session.provider().ok_or(AppError::NoAccountError)?;
         let credential = {
@@ -525,6 +554,7 @@ impl CredentialSource for ProviderSource {
         Ok(LoginCredential {
             payload: credential.account.dump()?,
             device_id: Some(credential.device_id.clone()),
+            style: LoginStyle::Credential,
         })
     }
 
@@ -593,6 +623,7 @@ impl CredentialSource for ProviderSource {
             Ok(Some(LoginCredential {
                 payload: replacement.account.dump()?,
                 device_id: Some(replacement.device_id.clone()),
+                style: LoginStyle::Credential,
             }))
         })
     }

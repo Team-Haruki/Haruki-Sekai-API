@@ -55,6 +55,11 @@ pub(crate) enum Exchange {
     Image,
     /// A login, on the active route or through a probed one.
     Login,
+    /// A login that authenticates with its credential alone
+    /// (`LoginStyle::Credential`, a Provider credential): it carries no
+    /// session token, and the response's token is the client's to read, not
+    /// stored here. Counted as `login`.
+    CredentialLogin,
     /// The Nuverse login metadata (`/api/user/{id}/login`). It is sent
     /// without `X-Data-Version` / `X-Asset-Version`: the endpoint reports
     /// the current ones and must not be told the old ones.
@@ -67,7 +72,7 @@ impl Exchange {
         match self {
             Self::Api => "api",
             Self::Image => "image",
-            Self::Login => "login",
+            Self::Login | Self::CredentialLogin => "login",
             Self::Metadata => "metadata",
         }
     }
@@ -86,7 +91,7 @@ pub(crate) struct GameRequest<'a> {
     /// The URL from [`GameTransport::url`].
     pub url: String,
     /// The Provider credential's device id: replaces a configured
-    /// `device_id` header. A Provider login carries no session token.
+    /// `device_id` header.
     pub device_id: Option<&'a str>,
     /// The session token to send (read under the account's api lock).
     pub token: Option<&'a str>,
@@ -156,7 +161,6 @@ impl<'a> GameTransport<'a> {
     ) -> Result<Response, SendFailure> {
         let exchange = request.exchange;
         let header_timeout = request.header_timeout;
-        let provider_login = exchange == Exchange::Login && request.device_id.is_some();
         // A request that cannot be built (an invalid configured header) was
         // never sent: it is not counted.
         let built = self.build(route, request).map_err(SendFailure::Network)?;
@@ -178,7 +182,7 @@ impl<'a> GameTransport<'a> {
                         self.egress.note_route_alive(epoch);
                     }
                 }
-                if !provider_login {
+                if exchange != Exchange::CredentialLogin {
                     self.rotate_token(session, response);
                 }
                 telemetry::http_status_class(response.status().as_u16())
@@ -239,8 +243,8 @@ impl<'a> GameTransport<'a> {
             builder = builder.body(body);
         }
         let mut built = builder.build()?;
-        if request.exchange == Exchange::Login && request.device_id.is_some() {
-            // A Provider login authenticates with its credential alone.
+        if request.exchange == Exchange::CredentialLogin {
+            // It authenticates with its credential alone.
             built.headers_mut().remove("x-session-token");
         }
         Ok(built)

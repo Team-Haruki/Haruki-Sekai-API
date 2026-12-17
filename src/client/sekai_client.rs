@@ -20,7 +20,7 @@ use sekai_crypto::SekaiCryptor;
 
 use super::account::SekaiAccount;
 use super::credentials::{
-    self, CredentialSource, FirstUse, Load, LoginCredential, LoginFailure, Updates,
+    self, CredentialSource, FirstUse, Load, LoginCredential, LoginFailure, LoginStyle, Updates,
 };
 use super::egress::{EgressPool, EgressRoute, Evaluation, FailureKind};
 use super::helper::CookieHelper;
@@ -422,11 +422,6 @@ impl SekaiClient {
             );
         }
 
-        // The account set changed (or the node just started): give logins a
-        // fresh attempt regardless of what the gate concluded before.
-        self.egress.reset_gate();
-        let epoch_before = self.egress.epoch();
-
         // Build the new session set off to the side, keeping every session
         // whose account is unchanged. The existing sessions keep serving
         // traffic the whole time, so there is no empty-pool window and no
@@ -455,7 +450,24 @@ impl SekaiClient {
                 })
             })
             .collect();
-        let kept = loaded.iter().filter(|entry| entry.kept).count();
+
+        // The account set changed (or the node just started): give logins a
+        // fresh attempt regardless of what the gate concluded before. A
+        // reload that finds the same set with nothing to log in (the
+        // standby's watcher reload right after a push) leaves the gate and
+        // the futility verdict alone: reopening them would let logins out
+        // again from a route that was just found blocked.
+        let same_set = loaded.len() == current.len() && loaded.iter().all(|entry| entry.kept);
+        let logins_due = self.credentials.logs_in_at_load() && {
+            let epoch = self.egress.epoch();
+            loaded
+                .iter()
+                .any(|entry| entry.session.needs_login_on(epoch))
+        };
+        if !same_set || logins_due {
+            self.egress.reset_gate();
+        }
+        let epoch_before = self.egress.epoch();
         let new_sessions = if self.credentials.logs_in_at_load() {
             self.login_loaded(loaded, epoch_before, &region).await
         } else {
@@ -475,6 +487,12 @@ impl SekaiClient {
         };
 
         let count = new_sessions.len();
+        // Counted on the final pool: a kept session whose login failed on
+        // its own was dropped after all.
+        let kept = new_sessions
+            .iter()
+            .filter(|new| current.iter().any(|old| Arc::ptr_eq(new, old)))
+            .count();
         let unchanged = count == current.len()
             && new_sessions
                 .iter()
@@ -507,7 +525,16 @@ impl SekaiClient {
     /// logins here leave the decision open (an account failed on what may be
     /// its own, nothing logged in), kept sessions log in one at a time until
     /// one succeeds: that is the "other account" the rule needs, exactly as
-    /// when a reload logged every account in.
+    /// when a reload logged every account in. The witnesses stop early when
+    /// they cannot decide anything (the login gate closed, or a witness
+    /// failed transiently): the open decision keeps every account, which is
+    /// the safe side, and the reload does not hold `reload_lock` for one
+    /// request timeout per kept account.
+    ///
+    /// Whenever the egress route moved during these logins (a login's
+    /// failure streak made the region switch to a standby), every failure
+    /// is retried on the new route before the accounts are judged: it was
+    /// observed on the route just left.
     async fn login_loaded(
         &self,
         loaded: Vec<Loaded>,
@@ -523,29 +550,17 @@ impl SekaiClient {
             })
             .collect();
         let entries = &loaded;
-        let mut results: Vec<Option<AppError>> = futures::future::join_all(
+        let results: Vec<Option<AppError>> = futures::future::join_all(
             to_log_in
                 .iter()
                 .map(|&index| async move { self.login(&entries[index].session).await.err() }),
         )
         .await;
-        if self.egress.epoch() != epoch_before {
-            // The egress moved while the reload was in flight: the failures
-            // were observed on the route just left, so retry them on the new
-            // one before judging the accounts.
-            results = futures::future::join_all(to_log_in.iter().zip(results).map(
-                |(&index, outcome)| async move {
-                    match outcome {
-                        Some(_) => self.login(&entries[index].session).await.err(),
-                        None => None,
-                    }
-                },
-            ))
-            .await;
-        }
         for (&index, result) in to_log_in.iter().zip(results) {
             outcomes[index] = Some(result);
         }
+        self.retry_failed_logins_if_moved(entries, &mut outcomes, epoch_before)
+            .await;
 
         let any_logged_in = |outcomes: &[Option<Option<AppError>>]| {
             outcomes.iter().any(|outcome| matches!(outcome, Some(None)))
@@ -554,17 +569,28 @@ impl SekaiClient {
             |outcome| matches!(outcome, Some(Some(error)) if !login_failure_is_transient(error)),
         );
         if undecided && !any_logged_in(&outcomes) {
+            let witness_epoch = self.egress.epoch();
             for index in 0..loaded.len() {
                 if outcomes[index].is_some() {
                     continue;
                 }
+                if self.egress.is_gated() {
+                    // Behind a closed gate a witness only fails fast (or
+                    // spends the gate's one probe): it cannot decide.
+                    break;
+                }
                 let outcome = self.login(&loaded[index].session).await.err();
-                let logged_in = outcome.is_none();
+                let stop = match &outcome {
+                    None => true,
+                    Some(error) => login_failure_is_transient(error),
+                };
                 outcomes[index] = Some(outcome);
-                if logged_in {
+                if stop {
                     break;
                 }
             }
+            self.retry_failed_logins_if_moved(entries, &mut outcomes, witness_epoch)
+                .await;
         }
 
         let any_logged_in = any_logged_in(&outcomes);
@@ -593,6 +619,32 @@ impl SekaiClient {
             }
         }
         new_sessions
+    }
+
+    /// When the egress epoch moved past `since`, log in again every loaded
+    /// session whose login failed (concurrently), and record the new
+    /// outcomes.
+    async fn retry_failed_logins_if_moved(
+        &self,
+        loaded: &[Loaded],
+        outcomes: &mut [Option<Option<AppError>>],
+        since: u64,
+    ) {
+        if self.egress.epoch() == since {
+            return;
+        }
+        let failed: Vec<usize> = (0..outcomes.len())
+            .filter(|&index| matches!(outcomes[index], Some(Some(_))))
+            .collect();
+        let retried: Vec<Option<AppError>> = futures::future::join_all(
+            failed
+                .iter()
+                .map(|&index| async move { self.login(&loaded[index].session).await.err() }),
+        )
+        .await;
+        for (&index, result) in failed.iter().zip(retried) {
+            outcomes[index] = Some(result);
+        }
     }
 
     /// Resolves after the next account reload.
@@ -1364,10 +1416,8 @@ impl SekaiClient {
         result
     }
 
-    /// The login request itself, through the transport on `route`. It
-    /// stores the rotated session token of a login without a device id; a
-    /// login with one (a Provider credential) takes its token from the
-    /// response below.
+    /// The login request itself, through the transport on `route`, sent
+    /// and read as the credential's [`LoginStyle`] says.
     async fn send_login_request(
         &self,
         api: &ApiGuard<'_>,
@@ -1377,6 +1427,7 @@ impl SekaiClient {
     ) -> Result<LoginResponse, AppError> {
         let session = api.session();
         let device_id = credential.device_id.as_deref();
+        let by_credential = credential.style == LoginStyle::Credential;
         let encrypted = Bytes::from(self.cryptor.pack_bytes(&credential.payload)?);
         let transport = self.transport();
         let (url, method) = if self.region.is_cp_server() {
@@ -1391,7 +1442,11 @@ impl SekaiClient {
         let token = session.get_session_token();
         info!("Account #{} logging in...", session.user_id());
         let request = GameRequest {
-            exchange: Exchange::Login,
+            exchange: if by_credential {
+                Exchange::CredentialLogin
+            } else {
+                Exchange::Login
+            },
             method,
             url,
             device_id,
@@ -1405,7 +1460,7 @@ impl SekaiClient {
             .send(route, None, session, request)
             .await
             .map_err(SendFailure::into_app_error)?;
-        let provider_session_token = if device_id.is_some() {
+        let credential_session_token = if by_credential {
             match resp.status().as_u16() {
                 200 => {}
                 426 => return Err(AppError::UpgradeRequired),
@@ -1423,14 +1478,14 @@ impl SekaiClient {
         let login_resp: LoginResponse = self.handle_response(resp).await?;
         if !login_resp.session_token.is_empty() {
             session.set_session_token(Some(login_resp.session_token.clone()));
-        } else if let Some(token) = provider_session_token {
+        } else if let Some(token) = credential_session_token {
             session.set_session_token(Some(token));
-        } else if device_id.is_some() {
+        } else if by_credential {
             return Err(AppError::UpstreamData(
                 "Missing Provider-backed game session token".into(),
             ));
         }
-        if !self.region.is_cp_server() && device_id.is_none() {
+        if !self.region.is_cp_server() && !by_credential {
             if let Some(ref user_reg) = login_resp.user_registration {
                 if !user_reg.user_id.is_empty() && user_reg.user_id != "0" {
                     let old_uid = session.user_id();
@@ -1745,13 +1800,20 @@ impl SekaiClient {
     ) -> Result<Vec<u8>, AppError> {
         let session = self.get_session().ok_or(AppError::NoClientAvailable)?;
         let path = format!("/user/{}/mysekai/photo/{}", user_id, index);
-        // Recovered like any game call (relogin on 403, version refresh on
-        // 426), whatever the credential source.
-        let (value, _) = self
-            .drive_game_api::<()>(&session, reqwest::Method::GET, &path, None, None, false)
-            .await?;
-        let data: HashMap<String, JsonValue> = serde_json::from_value(value)
-            .map_err(|_| AppError::UpstreamData("Invalid MySekai image response".into()))?;
+        let data: HashMap<String, JsonValue> = if self.credentials.recovers_photo_reads() {
+            // Recovered like any game call (relogin on 403, version refresh
+            // on 426).
+            let (value, _) = self
+                .drive_game_api::<()>(&session, reqwest::Method::GET, &path, None, None, false)
+                .await?;
+            serde_json::from_value(value)
+                .map_err(|_| AppError::UpstreamData("Invalid MySekai image response".into()))?
+        } else {
+            // One call, no recovery: on a standby, a relogin to read a photo
+            // would displace the master's session of the account.
+            let resp = self.get(&session, &path, None).await?;
+            self.handle_response(resp).await?
+        };
         let thumbnail = data
             .get("thumbnail")
             .and_then(|v| v.as_str())
@@ -2940,6 +3002,20 @@ mod tests {
             assert!(Arc::ptr_eq(session, &before[user]), "#{user} kept");
             assert_eq!(session.get_session_token().as_deref(), Some("token"));
         }
+        // An unchanged set with nothing to log in leaves the gate's verdict
+        // alone; a changed set (below) resets it.
+        let epoch = client.egress.epoch();
+        for session in after.values() {
+            client
+                .egress
+                .note_futile(epoch, session.key(), &AppError::SessionError, 2);
+        }
+        assert!(client.egress.is_gated());
+        client.reload_accounts().await.unwrap();
+        assert!(
+            client.egress.is_gated(),
+            "an unchanged set keeps the verdict"
+        );
 
         // 10 removed, 11's credential changed, 12 added.
         std::fs::remove_file(root.join("accounts/10.json")).unwrap();
@@ -2950,6 +3026,7 @@ mod tests {
         .unwrap();
         write_accounts(&root, &["12"]);
         client.reload_accounts().await.unwrap();
+        assert!(!client.egress.is_gated(), "a changed set resets the gate");
         assert_eq!(game.logins(), 4, "the changed and the new account");
         let changed = sessions_by_user(&client);
         let mut users: Vec<&String> = changed.keys().collect();
@@ -3007,16 +3084,156 @@ mod tests {
         assert!(!kept.needs_login());
 
         // Every login is refused: nothing is anyone's own fault, all stay.
+        // The two refusals close the gate, so no witness is tried (behind a
+        // closed gate it could not decide anything): 10 keeps its login.
         game.set_login_status(403);
         write_accounts(&root, &["12"]);
+        let logins = game.logins();
         client.reload_accounts().await.unwrap();
+        assert_eq!(game.logins(), logins + 2, "11 and 12, no witness");
+        assert!(client.egress.is_gated());
         let pool = sessions_by_user(&client);
         let mut users: Vec<&String> = pool.keys().collect();
         users.sort();
         assert_eq!(users, ["10", "11", "12"]);
         assert!(Arc::ptr_eq(&pool["10"], &kept));
-        assert!(kept.needs_login(), "the witness failed too");
+        assert!(!kept.needs_login());
         game.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A game host that logs every account in while `up`. Down, it answers
+    /// a login of `rejected` with 403 and drops every other connection
+    /// without a response (a network error, which closes no gate). Counts
+    /// login requests.
+    async fn spawn_flaky_login_host(
+        rejected: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let up = Arc::new(AtomicBool::new(true));
+        let logins = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = {
+            let (up, logins) = (up.clone(), logins.clone());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (up, logins) = (up.clone(), logins.clone());
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let head_end = loop {
+                            if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                            match socket.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&buf[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+                        let body_len: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        // Read the whole body: closing on unread data resets
+                        // the connection before the client reads the answer.
+                        while request.len() < head_end + body_len {
+                            match socket.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                        if path.contains("/auth") {
+                            logins.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let (status, body) = if up.load(Ordering::SeqCst) {
+                            (200, encrypted(json!({"sessionToken": "token"})))
+                        } else if path.contains(&format!("/user/{rejected}/")) {
+                            (403, vec![0])
+                        } else {
+                            return;
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} X\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            })
+        };
+        (url, up, logins, task)
+    }
+
+    // A witness stops at its first transient failure: it cannot decide the
+    // rule, and logging every kept account in one at a time behind it would
+    // hold the reload for a request timeout each. The open decision keeps
+    // every account.
+    #[tokio::test]
+    async fn a_transient_witness_failure_ends_the_witnesses() {
+        let (url, up, logins, task) = spawn_flaky_login_host("12").await;
+        let (client, root) = make_client(ServerRegion::En, &url).await;
+        write_accounts(&root, &["10", "11", "13"]);
+        client.reload_accounts().await.unwrap();
+        assert_eq!(logins.load(Ordering::SeqCst), 3);
+
+        // 12 is rejected on its own; the kept accounts' logins get no answer.
+        up.store(false, Ordering::SeqCst);
+        write_accounts(&root, &["12"]);
+        client.reload_accounts().await.unwrap();
+        assert_eq!(logins.load(Ordering::SeqCst), 5, "12, then one witness");
+        assert!(!client.egress.is_gated(), "a network error closes no gate");
+        let pool = sessions_by_user(&client);
+        let mut users: Vec<&String> = pool.keys().collect();
+        users.sort();
+        assert_eq!(users, ["10", "11", "12", "13"], "nothing is dropped");
+        task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A witness login can move the region to a standby route (its failure
+    // completes the streak, the standby accepts it). The failures seen on
+    // the route just left are retried on the new one before anything is
+    // judged: an account rejected only by the blocked primary stays.
+    #[tokio::test]
+    async fn failures_before_a_witness_switch_are_retried_on_the_new_route() {
+        let primary = spawn_route(200, 200).await;
+        let standby = spawn_route(200, 200).await;
+        let (client, root) =
+            make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+        write_accounts(&root, &["10"]);
+        client.reload_accounts().await.unwrap();
+        assert_eq!(primary.logins(), 1);
+
+        // The primary's IP is banned: every login there is a 403.
+        primary.set_login_status(403);
+        write_accounts(&root, &["12"]);
+        client.reload_accounts().await.unwrap();
+        assert_eq!(client.egress.active_name(), "standby");
+        assert_eq!(
+            (primary.logins(), standby.logins()),
+            (3, 2),
+            "12 and the witness 10 on the primary; 10's probe and 12's retry on the standby"
+        );
+        let pool = sessions_by_user(&client);
+        let mut users: Vec<&String> = pool.keys().collect();
+        users.sort();
+        assert_eq!(users, ["10", "12"], "no account is lost");
+        let epoch = client.egress.epoch();
+        assert!(pool.values().all(|session| !session.needs_login_on(epoch)));
+        primary.task.abort();
+        standby.task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3028,33 +3245,33 @@ mod tests {
         let local = config("http://127.0.0.1:1", &root);
         let mut pushed = local.clone();
         pushed.account_sync.receive = true;
-        std::env::set_var("HARUKI_TEST_CREDENTIAL_SOURCE_TOKEN", "token");
         let provider_config = crate::config::ExternalAccountProviderConfig {
             base_url: "http://127.0.0.1:1".into(),
             group: "sekai-api".into(),
-            token_env: "HARUKI_TEST_CREDENTIAL_SOURCE_TOKEN".into(),
+            token_env: "unused".into(),
             account_keys: vec!["one".into(), "two".into()],
         };
-        let mut provider = pushed.clone();
-        provider.account_provider = crate::config::AccountProviderConfig::External(provider_config);
 
         let local = credentials::for_server(ServerRegion::Tw, &local).unwrap();
         let pushed = credentials::for_server(ServerRegion::Tw, &pushed).unwrap();
+        // `for_server` reads the provider token from the environment; the
+        // source is built from its parts here so no test sets a variable.
+        let provider: Box<dyn CredentialSource> = Box::new(ProviderSource::with_provider(
+            AccountProvider::with_token(ServerRegion::Tw, &provider_config, "token").unwrap(),
+            ServerRegion::Tw,
+            provider_config.account_keys.clone(),
+        ));
+        // A CP region never takes an external provider.
+        assert!(matches!(
+            AccountProvider::with_token(ServerRegion::Jp, &provider_config, "token"),
+            Err(AppError::InvalidServerRegion(_))
+        ));
         // `receive` has no effect on a provider region: never a standby.
-        let provider = credentials::for_server(ServerRegion::Tw, &provider).unwrap();
-        assert!(credentials::for_server(ServerRegion::Jp, &{
-            let mut cp = config("http://127.0.0.1:1", &root);
-            cp.account_provider = crate::config::AccountProviderConfig::External(
-                crate::config::ExternalAccountProviderConfig {
-                    base_url: "http://127.0.0.1:1".into(),
-                    group: "sekai-api".into(),
-                    token_env: "HARUKI_TEST_CREDENTIAL_SOURCE_TOKEN".into(),
-                    account_keys: vec!["one".into()],
-                },
-            );
-            cp
-        })
-        .is_err());
+        let mut provider_standby = config("http://127.0.0.1:1", &root);
+        provider_standby.account_sync.receive = true;
+        provider_standby.account_provider =
+            crate::config::AccountProviderConfig::External(provider_config.clone());
+        assert!(!provider_standby.is_standby());
 
         let kinds = [local.kind(), pushed.kind(), provider.kind()];
         assert_eq!(
@@ -3071,6 +3288,9 @@ mod tests {
             [true, false, false],
             "a standby never logs in at load"
         );
+        let photo_recovery =
+            [&local, &pushed, &provider].map(|source| source.recovers_photo_reads());
+        assert_eq!(photo_recovery, [false, false, true]);
         let first_use = [&local, &pushed, &provider].map(|source| source.first_use());
         assert_eq!(
             first_use,
@@ -3111,6 +3331,7 @@ mod tests {
         let login = local.login_credential(&file_session).unwrap();
         assert_eq!(login.payload, file_session.dump_account().unwrap());
         assert!(login.device_id.is_none());
+        assert_eq!(login.style, LoginStyle::Session);
         assert_eq!(local.decorate_call(&file_session, 0, None).unwrap(), None);
         assert!(matches!(
             provider.login_credential(&keyed[0]),
@@ -3135,10 +3356,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // A MySekai photo read is recovered like any game call (a 403 relogs the
-    // account in once) whatever the account source.
+    // A MySekai photo read on file accounts is one call, as it always was:
+    // a 403 is not recovered with a relogin (on the standby that would
+    // displace the master's session of the account). Only a Provider source
+    // recovers photo reads.
     #[tokio::test]
-    async fn nuverse_mysekai_images_recover_a_rejected_session() {
+    async fn nuverse_mysekai_images_on_file_accounts_are_not_recovered() {
         let photo_reads = Arc::new(AtomicUsize::new(0));
         let logins = Arc::new(AtomicUsize::new(0));
         let app = {
@@ -3157,13 +3380,16 @@ mod tests {
         };
         let (url, task) = spawn_app(app).await;
         let (client, root) = make_client(ServerRegion::Tw, &url).await;
+        assert!(!client.credentials.recovers_photo_reads());
         client.sessions.write().push(session(ServerRegion::Tw, "1"));
+        let session_logins = logins.load(Ordering::SeqCst);
+        assert!(client.get_nuverse_mysekai_image("1", "2").await.is_err());
+        assert_eq!(logins.load(Ordering::SeqCst), session_logins, "no relogin");
+        assert_eq!(photo_reads.load(Ordering::SeqCst), 1, "no retry");
         assert_eq!(
             client.get_nuverse_mysekai_image("1", "2").await.unwrap(),
             vec![1, 2, 3]
         );
-        assert_eq!(logins.load(Ordering::SeqCst), 1, "one relogin");
-        assert_eq!(photo_reads.load(Ordering::SeqCst), 2);
         task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4137,10 +4363,25 @@ mod tests {
         assert!(Arc::ptr_eq(&after[&served.user_id()], &served));
         assert!(!served.needs_login_on(epoch));
         assert!(served.get_session_token().is_some());
+        // Nor does that reload reopen the gate: what closed it (here two
+        // futile recoveries) still holds, and reopening it would let logins
+        // out again from a route just found blocked.
+        for session in after.values() {
+            client
+                .egress
+                .note_futile(epoch, session.key(), &AppError::SessionError, 2);
+        }
+        assert!(client.egress.is_gated());
+        client.reload_accounts().await.unwrap();
+        assert!(
+            client.egress.is_gated(),
+            "an unchanged set keeps the verdict"
+        );
         // A push that changes one account keeps the other's session.
         let mut changed = pushed.clone();
         changed[1] = json!({"userId": "11", "deviceId": "d", "credential": "rotated"});
         assert!(client.import_accounts(&changed, false).await.unwrap());
+        assert!(!client.egress.is_gated(), "a changed set resets the gate");
         let rotated = sessions_by_user(&client);
         assert_eq!(rotated.len(), 2);
         assert!(Arc::ptr_eq(&rotated["10"], &after["10"]));
@@ -5440,7 +5681,8 @@ mod tests {
     // Every request to the game host is built in one place: the identity
     // headers (only the app identity on a metadata read), the configured
     // headers, the account's device id, the session token and a fresh
-    // request id; the rotated token is stored except on a Provider login.
+    // request id; the rotated token is stored except on a login by
+    // credential (a Provider login).
     #[tokio::test]
     async fn the_transport_applies_headers_and_rotates_tokens_per_exchange() {
         use crate::telemetry::{names, testing};
@@ -5462,7 +5704,11 @@ mod tests {
             (Exchange::Image, None, Some("t")),
             (Exchange::Metadata, Some("provider-device"), Some("t")),
             (Exchange::Login, None, Some("t")),
-            (Exchange::Login, Some("provider-device"), Some("t")),
+            (
+                Exchange::CredentialLogin,
+                Some("provider-device"),
+                Some("t"),
+            ),
         ];
         for (exchange, device_id, token) in cases {
             account.set_session_token(Some("t".to_string()));
@@ -5498,14 +5744,14 @@ mod tests {
                 [device_id.unwrap_or("configured-device")],
                 "{label}"
             );
-            let provider_login = exchange == Exchange::Login && device_id.is_some();
-            let expected_token: &[&str] = if provider_login { &[] } else { &["t"] };
+            let credential_login = exchange == Exchange::CredentialLogin;
+            let expected_token: &[&str] = if credential_login { &[] } else { &["t"] };
             assert_eq!(
                 values(&headers, "x-session-token"),
                 expected_token,
                 "{label}"
             );
-            let expected_after = if provider_login { "t" } else { "rotated" };
+            let expected_after = if credential_login { "t" } else { "rotated" };
             assert_eq!(
                 account.get_session_token().as_deref(),
                 Some(expected_after),

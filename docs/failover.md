@@ -80,8 +80,10 @@ request sent to the game per route (`docs/metrics.md`).
 - During a data update, calls that were sent with the old data version retry without
   logging in once another call has brought the new version in. Expect about one relogin
   per account, not one per request.
-- A pushed app identity (`POST /internal/app-identity`) or an account reload resets the
-  gate, so recovery is immediate once the cause is fixed.
+- A pushed app identity (`POST /internal/app-identity`) or an account reload that changes
+  the account set (or has sessions to log in) resets the gate, so recovery is immediate once
+  the cause is fixed. A reload that finds the same set with nothing to log in (the standby's
+  account-watcher reload right after a push) leaves the gate and its verdict as they are.
 - An account reload (an account-file change) keeps the session of every unchanged account,
   login included. Only new and changed accounts, and sessions that lost their login, log in.
 

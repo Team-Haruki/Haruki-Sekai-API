@@ -279,9 +279,10 @@ standby/failback probes, the Nuverse login metadata, CP images and blobs. Rules:
   sends only `X-App-Version` / `X-App-Hash` and drops configured data/asset version headers),
   configured headers and the JP cookie (never a configured `x-request-id`, nor a configured
   `device_id` when a Provider device id is given), `device_id`, `X-Session-Token`, a fresh
-  `X-Request-Id`. A Provider login carries no session token
-- It stores the response's rotated session token for every exchange except a Provider
-  login (which reads its token from the response itself), and reports an HTTP answer to a
+  `X-Request-Id`. A login by credential (`Exchange::CredentialLogin`, a Provider login)
+  carries no session token
+- It stores the response's rotated session token for every exchange except a login by
+  credential (the client reads its token from the response itself), and reports an HTTP answer to a
   game call or image on the active route (`note_route_alive`). Login verdicts
   (`note_login_success` / `note_failure`, standby probes) and a call that got no answer
   (`handle_route_failure`) stay with the client, which can log in through other routes
@@ -336,8 +337,12 @@ accounts) or `LocalFiles`. Rules:
   read the directory, a Provider re-reads every session's credential in place), the
   storage setup (`prepare`), pushes (`import`, standby only; `export`), updates (`updates`:
   directory watcher or Provider polling), first use (`first_use`: a Provider logs in under
-  the call's api lock), the login credential (`login_credential`: payload and device id), the
-  per-call check and device id (`decorate_call`), and login-failure classification
+  the call's api lock), the login credential (`login_credential`: payload, device id and
+  `LoginStyle`: `Session` for file accounts, `Credential` for a Provider, which sends no
+  session token, accepts only a 200 and takes its token from the response; never inferred
+  from the device id), the photo-read recovery (`recovers_photo_reads`: only a Provider's
+  MySekai photo read goes through the recovery driver; file accounts read it with one call),
+  the per-call check and device id (`decorate_call`), and login-failure classification
   (`classify_login_failure`: a Provider 403/500 is `LoginFailure::Credential`, re-read,
   retried once with a different fingerprint, deferred when it stays rejected)
 - `logs_in_at_load` is false for `PushedSet` (a standby never logs in at load: the master
@@ -345,9 +350,10 @@ accounts) or `LocalFiles`. Rules:
 - A reload keeps the session of every unchanged account (`AccountSession::loaded_from`, the
   account as loaded, whatever a login changed since), token included; new and changed
   accounts get new sessions, removed ones leave the pool. Only `LocalFiles` logs in at a
-  reload: new sessions and kept ones without a usable login. So the account watcher's
-  reload right after a push (the standby's "double reload") changes nothing, and an
-  unrelated file edit does not log every account in again
+  reload: new sessions and kept ones without a usable login. A reload resets the login gate
+  and futility verdict only when the set changed or a session has to log in. So the account
+  watcher's reload right after a push (the standby's "double reload") changes nothing (the
+  gate included), and an unrelated file edit does not log every account in again
 - Account file formats, the pushed set's 0600 atomic write and the export order (files
   sorted by path) are unchanged; a new source implements the trait and is picked in
   `for_server`
@@ -451,7 +457,10 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   the route or the identity, and an empty pool would need a restart. Kept sessions that
   are logged in are not logged in again; when only the reload's own logins leave the
   decision open (a non-transient failure, no success), kept sessions log in one at a time
-  until one succeeds, as the witness the rule needs
+  until one succeeds, as the witness the rule needs. The witnesses stop when the gate is
+  closed or one fails transiently (the open decision keeps every account). Whenever the
+  route moved during the reload's logins (a witness's failure can complete the streak and
+  switch), every failed login is retried on the new route before anything is judged
 - Failback (`egress_failback: auto`) probes the primary with one login every 30 min,
   doubling to 6 h; `PUT /internal/egress {server, egress?, hold?}` switches or holds a
   route without a restart, `GET /internal/egress` reports every region
