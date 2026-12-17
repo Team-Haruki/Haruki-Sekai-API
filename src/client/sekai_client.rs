@@ -31,6 +31,7 @@ use super::context::RegionContext;
 use super::credentials::{self, CredentialSource};
 use super::egress::{EgressPool, EgressRoute};
 use super::helper::CookieHelper;
+use super::login_budget::LoginBudget;
 use super::nuverse_schema::NuverseSchemaStore;
 use super::protocol::Protocol;
 use super::session::AccountSession;
@@ -62,6 +63,9 @@ pub struct SekaiClient {
     headers: Arc<Mutex<HashMap<String, String>>>,
     /// Routes to the game API host; requests go out through the active one.
     egress: Arc<EgressPool>,
+    /// Rations relogins (`servers.<region>.login_rate`; see
+    /// `client::login_budget`).
+    login_budget: LoginBudget,
     sessions: Arc<RwLock<Vec<Arc<AccountSession>>>>,
     /// Where the accounts come from (local files, the standby's pushed set,
     /// the account provider): loading, login credentials, login failures.
@@ -242,6 +246,7 @@ impl SekaiClient {
         let egress = Arc::new(Self::build_egress_pool(region, config, ctx.http_client())?);
         let credentials = credentials::for_server(region, config)?;
         let sessions = credentials.initial_sessions();
+        let login_budget = LoginBudget::new(region, &config.login_rate);
         let version_state = ctx.version_state();
         // Last, once nothing else can fail: the state is bound to this client.
         if !version_state.attach_gate(egress.clone()) {
@@ -258,6 +263,7 @@ impl SekaiClient {
             proxy,
             headers: Arc::new(Mutex::new(headers)),
             egress,
+            login_budget,
             sessions: Arc::new(RwLock::new(sessions)),
             credentials,
             reload_lock: tokio::sync::Mutex::new(()),

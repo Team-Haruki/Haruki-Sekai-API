@@ -17,8 +17,26 @@ use crate::telemetry::{self, ReloginTrigger};
 
 use super::{LoginResponse, SekaiClient};
 
+/// What a serving login is for, which decides whether the region's login
+/// budget (`client::login_budget`) rations it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginCause {
+    /// An account load (startup, an account-set change, [`SekaiClient::login`]):
+    /// bounded by the account set, never refused by the budget.
+    Load,
+    /// A relogin: a recovery, a login before a session's first use (after an
+    /// egress switch, a standby's first call, a Provider account). Rationed.
+    Relogin,
+}
+
+/// The `kind` label of a relogin the budget refused.
+const THROTTLED_RELOGIN: &str = "relogin";
+/// The `kind` label of a version-check login the budget refused.
+const THROTTLED_VERSION_CHECK: &str = "version_check";
+
 impl SekaiClient {
-    /// Log `session` in through the active egress route.
+    /// Log `session` in through the active egress route (an account load:
+    /// the login budget does not ration it).
     ///
     /// Fails fast while the login gate is closed. A failure that indicts the
     /// route (see `client::egress`) is settled here: the same account logs in
@@ -26,17 +44,40 @@ impl SekaiClient {
     /// accepts it; if none does, the gate closes.
     pub async fn login(&self, session: &AccountSession) -> Result<LoginResponse, AppError> {
         let api = session.lock_api().await;
-        self.login_locked(&api).await
+        self.login_locked(&api, LoginCause::Load).await
+    }
+
+    /// Take one login from the region's budget; `false` (counted as
+    /// throttled under `kind`) when it is spent.
+    fn take_login_budget(&self, kind: &'static str) -> bool {
+        if self.login_budget.try_take(self.session_count()) {
+            return true;
+        }
+        telemetry::login_throttled(self.region, kind);
+        false
     }
 
     /// A serving login of the account whose api lock `api` holds (see
     /// [`Self::login`]). Private: outside the client, log in with
     /// [`Self::login`] (serving) or [`Self::probe_login`] (version check).
-    pub(super) async fn login_locked(&self, api: &ApiGuard<'_>) -> Result<LoginResponse, AppError> {
+    ///
+    /// A [`LoginCause::Relogin`] is rationed by the login budget after the
+    /// gate: over budget it fails at once with `SessionError` (as a relogin
+    /// behind a closed gate does), sends nothing and judges nothing (no
+    /// failure streak, no standby probe, no gate). Recoveries report it as
+    /// the class of the rejection they recovered from (`relogin_failure`).
+    pub(super) async fn login_locked(
+        &self,
+        api: &ApiGuard<'_>,
+        cause: LoginCause,
+    ) -> Result<LoginResponse, AppError> {
         let session = api.session();
         if let Err(gated) = self.egress.check_gate() {
             telemetry::login_gate_rejection(self.region);
             return Err(gated);
+        }
+        if cause == LoginCause::Relogin && !self.take_login_budget(THROTTLED_RELOGIN) {
+            return Err(AppError::SessionError);
         }
         let (epoch, route) = self.egress.active_route();
         let mut result = self.login_rereading_credential(api, route).await;
@@ -110,7 +151,9 @@ impl SekaiClient {
     /// fails the check fast; once its backoff has run out the check may be
     /// the half-open probe, which re-arms the gate with a doubled backoff, so
     /// a route that keeps rejecting sees at most one login per backoff (up to
-    /// 5 min) from version checks, however quiet serving traffic is. A
+    /// 5 min) from version checks, however quiet serving traffic is. The
+    /// login budget rations it like a relogin (spent: the check fails at once
+    /// and the next one comes within a minute). A
     /// success is reported like any login: it proves logins work on the
     /// route, and a login-caused gate reopens (a futility gate does not). A
     /// Provider account the game rejects ambiguously (403/500) after its
@@ -124,6 +167,10 @@ impl SekaiClient {
         if let Err(gated) = self.egress.check_gate() {
             telemetry::version_probe_login(self.region, "gated");
             return Err(gated);
+        }
+        if !self.take_login_budget(THROTTLED_VERSION_CHECK) {
+            telemetry::version_probe_login(self.region, "throttled");
+            return Err(AppError::SessionError);
         }
         let (epoch, route) = self.egress.active_route();
         let mut result = self.login_rereading_credential(api, route).await;

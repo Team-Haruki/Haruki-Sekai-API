@@ -9,7 +9,8 @@ its accounts is in trouble.
 | The account node itself is down | Standby node | A standby that already holds the accounts serves the calls. Callers need its address as a backup. |
 
 A relogin loop is what led to the first kind of failure on 2026-11-12 (about five logins
-a second after a data update), so the client also refuses to loop: see "Login gate" below.
+a second after a data update), so the client also refuses to loop: see "Login gate" and
+"Login budget" below.
 
 ## Roles
 
@@ -86,6 +87,36 @@ request sent to the game per route (`docs/metrics.md`).
   account-watcher reload right after a push) leaves the gate and its verdict as they are.
 - An account reload (an account-file change) keeps the session of every unchanged account,
   login included. Only new and changed accounts, and sessions that lost their login, log in.
+
+### Login budget
+
+The gate stops logins that fail, and the futility rule relogins that do not cure the call.
+Neither stops logins that *work* and are needed again right away: two nodes logging the
+same account in turn (each login displaces the other node's session), or any loop that
+relogs per request. Every region on every node therefore rations its relogins with a token
+bucket (`servers.<region>.login_rate`, on by default):
+
+```yaml
+servers:
+  cn:
+    login_rate:
+      burst: 0        # bucket size; 0 = twice the account count, at least 10
+      per_minute: 6   # refill; 0 turns the budget off
+```
+
+- A relogin takes one token: a recovery (403, 426, the 426 retry after the app-update wait),
+  a login before a session's first use (after an egress switch, a standby's first call, a
+  Provider account) and a version-check login. With the bucket empty it fails at once with
+  `Session expired` (a recovery reports the class it recovered from, as for any failed
+  relogin), sends nothing and counts toward nothing (no failure streak, no standby probe,
+  no gate). `haruki_sekai_login_throttled_total` counts these.
+- Startup and account reloads are never refused (the account set bounds them), nor are the
+  egress standby and failback probes (their own schedule bounds them, and they leave
+  through other IPs).
+- The default allows a full relogin round of every account twice over (an egress switch, a
+  data update right after a restart), then one relogin every 10 s. A loop at five logins a
+  second gets its burst out and is then held to that rate. The gate is checked first: a
+  login refused by the closed gate takes no token.
 
 ### Operating it
 

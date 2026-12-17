@@ -134,6 +134,8 @@ src/
                              account format, empty assetHash)
     egress.rs              – EgressPool: per-region egress routes, differential
                              standby probe, login gate, failback
+    login_budget.rs        – LoginBudget: the per-region token bucket rationing relogins
+                             (`servers.<region>.login_rate`)
     transport.rs           – GameTransport: the one place a request to the game API host
                              is built and sent (identity + configured headers, device id,
                              session token, token rotation, route-alive report, the
@@ -512,6 +514,13 @@ thumbnails keep the node's default client. Rules to keep when touching this code
 - Failback (`egress_failback: auto`) probes the primary with one login every 30 min,
   doubling to 6 h; `PUT /internal/egress {server, egress?, hold?}` switches or holds a
   route without a restart, `GET /internal/egress` reports every region
+- Relogins are rationed by the region's `LoginBudget` (`servers.<region>.login_rate`, on by
+  default: burst 2 × accounts (at least 10), 6 per minute). `login_locked(api, LoginCause)`:
+  `Relogin` (recoveries, logins before first use, the Provider first use) takes a token after
+  the gate check and, with none left, fails with `SessionError` without sending or judging
+  anything; `Load` (`login`: startup, reloads, witnesses) is never refused. Version checks
+  (`probe_login_locked`) take a token too. Standby and failback probes (`login_via`) are not
+  rationed. Never add a login path that bypasses both the gate and the budget
 - `/health` lists local regions (`sessions`, `egress`, `primary`, `gated`,
   `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated.
   It also lists each region router's targets (`routers`: name, priority, kind, breaker,

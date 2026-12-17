@@ -18,6 +18,7 @@ use crate::client::transport::{Exchange, GameRequest, SendFailure};
 use crate::error::AppError;
 use crate::telemetry::{self, ReloginTrigger};
 
+use super::login::LoginCause;
 use super::recovery::{self, Attempt};
 use super::SekaiClient;
 
@@ -34,14 +35,17 @@ impl SekaiClient {
             return Ok(());
         }
         telemetry::relogin(self.region, ReloginTrigger::FirstUse);
-        self.login_locked(&api).await.map(|_| ()).map_err(|e| {
-            error!(
-                "{} Login before first use failed: {}",
-                self.region.as_str().to_uppercase(),
-                e
-            );
-            recovery::relogin_failure(e, AppError::SessionError)
-        })
+        self.login_locked(&api, LoginCause::Relogin)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                error!(
+                    "{} Login before first use failed: {}",
+                    self.region.as_str().to_uppercase(),
+                    e
+                );
+                recovery::relogin_failure(e, AppError::SessionError)
+            })
     }
 
     pub async fn call_api<T: serde::Serialize>(
@@ -96,11 +100,11 @@ impl SekaiClient {
             }
             if session.needs_login_on(self.egress.epoch()) {
                 telemetry::relogin(self.region, ReloginTrigger::FirstUse);
-                match self.login_locked(&guard).await {
+                match self.login_locked(&guard, LoginCause::Relogin).await {
                     Ok(_) => {}
                     Err(AppError::UpgradeRequired) if !self.egress.is_gated() => {
                         self.refresh_version().await?;
-                        let login = self.login_locked(&guard).await?;
+                        let login = self.login_locked(&guard, LoginCause::Relogin).await?;
                         self.adopt_login_versions_locked(&guard, login).await;
                     }
                     Err(error) => return Err(error),

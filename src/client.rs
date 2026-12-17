@@ -5,6 +5,7 @@ mod credentials;
 pub mod egress;
 pub mod helper;
 pub(crate) mod housing;
+pub mod login_budget;
 pub mod nuverse_schema;
 pub mod protocol;
 pub mod sekai_client;

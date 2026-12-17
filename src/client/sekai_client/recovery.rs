@@ -19,6 +19,7 @@ use serde_json::Value as JsonValue;
 use tracing::{error, warn};
 
 use super::calls::{SendTimeouts, Sent, Target};
+use super::login::LoginCause;
 use super::SekaiClient;
 use crate::client::session::{AccountSession, ApiGuard, LoginGuard};
 use crate::client::RawTimeouts;
@@ -380,14 +381,17 @@ impl SekaiClient {
             self.region.as_str().to_uppercase()
         );
         telemetry::relogin(self.region, ReloginTrigger::Session);
-        self.login_locked(&api).await.map(|_| true).map_err(|e| {
-            error!(
-                "{} Re-login failed: {}",
-                self.region.as_str().to_uppercase(),
-                e
-            );
-            relogin_failure(e, AppError::SessionError)
-        })
+        self.login_locked(&api, LoginCause::Relogin)
+            .await
+            .map(|_| true)
+            .map_err(|e| {
+                error!(
+                    "{} Re-login failed: {}",
+                    self.region.as_str().to_uppercase(),
+                    e
+                );
+                relogin_failure(e, AppError::SessionError)
+            })
     }
 
     pub(super) async fn recover_cookies(&self) -> Result<(), AppError> {
@@ -433,7 +437,7 @@ impl SekaiClient {
             );
             telemetry::relogin(self.region, ReloginTrigger::Upgrade);
             self.refresh_version().await?;
-            self.login_locked(&api).await
+            self.login_locked(&api, LoginCause::Relogin).await
         };
         match login {
             Ok(login) => self.adopt_login_versions(&login_guard, login).await,
@@ -520,7 +524,7 @@ impl SekaiClient {
         telemetry::relogin(self.region, ReloginTrigger::Upgrade);
         let login = {
             let api = login_guard.lock_api().await;
-            self.login_locked(&api).await
+            self.login_locked(&api, LoginCause::Relogin).await
         };
         match login {
             Ok(login) => {

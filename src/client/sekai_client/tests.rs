@@ -19,6 +19,7 @@ use super::accounts::{
     wait_for_quiet_directory,
 };
 use super::calls::Sent;
+use super::login::LoginCause;
 use super::*;
 use crate::client::account::SekaiAccount;
 use crate::client::credentials::{FirstUse, LoginFailure, LoginStyle, Updates};
@@ -595,7 +596,10 @@ async fn provider_cn_account_uses_its_device_header_for_login_metadata_and_game_
     assert_eq!((profile, status), (json!({"profile": true}), 200));
     let session = client.get_session().unwrap();
     let api = session.lock_api().await;
-    let login = client.login_locked(&api).await.unwrap();
+    let login = client
+        .login_locked(&api, LoginCause::Relogin)
+        .await
+        .unwrap();
     let metadata = client
         .resolve_login_version_metadata(&api, login)
         .await
