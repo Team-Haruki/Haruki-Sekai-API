@@ -22,6 +22,8 @@ use crate::client::SekaiClient;
 use crate::config::{ServerConfig, ServerRegion};
 
 const ENV: &str = "HARUKI_MASTER_FIXTURES_DIR";
+/// Keep each decoded directory under this path instead of deleting it.
+const KEEP_ENV: &str = "HARUKI_MASTER_FIXTURES_KEEP";
 
 /// `<case>/case.json`.
 #[derive(Debug, Deserialize)]
@@ -169,7 +171,16 @@ async fn run_case(case_dir: &Path) -> Vec<String> {
     )
     .unwrap_or_else(|e| panic!("{}/case.json: {e}", case_dir.display()));
     let region: ServerRegion = case.region.parse().unwrap();
-    let root = std::env::temp_dir().join(format!("haruki_master_fixture_{}", uuid::Uuid::new_v4()));
+    // HARUKI_MASTER_FIXTURES_KEEP=<dir>: leave the decoded directory at
+    // <dir>/<case>/master (to diff the output of two schema bundles, say).
+    let keep = std::env::var_os(KEEP_ENV).map(PathBuf::from);
+    let root = match &keep {
+        Some(keep) => keep.join(case_dir.file_name().unwrap_or_default()),
+        None => {
+            std::env::temp_dir().join(format!("haruki_master_fixture_{}", uuid::Uuid::new_v4()))
+        }
+    };
+    let _ = tokio::fs::remove_dir_all(&root).await;
     let out = root.join("master");
     tokio::fs::create_dir_all(&out).await.unwrap();
     let updater = updater_for(&case, region, &root).await;
@@ -242,7 +253,9 @@ async fn run_case(case_dir: &Path) -> Vec<String> {
         compared.values().filter(|same| **same).count(),
         common.len()
     );
-    let _ = tokio::fs::remove_dir_all(root).await;
+    if keep.is_none() {
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
     problems
 }
 

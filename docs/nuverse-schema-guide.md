@@ -2,7 +2,7 @@
 
 Haruki Sekai API restores Nuverse compact msgpack payloads with committed schema assets.
 
-Versioned asset sets live in `Data/structures/6.0.0/` and `Data/structures/6.4.0/`. Each contains the runtime bundle, both AVSC files, and a SHA-256 manifest (`manifest.json`: `gameVersion`, `sourceRegion`, `provenance`, `sha256` per file). The root-level files remain unchanged as legacy 6.0.0 compatibility copies (no manifest; the runtime recognises the bundle as 6.0.0 by its digest). The 6.4.0 set comes from CN iOS metadata and is used by TW, KR and CN.
+Versioned asset sets live in `Data/structures/6.0.0/`, `Data/structures/6.4.0/` and `Data/structures/6.4.0-r2/`. Each contains the runtime bundle, both AVSC files, and a SHA-256 manifest (`manifest.json`: `gameVersion`, `sourceRegion`, `provenance`, `sha256` per file). The root-level files remain unchanged as legacy 6.0.0 compatibility copies (no manifest; the runtime recognises the bundle as 6.0.0 by its digest). The 6.4.0 set comes from CN iOS metadata and is used by TW, KR and CN. The 6.4.0-r2 set is generated from the same CN iOS 6.4.0 DummyDll with `--suite-master-keys --field-additions` (see [Source Of Truth](#source-of-truth)). Against the 2026-12-18 TW/KR/CN payloads it writes every file 6.4.0 writes byte for byte except two: `billingShopItemRandomBoxGroups` (positional rows, now objects with `id`, `randomBoxGroupId`, `resourceBoxId`, `rate`) and `cardCostume3ds` (each row gains `isInitialObtainHair`, as in JP/EN). Moving a region to it changes those two tables' output, so it is a deliberate rollout.
 
 Runtime files live in [`Data/structures`](../Data/structures):
 
@@ -113,6 +113,34 @@ what 6.0.0 and 6.4.0 chose; changing one changes that table's restored output.
 [`tools/test_nuverse_bundles.py`](../tools/test_nuverse_bundles.py) checks that the file
 reproduces every committed bundle's master map, and that every set's manifest digests match.
 
+**Tables named by `Sekai.SuiteMaster` (`--suite-master-keys`).** The master payload decodes
+into `Sekai.SuiteMaster`, whose fields' `[Key("...")]` are the payload's table names. The rule
+above derives a key from a type's name, so it misses a table whose type is irregular
+(`BillingShopItemRandomBoxGroups` is not named `Master*`). That only matters for a positional
+type (int `[Key]`s): its rows arrive as arrays and pass through without field names. Most of
+the tables the rule misses use types keyed by name (`MasterBiilingProduct`, the compact tables,
+…); their rows arrive as objects that already carry their names, and a schema would only reorder
+the fields and rename a compact table's `__ENUM__`. With `--suite-master-keys` the generator adds
+each SuiteMaster key the rule does not yield **whose element type is positional**, with that
+type's schema; a key the rule yields keeps its type. When SuiteMaster declares a different type
+for such a key the generator prints a warning and keeps the rule's type: in CN 6.4.0 six keys
+(`adRewards`, `subGameCharacters`, …) use the `Sekai.ApiData` twin of the client's type, with the
+same fields except `MasterAreaSpiritWorldTreeReactionLottery.weight` (`int` vs the client's
+`float`). The added keys are listed in the manifest as `suiteMasterKeys`, and
+`tools/test_nuverse_bundles.py` reproduces them.
+
+**Fields newer than the DLL (`--field-additions`).** A server newer than the client the DLL
+comes from can append positions to a record; without a field for them the values are dropped
+("more array positions than its schema"). [`field_additions.json`](../tools/nuverse_schema_generator/field_additions.json)
+names such positions (record, `msgpack_key`, name, type and a `source` saying where the name comes
+from, usually the same table in a CP region, whose payload is keyed by name). The generator
+appends them to the record and lists them in the manifest as `fieldAdditions`; it stops when the
+DLL already declares the position or name, so drop an entry once a newer DLL has it.
+
+The service warns once per table about a master table with positional rows and no schema, and
+once per record about dropped positions. Neither flag is on by default, so the committed 6.0.0
+and 6.4.0 sets regenerate byte for byte.
+
 **Nested-type refs.** A field typed by a nested class (`MasterMysekaiFixture.MasterGridSize`,
 `UserGamedata.PaidUnitPrice`, four more) has always been written as a ref to `Outer/Inner`,
 while its record is defined as `<namespace>.Inner`: the ref never resolves and those values
@@ -172,7 +200,12 @@ the account service; with a directory, a version move picks the matching set wit
 ## Updating Assets
 
 For a new client version, write a new set; never regenerate a committed set in place (its
-bytes decide the master output of every region that loads it):
+bytes decide the master output of every region that loads it). A new set from the same client
+(different generator options) is named `<game-version>-r<N>` with the same `gameVersion`; in a
+bundles directory the later name wins within that major.minor.
+
+`.gitignore` only re-includes the listed set directories: add `!Data/structures/<set>/` and
+`!Data/structures/<set>/**` for a new set, or `git add` will skip it.
 
 1. Generate `master.avsc` and `suite.avsc` from the DummyDll with StructTool into
    `Data/structures/<game-version>/`

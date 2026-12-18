@@ -603,14 +603,16 @@ fn first_time(key: String) -> bool {
     WARNED.lock().insert(key)
 }
 
-/// A Nuverse master table the schema bundle has no entry for: it passes
-/// through unrestored (flat arrays instead of objects). Counted once per key
-/// per process (it is seen for every row of a streamed table).
+/// A Nuverse master table the schema bundle has no entry for whose rows are
+/// positional (arrays): they pass through unrestored, without field names.
+/// Tables whose rows arrive as objects are not reported (they lose nothing).
+/// Counted once per key per process (it is seen for every row of a streamed
+/// table).
 pub fn nuverse_unmapped_master_key(key: &str) {
     if first_time(format!("master:{key}")) {
         counter!(names::NUVERSE_UNMAPPED_MASTER_KEYS).increment(1);
         tracing::warn!(
-            "Nuverse master table {key:?} has no schema in the bundle; it is kept unrestored"
+            "Nuverse master table {key:?} has positional rows and no schema in the bundle; they pass through without field names"
         );
     }
 }

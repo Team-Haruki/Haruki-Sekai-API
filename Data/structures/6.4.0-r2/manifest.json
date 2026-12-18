@@ -1,0 +1,56 @@
+{
+  "gameVersion": "6.4.0",
+  "sourceRegion": "cn",
+  "provenance": "CN iOS 6.4.0 DummyDll, positional SuiteMaster keys and field additions, generated 2026-12-18",
+  "sha256": {
+    "master.avsc": "9976f93c102f17204763cb764d70b20679bbfee81aa271fece3bcc7d55fdeceb",
+    "suite.avsc": "0f58a0fb86eac890ed99417d34ec4948aa08644a9dc7873fa58408232d6471aa",
+    "nuverse_schema_bundle.json": "ede2b98826f6d2afdf35ace110953e5c53445df7145c4679f810755547631b0b"
+  },
+  "resolveNestedRefs": false,
+  "masterKeyCollisions": {
+    "adReward": "Sekai.ApiData.MasterAdReward",
+    "adRewards": "Sekai.ApiData.MasterAdReward",
+    "areaSpiritWorldTree": "Sekai.ApiData.MasterAreaSpiritWorldTree",
+    "areaSpiritWorldTrees": "Sekai.ApiData.MasterAreaSpiritWorldTree",
+    "areaSpiritWorldTreeReactionLottery": "Sekai.ApiData.MasterAreaSpiritWorldTreeReactionLottery",
+    "areaSpiritWorldTreeReactionLotteries": "Sekai.ApiData.MasterAreaSpiritWorldTreeReactionLottery",
+    "billingShopTabParents": "Sekai.ApiData.MasterBillingShopTabParent",
+    "cardExtra": "Sekai.ApiData.MasterCardExtra",
+    "cardExtras": "Sekai.ApiData.MasterCardExtra",
+    "eventMissionSelectableReward": "Sekai.ApiData.MasterEventMissionSelectableReward",
+    "eventMissionSelectableRewards": "Sekai.ApiData.MasterEventMissionSelectableReward",
+    "materialAutoExchangeMusicVocals": "Sekai.ApiData.MasterMaterialAutoExchangeMusicVocal",
+    "mysekaiSiteHarvestUnavailableSpot": "Sekai.ApiData.MasterMysekaiSiteHarvestUnavailableSpot",
+    "mysekaiSiteHarvestUnavailableSpots": "Sekai.ApiData.MasterMysekaiSiteHarvestUnavailableSpot",
+    "subGameCharacter": "Sekai.ApiData.MasterSubGameCharacter",
+    "subGameCharacters": "Sekai.ApiData.MasterSubGameCharacter",
+    "virtualShopItemFirstPurchaseBonus": "Sekai.ApiData.MasterVirtualShopItemFirstPurchaseBonus",
+    "virtualShopItemFirstPurchaseBonuses": "Sekai.ApiData.MasterVirtualShopItemFirstPurchaseBonus",
+    "cardParameters": "Sekai.MasterCardParameter",
+    "costume3d": "Sekai.MasterCostume3D",
+    "costume3ds": "Sekai.MasterCostume3D",
+    "virtualItems": "Sekai.MasterVirtualItem"
+  },
+  "unresolvedRefs": [
+    "Sekai.ApiData.MasterMysekaiFixture/MasterGridSize",
+    "Sekai.UserBoostItemRequest/Cost",
+    "Sekai.UserCardMasterLessonResponse/UserMasterLessonReward",
+    "Sekai.UserGamedata/PaidUnitPrice",
+    "Sekai.UserStoryRecommendResponse/UserStoryRecommend",
+    "Sekai.UserVirtualLiveChannelResponse/ChannelResponse"
+  ],
+  "suiteMasterKeys": {
+    "billingShopItemRandomBoxGroups": "Sekai.BillingShopItemRandomBoxGroups"
+  },
+  "fieldAdditions": {
+    "Sekai.MasterCardCostume3D": [
+      {
+        "msgpack_key": 2,
+        "name": "isInitialObtainHair",
+        "type": "boolean",
+        "source": "TW/KR/CN cardCostume3ds rows carry a third value (one per row, 2026-12-18 payloads); JP/EN cardCostume3ds name it isInitialObtainHair (boolean). The CN iOS 6.4.0 DLL declares positions 0-1 only."
+      }
+    ]
+  }
+}

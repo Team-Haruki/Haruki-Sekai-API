@@ -173,7 +173,9 @@ impl NuverseSchemaStore {
         match self.master.get(key).and_then(|name| self.schema(name)) {
             Some(schema) => restore_json(schema, row, &self.registry),
             None => {
-                crate::telemetry::nuverse_unmapped_master_key(key);
+                if row.is_array() {
+                    crate::telemetry::nuverse_unmapped_master_key(key);
+                }
                 Ok(row)
             }
         }
@@ -187,7 +189,9 @@ impl NuverseSchemaStore {
         match self.master.get(key).and_then(|name| self.schema(name)) {
             Some(schema) => restore_master_value(schema, value, &self.registry),
             None => {
-                crate::telemetry::nuverse_unmapped_master_key(key);
+                if has_positional_rows(&value) {
+                    crate::telemetry::nuverse_unmapped_master_key(key);
+                }
                 Ok(value)
             }
         }
@@ -306,6 +310,17 @@ fn compact_master_rows(data: &JsonMap<String, JsonValue>) -> impl Iterator<Item 
             .collect::<JsonMap<_, _>>();
         JsonValue::Object(row)
     })
+}
+
+/// Whether an unmapped master table loses anything: rows that arrive as
+/// arrays (positional, int-keyed types) need a schema to get their field
+/// names. Rows that arrive as objects (types keyed by name, compact tables)
+/// already carry them and pass through as they are.
+fn has_positional_rows(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Array(rows) => rows.iter().any(JsonValue::is_array),
+        _ => false,
+    }
 }
 
 fn restore_master_value(
@@ -942,6 +957,30 @@ mod tests {
             1,
             "once per key"
         );
+
+        // Rows keyed by name, a compact (column) table and an empty table
+        // lose nothing without a schema: they pass through and are not counted.
+        let named = json!({"id": 1, "title": "x"});
+        assert_eq!(
+            store
+                .restore_master_row("metricsProbeNamedTable", named.clone())
+                .unwrap(),
+            named
+        );
+        let compact = json!({"__ENUM__": {}, "id": [1, 2]});
+        assert_eq!(
+            store
+                .restore_master_whole("metricsProbeCompactTable", compact.clone())
+                .unwrap(),
+            compact
+        );
+        store
+            .restore_master_whole("metricsProbeNamedRows", json!([{"id": 1}]))
+            .unwrap();
+        store
+            .restore_master_whole("metricsProbeEmptyTable", json!([]))
+            .unwrap();
+        assert_eq!(capture.counter(names::NUVERSE_UNMAPPED_MASTER_KEYS, &[]), 1);
     }
 
     #[test]
