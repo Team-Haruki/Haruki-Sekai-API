@@ -138,12 +138,14 @@ fn the_committed_structures_directory_is_a_bundles_directory() {
         .into_iter()
         .map(|e| e.dir_name)
         .collect();
-    assert_eq!(names, ["6.0.0", "6.4.0"]);
-    for (version, set) in [
-        ("6.4.0.9", "6.4.0"),
-        ("6.0.0.48", "6.0.0"),
-        ("6.3.0.1", "6.0.0"),
-        ("6.5.0.1", "6.4.0"),
+    assert_eq!(names, ["6.0.0", "6.4.0", "6.4.0-r2"]);
+    // 6.4.0-r2 (SuiteMaster keys) shares 6.4.0's gameVersion and source region,
+    // so the later directory name wins within 6.4.
+    for (version, set, game_version) in [
+        ("6.4.0.9", "6.4.0-r2", "6.4.0"),
+        ("6.0.0.48", "6.0.0", "6.0.0"),
+        ("6.3.0.1", "6.0.0", "6.0.0"),
+        ("6.5.0.1", "6.4.0-r2", "6.4.0"),
     ] {
         let schema = RegionSchema::open_dir(ServerRegion::Kr, dir.clone(), Some(version)).unwrap();
         assert_eq!(
@@ -151,7 +153,7 @@ fn the_committed_structures_directory_is_a_bundles_directory() {
             dir.join(set).join(BUNDLE_FILE),
             "{version}"
         );
-        assert_eq!(schema.game_version().as_deref(), Some(set));
+        assert_eq!(schema.game_version().as_deref(), Some(game_version));
         assert!(schema.is_versioned());
     }
 }

@@ -7,7 +7,8 @@ using Mono.Cecil;
 //
 //   dotnet run -- <DummyDll dir> <output> --game-version <x.y.z> --source-region <cn|tw|kr>
 //       --decisions <master_key_decisions.json> [--provenance <text>]
-//       [--resolve-nested-refs] [--allow-undecided-collisions]
+//       [--resolve-nested-refs] [--allow-undecided-collisions] [--suite-master-keys]
+//       [--field-additions <field_additions.json>]
 //
 // <output> is a bundle set directory (Data/structures/<game-version>/), or a path ending in
 // .json for the bundle file itself; manifest.json is written next to the bundle.
@@ -59,9 +60,110 @@ foreach (var root in roots)
     generator.Include(root);
 }
 
+// --suite-master-keys: Sekai.SuiteMaster is the object the client decodes the master
+// payload into, and its fields' [Key("...")] are the payload's table names. A table the
+// type-name rule below cannot name (an irregular type name, a type not named Master*) is
+// added from it with its element type, but only when that type is positional (int
+// [Key]s): its rows arrive as arrays and pass through unrestored without a schema. A type
+// keyed by name arrives as objects that already carry their field names; a schema would
+// only reorder them (and rename a compact table's __ENUM__), so it stays unmapped. Keys
+// the rule yields keep their type, so every table an older set restores restores the
+// same way.
+var suiteKeys = new List<(string Key, TypeDefinition Type)>();
+if (options.SuiteMasterKeys)
+{
+    if (!allTypes.TryGetValue("Sekai.SuiteMaster", out var suiteMaster))
+    {
+        Console.Error.WriteLine("Sekai.SuiteMaster (a MessagePackObject) not found in Assembly-CSharp.dll");
+        return 1;
+    }
+    foreach (var field in suiteMaster.Fields.Where(f => !f.IsStatic))
+    {
+        var key = SchemaGenerator.MessagePackKey(field.CustomAttributes).StringKey;
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            continue;
+        }
+        var elementType = field.FieldType is ArrayType array ? array.ElementType : field.FieldType;
+        if (!allTypes.TryGetValue(elementType.FullName, out var element))
+        {
+            Console.Error.WriteLine(
+                $"warning: SuiteMaster.{key}: {elementType.FullName} is not a Sekai MessagePackObject; left unmapped");
+            continue;
+        }
+        if (!SchemaGenerator.MessagePackFields(element).Any(f =>
+                SchemaGenerator.MessagePackKey(f.CustomAttributes).IntKey != null))
+        {
+            Console.Error.WriteLine($"SuiteMaster.{key}: {element.FullName} is keyed by name; its rows carry their field names (left unmapped)");
+            continue;
+        }
+        suiteKeys.Add((key, element));
+        generator.Include(element);
+    }
+}
+
 var schemas = generator.Schemas
     .OrderBy(node => QualifiedName(node), StringComparer.Ordinal)
     .ToArray();
+
+// --field-additions: positional fields the DLL does not declare yet but the payload carries
+// (a newer server than the client the DLL came from). Each entry names the record, the
+// position, the field name and type, and where the name comes from (for example the same
+// table in a CP region, whose payload is keyed by name). Without one the extra value is
+// dropped at restore time ("more array positions than its schema").
+string[] AvroPrimitives = ["boolean", "int", "long", "float", "double", "string", "bytes"];
+var fieldAdditions = new JsonObject();
+if (options.FieldAdditions != null)
+{
+    if (!File.Exists(options.FieldAdditions))
+    {
+        Console.Error.WriteLine($"Field additions file not found: {options.FieldAdditions}");
+        return 1;
+    }
+    var additions = JsonNode.Parse(File.ReadAllText(options.FieldAdditions))!["additions"]!.AsObject();
+    foreach (var (record, list) in additions)
+    {
+        var schema = schemas.Select(n => n.AsObject()).FirstOrDefault(n => QualifiedName(n) == record);
+        if (schema == null)
+        {
+            Console.Error.WriteLine($"Field addition for {record}: no such record in the bundle");
+            return 1;
+        }
+        var fields = schema["fields"]!.AsArray();
+        foreach (var addition in list!.AsArray())
+        {
+            var position = addition!["msgpack_key"]!.GetValue<int>();
+            var name = addition["name"]!.GetValue<string>();
+            var type = addition["type"];
+            if (position < 0)
+            {
+                Console.Error.WriteLine($"Field addition {record}.{name}: msgpack_key {position} is not a position (>= 0)");
+                return 1;
+            }
+            if (type?.GetValueKind() != JsonValueKind.String
+                || !AvroPrimitives.Contains(type.GetValue<string>()))
+            {
+                Console.Error.WriteLine($"Field addition {record}.{name}: type must be one of {string.Join(", ", AvroPrimitives)}");
+                return 1;
+            }
+            if (fields.Any(f => f?["msgpack_key"]?.GetValueKind() == JsonValueKind.Number
+                    && f["msgpack_key"]!.GetValue<int>() == position)
+                || fields.Any(f => f?["name"]?.GetValue<string>() == name))
+            {
+                // The DLL declares it now: the addition is obsolete.
+                Console.Error.WriteLine($"Field addition {record}[{position}] {name}: already declared by the DLL; drop it from the file");
+                return 1;
+            }
+            fields.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["type"] = type.DeepClone(),
+                ["msgpack_key"] = position,
+            });
+        }
+        fieldAdditions[record] = list.DeepClone();
+    }
+}
 
 // Every key a master type yields, with every type that yields it, in the order the keys
 // first appear (roots in ordinal full-name order): the bundle's master map order.
@@ -98,6 +200,26 @@ foreach (var (key, types) in candidates)
     }
     master[key] = chosen;
     collisions[key] = chosen;
+}
+var suiteAdded = new JsonObject();
+foreach (var (key, type) in suiteKeys)
+{
+    var name = names.RefName(type);
+    if (candidates.Any(c => c.Key == key))
+    {
+        // The rule names this key (possibly through a decision): keep its type.
+        var kept = master[key]?.GetValue<string>();
+        if (kept != null && kept != name)
+        {
+            Console.Error.WriteLine($"warning: master key {key} keeps {kept}; SuiteMaster declares {name}");
+        }
+        continue;
+    }
+    if (!suiteAdded.ContainsKey(key))
+    {
+        master[key] = name;
+        suiteAdded[key] = name;
+    }
 }
 foreach (var unused in decisions.Unused())
 {
@@ -220,13 +342,23 @@ var manifest = new JsonObject
     ["masterKeyCollisions"] = collisions,
     ["unresolvedRefs"] = new JsonArray(unresolved.Select(n => (JsonNode)JsonValue.Create(n)!).ToArray())
 };
+if (options.SuiteMasterKeys)
+{
+    // The master keys taken from Sekai.SuiteMaster (in its field order), with their types.
+    manifest["suiteMasterKeys"] = suiteAdded.DeepClone();
+}
+if (options.FieldAdditions != null)
+{
+    manifest["fieldAdditions"] = fieldAdditions;
+}
 var manifestPath = Path.Combine(setDir, "manifest.json");
 File.WriteAllText(manifestPath, manifest.ToJsonString(JsonOptions()) + Environment.NewLine);
 
 Console.WriteLine($"Wrote {bundlePath}");
 Console.WriteLine($"Wrote {manifestPath} (sha256 of {digests.Count} file(s); copy master.avsc/suite.avsc in first, or rerun after)");
 Console.WriteLine($"Schemas: {schemas.Length}");
-Console.WriteLine($"Master mappings: {master.Count} ({collisions.Count} collision(s) decided)");
+Console.WriteLine($"Master mappings: {master.Count} ({collisions.Count} collision(s) decided"
+    + (options.SuiteMasterKeys ? $", {suiteAdded.Count} from SuiteMaster)" : ")"));
 Console.WriteLine($"API mappings: {api.Count}");
 Console.WriteLine($"Unresolved refs: {unresolved.Count}");
 return 0;
@@ -573,7 +705,7 @@ sealed class SchemaGenerator
         }
     }
 
-    private static IEnumerable<FieldDefinition> MessagePackFields(TypeDefinition type)
+    internal static IEnumerable<FieldDefinition> MessagePackFields(TypeDefinition type)
     {
         return type.Fields
             .Where(f => !f.IsStatic)
@@ -605,7 +737,7 @@ sealed class SchemaGenerator
         return attributes.Any(a => a.AttributeType.FullName == fullName);
     }
 
-    private static MsgpackKey MessagePackKey(IEnumerable<CustomAttribute> attributes)
+    internal static MsgpackKey MessagePackKey(IEnumerable<CustomAttribute> attributes)
     {
         var attr = attributes.FirstOrDefault(a => a.AttributeType.FullName == "MessagePack.KeyAttribute");
         if (attr == null || attr.ConstructorArguments.Count == 0)
@@ -727,7 +859,8 @@ sealed class Options
     public const string Usage =
         "usage: nuverse_schema_generator <DummyDll dir> <output dir | bundle .json> "
         + "--game-version <x.y.z> --source-region <cn|tw|kr> --decisions <master_key_decisions.json> "
-        + "[--provenance <text>] [--resolve-nested-refs] [--allow-undecided-collisions]";
+        + "[--provenance <text>] [--resolve-nested-refs] [--allow-undecided-collisions] [--suite-master-keys] "
+        + "[--field-additions <field_additions.json>]";
 
     public string DummyDll { get; private init; } = "";
     public string BundlePath { get; private init; } = "";
@@ -737,6 +870,8 @@ sealed class Options
     public string Provenance { get; private init; } = "";
     public bool ResolveNestedRefs { get; private init; }
     public bool AllowUndecidedCollisions { get; private init; }
+    public bool SuiteMasterKeys { get; private init; }
+    public string? FieldAdditions { get; private init; }
 
     public static Options? Parse(string[] args)
     {
@@ -747,14 +882,15 @@ sealed class Options
         {
             switch (args[i])
             {
-                case "--game-version" or "--source-region" or "--decisions" or "--provenance":
-                    if (i + 1 >= args.Length)
+                case "--game-version" or "--source-region" or "--decisions" or "--provenance" or "--field-additions":
+                    // A missing value (the next option, or nothing) is a usage error.
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
                     {
                         return null;
                     }
                     values[args[i]] = args[++i];
                     break;
-                case "--resolve-nested-refs" or "--allow-undecided-collisions":
+                case "--resolve-nested-refs" or "--allow-undecided-collisions" or "--suite-master-keys":
                     flags.Add(args[i]);
                     break;
                 default:
@@ -773,10 +909,21 @@ sealed class Options
         {
             return null;
         }
+        // The runtime selects a set by the major.minor of its gameVersion.
+        if (!System.Text.RegularExpressions.Regex.IsMatch(gameVersion, @"^\d+\.\d+(\.\d+)*$")
+            || sourceRegion is not ("cn" or "tw" or "kr"))
+        {
+            return null;
+        }
         var output = positional[1];
         var bundlePath = output.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
             ? output
             : Path.Combine(output, "nuverse_schema_bundle.json");
+        // The manifest is written next to the bundle under this name.
+        if (Path.GetFileName(bundlePath).Equals("manifest.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
         return new Options
         {
             DummyDll = positional[0],
@@ -787,6 +934,8 @@ sealed class Options
             Provenance = values.GetValueOrDefault("--provenance", $"{sourceRegion} {gameVersion} DummyDll"),
             ResolveNestedRefs = flags.Contains("--resolve-nested-refs"),
             AllowUndecidedCollisions = flags.Contains("--allow-undecided-collisions"),
+            SuiteMasterKeys = flags.Contains("--suite-master-keys"),
+            FieldAdditions = values.GetValueOrDefault("--field-additions"),
         };
     }
 }

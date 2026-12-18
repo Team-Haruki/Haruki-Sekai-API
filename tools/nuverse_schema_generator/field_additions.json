@@ -1,0 +1,12 @@
+{
+  "additions": {
+    "Sekai.MasterCardCostume3D": [
+      {
+        "msgpack_key": 2,
+        "name": "isInitialObtainHair",
+        "type": "boolean",
+        "source": "TW/KR/CN cardCostume3ds rows carry a third value (one per row, 2026-12-18 payloads); JP/EN cardCostume3ds name it isInitialObtainHair (boolean). The CN iOS 6.4.0 DLL declares positions 0-1 only."
+      }
+    ]
+  }
+}

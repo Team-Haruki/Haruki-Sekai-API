@@ -20,7 +20,12 @@ HARUKI_MASTER_FIXTURES_DIR=/secure/master-fixtures \
   cargo test --release --lib updater::master::fixture_tests -- --ignored --nocapture
 ```
 
-`--release` is optional but a Nuverse payload decodes much faster. The test
+`--release` is optional but a Nuverse payload decodes much faster.
+Set `HARUKI_MASTER_FIXTURES_KEEP=<dir>` (a directory of its own, never the fixtures
+directory: each `<dir>/<case>` is wiped first) to keep each decoded directory at
+`<dir>/<case>/master` instead of deleting it, for example to diff the output of
+two schema bundles (copy a case, point its `schema_bundle` at the other set,
+and compare the two kept directories). The test
 prints one summary line per case and fails with every difference it found
 (missing or extra files, the first differing byte of each file with context,
 `contentHash`).

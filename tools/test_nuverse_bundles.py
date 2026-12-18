@@ -4,7 +4,10 @@
   runtime selects by) and its sha256 entries match the files
 - tools/nuverse_schema_generator/master_key_decisions.json reproduces every committed
   bundle's master map: the master keys each master type yields (the generator's
-  MasterKeys, ported below) with collisions decided by the file, and nothing else
+  MasterKeys, ported below) with collisions decided by the file, then the keys a set
+  generated with --suite-master-keys took from Sekai.SuiteMaster (listed in its
+  manifest), and nothing else
+- a set's fieldAdditions (--field-additions) are in their records, each with a source
 - the refs a committed bundle cannot resolve are only nested-type refs (Outer/Inner)
 
 Stdlib only; run with `python3 -m unittest discover -s tools -p "test_*.py"`.
@@ -12,6 +15,7 @@ Stdlib only; run with `python3 -m unittest discover -s tools -p "test_*.py"`.
 
 import hashlib
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -211,7 +215,8 @@ class CommittedBundleSetsTest(unittest.TestCase):
             manifest = load(path / "manifest.json")
             version = manifest["gameVersion"]
             self.assertRegex(version, r"^\d+\.\d+(\.\d+)*$", path)
-            self.assertEqual(path.name, version, "a set's directory is named after its gameVersion")
+            # A set is named after its gameVersion; a later set from the same client adds -r<N>.
+            self.assertRegex(path.name, rf"^{re.escape(version)}(-r\d+)?$", path)
             self.assertIn("nuverse_schema_bundle.json", manifest["sha256"], path)
             for name, digest in manifest["sha256"].items():
                 actual = hashlib.sha256((path / name).read_bytes()).hexdigest()
@@ -224,11 +229,40 @@ class CommittedBundleSetsTest(unittest.TestCase):
             bundle = load(path / "nuverse_schema_bundle.json")
             master, problems, used_here = rebuild_master(bundle, decisions)
             self.assertEqual(problems, [], path.name)
+            suite = load(path / "manifest.json").get("suiteMasterKeys", {})
+            for key, name in suite.items():
+                self.assertNotIn(key, master, f"{path.name}: SuiteMaster key {key} shadows a type-name key")
+                master[key] = name
             self.assertEqual(master, bundle["master"], path.name)
             # The generator writes keys in first-appearance order; so do these.
             self.assertEqual(list(master), list(bundle["master"]), path.name)
             used |= used_here
         self.assertEqual(sorted(used), sorted(decisions), "every decision is for a real collision")
+
+    def test_suite_master_keys_name_defined_schemas(self):
+        for path in bundle_sets():
+            suite = load(path / "manifest.json").get("suiteMasterKeys", {})
+            if not suite:
+                continue
+            bundle = load(path / "nuverse_schema_bundle.json")
+            defined = {f"{s.get('namespace', '')}.{s['name']}" for s in bundle["schemas"]}
+            for key, name in suite.items():
+                self.assertIn(name, defined, f"{path.name}: {key}")
+                self.assertEqual(bundle["master"][key], name, f"{path.name}: {key}")
+
+    def test_field_additions_are_in_their_records(self):
+        for path in bundle_sets():
+            additions = load(path / "manifest.json").get("fieldAdditions", {})
+            if not additions:
+                continue
+            bundle = load(path / "nuverse_schema_bundle.json")
+            records = {f"{s.get('namespace', '')}.{s['name']}": s for s in bundle["schemas"]}
+            for record, fields in additions.items():
+                self.assertIn(record, records, f"{path.name}: {record}")
+                have = {(f.get("msgpack_key"), f["name"]) for f in records[record]["fields"]}
+                for field in fields:
+                    self.assertIn((field["msgpack_key"], field["name"]), have, f"{path.name}: {record}")
+                    self.assertTrue(field.get("source"), f"{path.name}: {record}.{field['name']} needs a source")
 
     def test_decisions_are_well_formed(self):
         for key, decision in load(DECISIONS)["decisions"].items():
