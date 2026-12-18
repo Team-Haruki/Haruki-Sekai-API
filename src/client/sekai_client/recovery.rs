@@ -24,7 +24,7 @@ use super::SekaiClient;
 use crate::client::session::{AccountSession, ApiGuard, LoginGuard};
 use crate::client::RawTimeouts;
 use crate::error::{AppError, SekaiHttpStatus};
-use crate::telemetry::{self, ReloginTrigger};
+use crate::telemetry::{self, AccountLock, LockPurpose, ReloginTrigger};
 
 /// Attempts a call gets, recoveries included.
 const MAX_ATTEMPTS: u32 = 4;
@@ -343,6 +343,34 @@ impl SekaiClient {
         }
     }
 
+    /// The account's login lock for a recovery, the wait recorded.
+    pub(super) async fn lock_login_for_recovery<'a>(
+        &self,
+        session: &'a AccountSession,
+    ) -> LoginGuard<'a> {
+        telemetry::timed_lock(
+            self.region,
+            AccountLock::Login,
+            LockPurpose::Recovery,
+            session.lock_login(),
+        )
+        .await
+    }
+
+    /// The api lock under a recovery's login lock, the wait recorded.
+    pub(super) async fn lock_api_for_recovery<'g>(
+        &self,
+        login_guard: &'g LoginGuard<'_>,
+    ) -> ApiGuard<'g> {
+        telemetry::timed_lock(
+            self.region,
+            AccountLock::Api,
+            LockPurpose::Recovery,
+            login_guard.lock_api(),
+        )
+        .await
+    }
+
     /// The game rejected a call with `error` again right after the session
     /// recovered from it. Count it toward the login gate and give up on this
     /// request.
@@ -373,8 +401,8 @@ impl SekaiClient {
         session: &AccountSession,
         sent: &Sent,
     ) -> Result<bool, AppError> {
-        let login_guard = session.lock_login().await;
-        let api = login_guard.lock_api().await;
+        let login_guard = self.lock_login_for_recovery(session).await;
+        let api = self.lock_api_for_recovery(&login_guard).await;
         if session.get_session_token() != sent.token {
             return Ok(false);
         }
@@ -425,9 +453,9 @@ impl SekaiClient {
         session: &AccountSession,
         sent: &Sent,
     ) -> Result<bool, AppError> {
-        let login_guard = session.lock_login().await;
+        let login_guard = self.lock_login_for_recovery(session).await;
         let login = {
-            let api = login_guard.lock_api().await;
+            let api = self.lock_api_for_recovery(&login_guard).await;
             if self.data_version_header() != sent.data_version
                 || session.get_session_token() != sent.token
             {
@@ -481,7 +509,7 @@ impl SekaiClient {
         // The fetch spends the session's one-time token like any call, so it
         // takes the account's api lock (callers hold only the login lock).
         // It updates the headers itself.
-        let api = login_guard.lock_api().await;
+        let api = self.lock_api_for_recovery(login_guard).await;
         self.read_versions_after_relogin(&api).await;
     }
 
@@ -525,7 +553,7 @@ impl SekaiClient {
         self.refresh_version().await?;
         telemetry::relogin(self.region, ReloginTrigger::Upgrade);
         let login = {
-            let api = login_guard.lock_api().await;
+            let api = self.lock_api_for_recovery(login_guard).await;
             self.login_locked(&api, LoginCause::Relogin).await
         };
         match login {

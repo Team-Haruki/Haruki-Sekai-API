@@ -11,7 +11,7 @@ use crate::client::egress::{
 };
 use crate::client::session::{AccountSession, ApiGuard};
 use crate::error::AppError;
-use crate::telemetry;
+use crate::telemetry::{self, AccountLock, LockPurpose, LoginPurpose};
 
 use super::{LoginResponse, SekaiClient};
 
@@ -39,7 +39,14 @@ impl SekaiClient {
         let mut found = None;
         let mut refused = false;
         for (index, route) in evaluation.standbys() {
-            let probe = self.login_via(api, route, Some(EGRESS_PROBE_TIMEOUT)).await;
+            let probe = self
+                .login_via(
+                    api,
+                    route,
+                    Some(EGRESS_PROBE_TIMEOUT),
+                    LoginPurpose::EgressProbe,
+                )
+                .await;
             telemetry::egress_probe(self.region, &route.name, "standby", probe.is_ok());
             match probe {
                 Ok(login) => {
@@ -96,8 +103,21 @@ impl SekaiClient {
         if evaluation.standbys().is_empty() {
             return;
         }
-        let login_guard = session.lock_login().await;
-        let api = login_guard.lock_api().await;
+        let purpose = LockPurpose::Failover;
+        let login_guard = telemetry::timed_lock(
+            self.region,
+            AccountLock::Login,
+            purpose,
+            session.lock_login(),
+        )
+        .await;
+        let api = telemetry::timed_lock(
+            self.region,
+            AccountLock::Api,
+            purpose,
+            login_guard.lock_api(),
+        )
+        .await;
         if let Err(evaluation) = self.probe_standbys(&api, evaluation, error).await {
             evaluation.rest();
         }
@@ -158,10 +178,28 @@ impl SekaiClient {
         // The probe rotates the session token, so keep serving calls off this
         // account until it is done. Lock order is login, then api, everywhere
         // both are held.
-        let login_guard = session.lock_login().await;
-        let api = login_guard.lock_api().await;
+        let purpose = LockPurpose::Failback;
+        let login_guard = telemetry::timed_lock(
+            self.region,
+            AccountLock::Login,
+            purpose,
+            session.lock_login(),
+        )
+        .await;
+        let api = telemetry::timed_lock(
+            self.region,
+            AccountLock::Api,
+            purpose,
+            login_guard.lock_api(),
+        )
+        .await;
         let probe = self
-            .login_via(&api, &primary, Some(EGRESS_PROBE_TIMEOUT))
+            .login_via(
+                &api,
+                &primary,
+                Some(EGRESS_PROBE_TIMEOUT),
+                LoginPurpose::EgressProbe,
+            )
             .await;
         telemetry::egress_probe(self.region, &primary.name, "failback", probe.is_ok());
         match probe {

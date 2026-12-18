@@ -31,6 +31,9 @@ pub struct AccountSession {
     /// Egress epoch the session last logged in on. A token is only used on
     /// the route it was minted on.
     login_epoch: Arc<AtomicU64>,
+    /// Set when the pending login is owed to an egress switch
+    /// ([`Self::invalidate_for_switch`]) rather than a first use.
+    switched: Arc<AtomicBool>,
 }
 
 impl AccountSession {
@@ -59,6 +62,7 @@ impl AccountSession {
             image_lock: Arc::new(tokio::sync::Mutex::new(())),
             needs_login: Arc::new(AtomicBool::new(false)),
             login_epoch: Arc::new(AtomicU64::new(0)),
+            switched: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -69,8 +73,33 @@ impl AccountSession {
 
     /// Drop the token and require a login before the next call.
     pub fn invalidate(&self) {
+        self.switched.store(false, Ordering::Release);
         self.set_session_token(None);
         self.needs_login.store(true, Ordering::Release);
+    }
+
+    /// [`Self::invalidate`] because the region switched egress routes: the
+    /// login it requires is counted as an egress-switch relogin.
+    pub fn invalidate_for_switch(&self) {
+        self.set_session_token(None);
+        self.switched.store(true, Ordering::Release);
+        self.needs_login.store(true, Ordering::Release);
+    }
+
+    /// Why the login [`Self::needs_login_on`] asks for is owed: an egress
+    /// switch (the session was invalidated by one, or its last login was
+    /// made on a route the region has left since), else a first use.
+    pub fn pending_login_trigger(&self, epoch: u64) -> crate::telemetry::ReloginTrigger {
+        use crate::telemetry::ReloginTrigger;
+        let stale_route = self.login_epoch.load(Ordering::Acquire) != epoch;
+        if !self.needs_login() && stale_route {
+            return ReloginTrigger::EgressSwitch;
+        }
+        if self.switched.load(Ordering::Acquire) {
+            ReloginTrigger::EgressSwitch
+        } else {
+            ReloginTrigger::FirstUse
+        }
     }
 
     pub fn needs_login(&self) -> bool {
@@ -87,6 +116,7 @@ impl AccountSession {
     /// Record a successful login made on `epoch`'s route.
     pub fn mark_logged_in(&self, epoch: u64) {
         self.login_epoch.store(epoch, Ordering::Release);
+        self.switched.store(false, Ordering::Release);
         self.needs_login.store(false, Ordering::Release);
     }
 
@@ -298,6 +328,32 @@ mod tests {
         assert!(!session.needs_login());
         assert!(!session.needs_login_on(3));
         assert!(session.needs_login_on(4), "logged in on another route");
+
+        // Why the pending login is owed.
+        use crate::telemetry::ReloginTrigger;
+        assert_eq!(
+            session.pending_login_trigger(4),
+            ReloginTrigger::EgressSwitch,
+            "a login made on a route the region left"
+        );
+        session.invalidate_for_switch();
+        assert!(session.needs_login_on(3));
+        assert_eq!(session.get_session_token(), None);
+        assert_eq!(
+            session.pending_login_trigger(3),
+            ReloginTrigger::EgressSwitch
+        );
+        session.mark_logged_in(3);
+        session.invalidate();
+        assert_eq!(session.pending_login_trigger(3), ReloginTrigger::FirstUse);
+        session.invalidate_for_switch();
+        session.invalidate();
+        assert_eq!(
+            session.pending_login_trigger(3),
+            ReloginTrigger::FirstUse,
+            "a later invalidation for another reason wins"
+        );
+        session.mark_logged_in(3);
 
         let dumped = session.dump_account().unwrap();
         let restored: serde_json::Value = rmp_serde::from_slice(&dumped).unwrap();
