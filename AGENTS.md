@@ -318,8 +318,12 @@ docs/
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
   deprecations.md          – Deprecated features (in-sync ingest, run_ingest, registry file
-                             state and fs blobs, API-node git push): why, how to migrate,
-                             release-notes draft (English and Chinese)
+                             state and fs blobs, API-node git push; removed in 8.0.0): why,
+                             how to migrate, their release notes (English and Chinese)
+  release-7.0.0.md         – The 7.0.0 release (Chinese + English): changes per area, every
+                             intentional behaviour change, upgrade guide, the test build
+                             v7.0.0-<sha> then 7.0.0, rollout order, validation, rollback,
+                             known limitations
   schema.md                – The single schema source: generator, overrides, naming rules,
                              the DDL, ENGINE_VERSION / mapping hash, Haruki-Cloud coordination
   migrations/              – DDL for ingest targets that run with `create_tables: false`:
@@ -627,7 +631,8 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   refuses with; any other error fails over at the peer as before
 - Relogins are rationed by the region's `LoginBudget` (`servers.<region>.login_rate`, on by
   default: burst 2 × accounts (at least 10), 6 per minute; `per_minute: 0` turns it off with a
-  startup warning, a negative or non-finite value fails config loading). `login_locked(api, LoginCause)`:
+  startup warning and then never refuses, whatever `burst` says, which makes it the
+  documented first-deploy switch in `docs/failover.md`; a negative or non-finite value fails config loading). `login_locked(api, LoginCause)`:
   `Relogin` (recoveries, logins before first use, the Provider first use) takes a token after
   the gate check and, with none left, fails with `SessionError` without sending or judging
   anything; `Load` (`login`: startup, reloads, witnesses) is never refused. Version checks
@@ -697,8 +702,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   Bearer`, JWT access tokens checked locally against the JWKS). `Auth::authorize` picks the
   scheme by header (simple first when both headers are sent); a token a scheme refuses is never
   tried against the other, and a header of a scheme that is off is ignored (`Missing token`)
-- Both off is open mode, on purpose (never "fix" it to fail closed), but loud: a startup banner
-  and `/health` `"auth":{"mode":"open"}`. `/health` `auth` is absent on a simple-JWT-only node
+- A config with both off is open mode, on purpose (never "fix" it to fail closed), but loud: a
+  startup banner and `/health` `"auth":{"mode":"open"}`. Open mode is explicit only
+  (`Auth::open()`, or `Auth::from_settings` on such a config): `Auth::default()` and
+  `Auth::new(None, None)` refuse everything (401 `Missing token`), so a library `AppState` with a
+  default `auth` is never open. `/health` `auth` is absent on a simple-JWT-only node
   (production): keep it that way, and never let it change `status`
 - Legacy derivation: while `auth.simple_jwt.enabled` is absent, simple JWT is on exactly when
   `database.enabled` and the signing key are set (as before the section existed). An enabled
@@ -708,11 +716,17 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `api::middleware` router tests pin them); `exp` is checked only when present and non-null. The
   users database stays fail-closed (unreachable at startup: no start; later: 500)
 - Hydra: `iss` exact, `exp` required, `aud` required when `audience` is set, scopes from `scp`
-  or `scope`. JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
-  at most once per `jwks_min_refresh_secs` (single flight); the disk cache is loaded before the
+  or `scope`. Never accept an OIDC ID token as an access token, whatever `audience` / `issuer`
+  say: a non-empty `client_id` is required, `nonce` / `at_hash` / `c_hash` refuse, a header
+  `typ` other than `JWT` / `at+jwt` refuses (the refusal quotes at most 32 chars of the
+  unverified `typ`); `allowed_client_ids` (when set) is enforced (403). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
+  at most once per `jwks_min_refresh_secs` (single flight), a window only those fetches use (the
+  startup and scheduled fetches never consume it, or a rotated key is refused until it reopens;
+  a token whose waited-for fetch failed does not fetch again, or the refusal takes two fetch
+  timeouts); the disk cache is loaded before the
   first fetch and a failed startup fetch is never fatal. Only asymmetric algorithms
 - `AppState::auth` is built in `main` (`Auth::from_settings`); `AppState::jwt_secret` is kept for
-  library users only. A test `AppState` defaults to open mode
+  library users only. Test `AppState`s ask for open mode explicitly (`Auth::open()`)
 
 ### Metrics (`telemetry.rs`, `docs/metrics.md`)
 - `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` (over
@@ -845,6 +859,12 @@ See `docs/failover.md` for the three roles and their config. Rules:
   sets, never error text: `/health` is public), the failure streak, the backoff deadline and the
   last published data version. `/health` lists it under `producers` and it never changes
   `status`; the same facts are metrics (`docs/metrics.md`)
+- Game maintenance is not a producer failure: a `VersionSource::check` that returns
+  `AppError::UnderMaintenance` (the sources leave it unlogged) ends the check as
+  `MasterRunResult::Maintenance` — no failure count, the streak neither grows nor resets, the
+  last error and the per-version backoff are untouched — and the producer logs only the
+  transitions into and out of it. A version-check login that gets it counts as `maintenance`
+  in `haruki_sekai_version_probe_logins_total` (debug log, not a warning)
 - Downloaded payloads are decoded table by table with rows streamed (`master_stream.rs`),
   so the producer's peak memory is bounded by one row rather than the whole payload.
   Keep new master consumers on that path — never `unpack_ordered` a whole master.
@@ -979,7 +999,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
 
 ### Deprecations (`config/deprecations.rs`, `docs/deprecations.md`)
 Paths no production node uses are deprecated for one major version, then removed; never delete
-one before that (external users build against the lib and run the binaries). Deprecated now: the
+one before that (external users run the binaries with these settings). The current ones are
+deprecated since 7.0.0 and removed in 8.0.0. Deprecated now: the
 in-sync ingest (`master_database.enabled`, API and registry), `run_ingest`, registry file state
 (`state_dsn` empty) and the fs blob store, git push on an API node whose region runs a master
 producer or the syncer.
@@ -1029,6 +1050,16 @@ Rules:
 
 ## Coding Standards
 
+### Compatibility
+- Guaranteed across a major version: the HTTP contracts (public `/api`, `/image`, `/health`
+  incl. `degraded`, error bodies, `x-haruki-sekai-token` semantics, `/internal` envelopes,
+  registry `/v1`), master output bytes, DB names, and config (existing YAML keeps parsing with
+  the same meaning; new keys are optional). An intentional change to any of them is listed in
+  the commit body and the release document (`docs/release-7.0.0.md` for 7.0.0)
+- Not guaranteed: the Rust library API of `haruki_sekai_api` and the `crates/` (since 7.0.0).
+  Change or remove public items as the design needs; no `#[deprecated]` shims. Deprecations
+  are for features and settings (see "Deprecations")
+
 ### Language & Framework
 - Rust 2021 edition, async with Tokio
 - Every binary sets `mimalloc` as its global allocator (musl's malloc doubles the
@@ -1074,6 +1105,11 @@ Rules:
 - The console formatter prints the fields of enclosing spans after the event's own (an
   event's `region`/`user_id` wins over a span's); a line outside any span is unchanged
   (`sekai_http::logging::tests` pins its bytes)
+- Span fields are bounded, never player ids, URIs or query strings: the API's `request`
+  span (`api::routes::request_span`) records `path` = the matched route template
+  (`MatchedPath`, `<unmatched>` for a 404); the game-call spans record `region` and
+  `endpoint` (`telemetry::endpoint_kind`), never the game path (`docs/metrics.md`,
+  "Log context")
 - Region-specific messages: prefix with `"{} message", region.as_str().to_uppercase()`
 - Log levels: `error` for unrecoverable failures, `warn` for handled failures, `info` for state changes, `debug` for diagnostics
 
@@ -1102,7 +1138,7 @@ Rules:
   what the game servers see, and say so in the commit
 - Router-level behaviour (auth, `/internal` gating) is tested through
   `create_router(state).oneshot(...)`; `test_support` has a fake Redis, a fake peer node and a
-  bare `AppState`
+  bare `AppState` (open mode, explicitly)
 - Master decoder changes: run the byte-equality harness on the private fixtures
   (`docs/master-fixtures.md`) before shipping
 - Return type: `anyhow::Result<()>` for tests with fallible operations
@@ -1328,6 +1364,7 @@ CI and releases reuse the shared workflows in
 - `CI OK` is the only required status check; it fails when any CI job fails or is cancelled.
 - Docker (inside `ci.yml`): PRs build only, and only when Docker inputs change. On `main` the image job does not wait for the tests: it runs in parallel and pushes the immutable `ghcr.io/team-haruki/haruki-sekai-api:sha-<full sha>` and `:sha-<7 chars>` as soon as the build finishes; the `Docker tags` job (template `docker-retag.yml`, after `CI OK`) then moves `:main` to that digest without rebuilding. `:main` therefore only follows commits whose `CI OK` passed and lags the `:sha-*` tags until then; deploy `:sha-<7 chars>` when the image is needed earlier.
 - `release.yml` (`Release`) runs on `v*` tags and manual dispatch. A manual dispatch is a dry run: it builds the archives and publishes nothing.
+- Test builds: a pre-release tag `v<Cargo version>-<first 7+ chars of the tagged commit>` (e.g. `v7.0.0-abc1234`) on a main commit whose `CI OK` passed publishes the same archives, re-tags that commit's `:sha-<sha>` image as `:<tag version>` only (no `:X.Y`, no `:latest`) and a GitHub pre-release that is never latest. The gate takes such a tag's version from the tag and the custom `Pre-release tag` job checks it against `Cargo.toml` (a tag equal to `v` + a Cargo version that carries its own pre-release, e.g. `-rc.1`, passes as before). Tag the formal `v<version>` on the same commit once the test build is verified: it promotes the same image ([docs/release-7.0.0.md](docs/release-7.0.0.md)).
 - Release flow: bump `version` in `Cargo.toml` in a PR → merge → wait for `CI OK` on main → push tag `v<version>` → the gate checks tag == `v` + Cargo version and waits for `CI OK` on the tagged commit → linux-x64 / macos-arm64 / windows-x64 archives are built on the tag (asset names `haruki-sekai-api-<label>.tar.gz|zip`, plus `SHA256SUMS-<tag>.txt`; each holds the five role binaries the image ships, `schema_info.json` and `Data/structures`) → the main `:sha-<sha>` image is re-tagged as `:X.Y.Z`, `:X.Y`, `:latest` without a rebuild → the GitHub Release is published with auto-generated notes, which are then rewritten to the release notes standard (see [Release notes](#release-notes)). Never rewrite the version from the tag.
 - Caches: Rust caches and the Docker registry cache (`:buildcache`) are written only from `main`; PRs and tags only read them. Release builds are cold builds on the tag.
 - Concurrency: PR runs are grouped per PR and cancel older runs; every other event gets its own group per commit, so main runs are never cancelled.
@@ -1347,7 +1384,7 @@ Release notes follow the org standard in
 [seiunx-dev/ci-templates `RELEASE_NOTES.md`](https://github.com/seiunx-dev/ci-templates/blob/main/RELEASE_NOTES.md) and are written in English.
 
 - Title every release with the tag only, for example `v6.28.2`.
-- Publish a tag as a pre-release only when it has an `-alpha`, `-beta` or `-rc` suffix; every other tag is a regular release, and every tag gets a release.
+- Publish a tag as a pre-release only when it has an `-alpha`, `-beta` or `-rc` suffix, or is a test build `v<version>-<commit>`; every other tag is a regular release, and every tag gets a release.
 - Omit empty sections, and end each item with its PR number `(#123)` (short commit SHA when there is no PR).
 - After the `Release` workflow publishes a release with auto-generated notes, rewrite them to the standard (`gh release edit <tag> --notes-file <file>`).
 - Never mention internal infrastructure (node or server names, private or tailnet IPs, internal hostnames, server paths) in release notes.

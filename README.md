@@ -43,9 +43,13 @@ URLs to the relative path before using this endpoint.
 
 `master_ingest` writes master data into one or more PostgreSQL databases, only the files that changed. It reads the registry (`ingest.registry_url`), or with `ingest.source: local` the node's own master directories (no registry needed). See [docs/master-registry-storage-and-ingest.md](docs/master-registry-storage-and-ingest.md), part B.
 
+## Upgrading to 7.0.0
+
+7.0.0 keeps the HTTP API and existing configuration files compatible; the Rust library API is not a stability promise. [docs/release-7.0.0.md](docs/release-7.0.0.md) lists every behaviour change, the upgrade steps and the test-build-then-release process (Chinese, with an English section).
+
 ## Deprecations
 
-The in-sync ingest (`master_database`), `run_ingest`, the registry's JSON-file state and `fs` blob store, and git push from an API node's master producer or syncer still work but are removed in the next major version. [docs/deprecations.md](docs/deprecations.md) explains how to migrate.
+The in-sync ingest (`master_database`), `run_ingest`, the registry's JSON-file state and `fs` blob store, and git push from an API node's master producer or syncer are deprecated since 7.0.0: they still work but are removed in 8.0.0. [docs/deprecations.md](docs/deprecations.md) explains how to migrate.
 
 ## Nuverse Schema
 

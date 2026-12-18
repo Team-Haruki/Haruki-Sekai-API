@@ -47,7 +47,8 @@ fn claims(changes: serde_json::Value) -> serde_json::Value {
 }
 
 /// A stand-in issuer serving its JWKS at `/.well-known/jwks.json` with a
-/// settable status, body and delay, counting the fetches.
+/// settable status, body and delay (the reply is taken when the request
+/// arrives), counting the fetches.
 struct FakeIssuer {
     url: String,
     reply: Arc<Mutex<(u16, String)>>,
@@ -68,9 +69,11 @@ impl FakeIssuer {
                     let (reply, delay, hits) = (reply.clone(), delay.clone(), hits.clone());
                     async move {
                         hits.fetch_add(1, Ordering::SeqCst);
+                        // The reply as of the request: a change during the
+                        // delay is for the next one.
+                        let (status, body) = reply.lock().clone();
                         let wait = *delay.lock();
                         tokio::time::sleep(wait).await;
-                        let (status, body) = reply.lock().clone();
                         (
                             StatusCode::from_u16(status).unwrap(),
                             [("content-type", "application/json")],
@@ -124,6 +127,7 @@ fn settings(jwks_url: String) -> HydraSettings {
         audience: vec![AUDIENCE.to_string()],
         required_scopes: Vec::new(),
         region_scope_template: None,
+        allowed_client_ids: Vec::new(),
         algorithms: vec![Algorithm::RS256, Algorithm::ES256],
         jwks_cache_path: None,
         jwks_refresh_interval: Duration::from_secs(3600),
@@ -323,6 +327,162 @@ async fn required_and_region_scopes() {
     );
 }
 
+/// The claims of an OpenID Connect ID token Hydra issues to `bot-client`
+/// alongside an access token: `aud` is the client id, no `client_id`, no
+/// scopes, `at_hash` / `nonce` / `auth_time` / `sid`.
+fn id_token_claims(changes: serde_json::Value) -> serde_json::Value {
+    let mut claims = serde_json::json!({
+        "iss": ISSUER,
+        "sub": "portal-user",
+        "aud": ["bot-client"],
+        "exp": now() + 600,
+        "iat": now(),
+        "auth_time": now(),
+        "rat": now(),
+        "at_hash": "q0XjzDYqoZ9Ifw8dP6bLGw",
+        "nonce": "n-0S6_WzA2Mj",
+        "sid": "3f5d1f3a-6a5b-4d7c-9a77-2a0c7d1e5f10",
+        "jti": "d3b0f1c4",
+    });
+    for (key, value) in changes.as_object().unwrap() {
+        if value.is_null() {
+            claims.as_object_mut().unwrap().remove(key);
+        } else {
+            claims[key] = value.clone();
+        }
+    }
+    claims
+}
+
+// An ID token is signed with the issuer's keys too. With the audience set
+// to a client id (or not checked) it would pass every other check, so it
+// is refused on its own shape, whatever audience and issuer are configured.
+#[tokio::test]
+async fn id_tokens_are_never_access_tokens() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let mut client_audience = settings(issuer.jwks_url());
+    client_audience.audience = vec!["bot-client".to_string()];
+    let mut no_audience = settings(issuer.jwks_url());
+    no_audience.audience = Vec::new();
+    no_audience.required_scopes = Vec::new();
+    let key = rsa_a();
+    for settings in [client_audience, no_audience] {
+        let hydra = hydra(settings).await;
+        // The access token of the same client passes.
+        let access = key.sign(&claims(serde_json::json!({"aud": ["bot-client"]})));
+        assert!(check(&hydra, &access, "jp").await.is_ok());
+        for (changes, message) in [
+            (
+                serde_json::json!({}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            (
+                serde_json::json!({"nonce": null}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            (
+                serde_json::json!({"nonce": null, "at_hash": null, "c_hash": "x"}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            // Even with the client's id copied in.
+            (
+                serde_json::json!({"client_id": "bot-client"}),
+                "Invalid token: an ID token is not an access token",
+            ),
+            // Without the hash claims: no client_id is enough.
+            (
+                serde_json::json!({"nonce": null, "at_hash": null}),
+                "Invalid token: no client_id (not an access token)",
+            ),
+        ] {
+            let token = key.sign(&id_token_claims(changes.clone()));
+            assert_eq!(
+                id(check(&hydra, &token, "jp").await),
+                refused(StatusCode::UNAUTHORIZED, message),
+                "{changes}"
+            );
+        }
+        // An access token with an empty client_id is refused as well.
+        let token = key.sign(&claims(
+            serde_json::json!({"aud": ["bot-client"], "client_id": ""}),
+        ));
+        assert_eq!(
+            id(check(&hydra, &token, "jp").await),
+            refused(
+                StatusCode::UNAUTHORIZED,
+                "Invalid token: no client_id (not an access token)"
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_header_type_must_be_an_access_token_type() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let hydra = hydra(settings(issuer.jwks_url())).await;
+    let key = rsa_a();
+    let good = claims(serde_json::json!({}));
+    for typ in [
+        None,
+        Some("JWT"),
+        Some("jwt"),
+        Some("at+jwt"),
+        Some("AT+JWT"),
+        Some("application/at+jwt"),
+    ] {
+        assert!(
+            check(&hydra, &key.sign_typed(typ, &good), "jp")
+                .await
+                .is_ok(),
+            "{typ:?}"
+        );
+    }
+    for typ in ["id_token+jwt", "logout+jwt", "JOSE", "application/jwt+x"] {
+        assert_eq!(
+            id(check(&hydra, &key.sign_typed(Some(typ), &good), "jp").await),
+            refused(
+                StatusCode::UNAUTHORIZED,
+                &format!("Invalid token: token type {typ:?} is not an access token")
+            ),
+            "{typ}"
+        );
+    }
+    // The type is unverified and its length the caller's choice: the
+    // refusal (and the log line) quote at most 32 characters of it.
+    let long = format!("x{}", "y".repeat(4096));
+    assert_eq!(
+        id(check(&hydra, &key.sign_typed(Some(&long), &good), "jp").await),
+        refused(
+            StatusCode::UNAUTHORIZED,
+            &format!(
+                "Invalid token: token type {:?}... is not an access token",
+                &long[..32]
+            )
+        )
+    );
+}
+
+#[tokio::test]
+async fn allowed_client_ids_are_enforced() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let mut allowed = settings(issuer.jwks_url());
+    allowed.allowed_client_ids = vec!["bot-client".to_string(), "cloud".to_string()];
+    let hydra = hydra(allowed).await;
+    let key = rsa_a();
+    for client in ["bot-client", "cloud"] {
+        let token = key.sign(&claims(serde_json::json!({"client_id": client})));
+        assert!(check(&hydra, &token, "jp").await.is_ok(), "{client}");
+    }
+    let other = key.sign(&claims(serde_json::json!({"client_id": "someone-else"})));
+    assert_eq!(
+        id(check(&hydra, &other, "jp").await),
+        refused(StatusCode::FORBIDDEN, "Client not allowed")
+    );
+    // Without the list any client of the issuer passes.
+    let open = self::hydra(settings(issuer.jwks_url())).await;
+    assert!(check(&open, &other, "jp").await.is_ok());
+}
+
 // --- The signing keys --------------------------------------------------------
 
 #[tokio::test]
@@ -361,20 +521,25 @@ async fn unknown_kid_fetches_are_rate_limited_and_single_flight() {
     limited.jwks_min_refresh_interval = Duration::from_secs(3600);
     let hydra = Arc::new(hydra(limited).await);
     assert_eq!(issuer.hits(), 1);
-    // A forged key id on every request must not make each one fetch. The
-    // startup fetch is within the interval, so no request fetches at all.
+    // A forged key id on every request must not make each one fetch: the
+    // first one fetches (the startup fetch does not use up the window),
+    // the others within the interval do not.
     let forged = rsa_b().sign_as("forged", &claims(serde_json::json!({})));
     for _ in 0..5 {
         assert!(check(&hydra, &forged, "jp").await.is_err());
     }
-    assert_eq!(issuer.hits(), 1);
-
-    // Past the interval, concurrent requests share one fetch.
-    let mut quick = settings(issuer.jwks_url());
-    quick.jwks_min_refresh_interval = Duration::from_millis(200);
-    let quick = Arc::new(self::hydra(quick).await);
     assert_eq!(issuer.hits(), 2);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // A scheduled fetch does not reopen the window either.
+    hydra.jwks().refresh().await.unwrap();
+    assert!(check(&hydra, &forged, "jp").await.is_err());
+    assert_eq!(issuer.hits(), 3);
+
+    // Concurrent requests share one fetch: the ones that wait for it find
+    // it done (it started after they arrived) or the window used up.
+    let mut quick = settings(issuer.jwks_url());
+    quick.jwks_min_refresh_interval = Duration::from_secs(5);
+    let quick = Arc::new(self::hydra(quick).await);
+    assert_eq!(issuer.hits(), 4);
     *issuer.delay.lock() = Duration::from_millis(200);
     let calls = (0..8).map(|_| {
         let quick = quick.clone();
@@ -384,7 +549,118 @@ async fn unknown_kid_fetches_are_rate_limited_and_single_flight() {
     for call in futures::future::join_all(calls).await {
         assert!(call.unwrap().is_err());
     }
-    assert_eq!(issuer.hits(), 3, "one fetch for eight requests");
+    assert_eq!(issuer.hits(), 5, "one fetch for eight requests");
+}
+
+// A scheduled fetch must not use up the window of the fetch an unknown key
+// id triggers: right after it, a token with a key the issuer has just
+// rotated in still fetches the set (once) and passes.
+#[tokio::test]
+async fn a_scheduled_fetch_never_delays_a_rotated_key() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let mut limited = settings(issuer.jwks_url());
+    limited.jwks_min_refresh_interval = Duration::from_secs(3600);
+    let hydra = hydra(limited).await;
+    assert_eq!(issuer.hits(), 1, "the startup fetch");
+    // The scheduled refresh at t (what `spawn_refresh` runs).
+    hydra.jwks().refresh().await.unwrap();
+    assert_eq!(issuer.hits(), 2);
+    issuer.set(200, jwks(&[rsa_a(), rsa_b()]));
+    // A token with the new key id at t + 1 s.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rotated = rsa_b().sign(&claims(serde_json::json!({})));
+    assert_eq!(
+        id(check(&hydra, &rotated, "jp").await).unwrap(),
+        "portal-user"
+    );
+    assert_eq!(issuer.hits(), 3, "one fetch for the new key id");
+    // That fetch did use up the window: a forged id now fetches nothing.
+    let forged = rsa_b().sign_as("forged", &claims(serde_json::json!({})));
+    assert!(check(&hydra, &forged, "jp").await.is_err());
+    assert_eq!(issuer.hits(), 3);
+}
+
+// A fetch already running when a token with an unknown key id arrives may
+// predate the rotation: the token waits for it, then fetches on its own.
+#[tokio::test]
+async fn a_fetch_running_before_the_token_arrived_is_not_its_own() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let hydra = Arc::new(hydra(settings(issuer.jwks_url())).await);
+    assert_eq!(issuer.hits(), 1);
+    // A scheduled fetch is running (slowly) on the old set.
+    *issuer.delay.lock() = Duration::from_millis(400);
+    let scheduled = tokio::spawn({
+        let hydra = hydra.clone();
+        async move { hydra.jwks().refresh().await }
+    });
+    while issuer.hits() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The issuer rotates while it runs; the old set is what it returns.
+    let rotated_set = jwks(&[rsa_a(), rsa_b()]);
+    let rotated = rsa_b().sign(&claims(serde_json::json!({})));
+    let check_rotated = tokio::spawn({
+        let hydra = hydra.clone();
+        async move { check(&hydra, &rotated, "jp").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    issuer.set(200, rotated_set);
+    *issuer.delay.lock() = Duration::ZERO;
+    scheduled.await.unwrap().unwrap();
+    assert_eq!(
+        id(check_rotated.await.unwrap()).unwrap(),
+        "portal-user",
+        "fetched again after the running fetch"
+    );
+    assert_eq!(issuer.hits(), 3);
+}
+
+// A token that waited for a running fetch which then failed must not start
+// a second one: with no key loaded, the 503 would otherwise take two fetch
+// timeouts. It does not use up the unknown-kid window either.
+#[tokio::test]
+async fn a_token_that_waited_for_a_failed_fetch_does_not_fetch_again() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    issuer.set(500, "down".to_string());
+    let mut limited = settings(issuer.jwks_url());
+    limited.jwks_min_refresh_interval = Duration::from_secs(3600);
+    let hydra = Arc::new(hydra(limited).await);
+    assert_eq!(issuer.hits(), 1, "the startup fetch");
+    assert!(!hydra.jwks().has_keys());
+    // A scheduled fetch is running (slowly) and will fail.
+    *issuer.delay.lock() = Duration::from_millis(400);
+    let scheduled = tokio::spawn({
+        let hydra = hydra.clone();
+        async move { hydra.jwks().refresh().await }
+    });
+    while issuer.hits() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let token = rsa_a().sign(&claims(serde_json::json!({})));
+    let waiting = tokio::spawn({
+        let hydra = hydra.clone();
+        let token = token.clone();
+        async move { check(&hydra, &token, "jp").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(scheduled.await.unwrap().is_err());
+    assert_eq!(
+        id(waiting.await.unwrap()),
+        refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Token signing keys unavailable"
+        )
+    );
+    assert_eq!(issuer.hits(), 2, "no second fetch after the failed one");
+    // The window is still open: once the issuer answers, the next token
+    // fetches and passes.
+    *issuer.delay.lock() = Duration::ZERO;
+    issuer.set(200, jwks(&[rsa_a()]));
+    assert_eq!(
+        id(check(&hydra, &token, "jp").await).unwrap(),
+        "portal-user"
+    );
+    assert_eq!(issuer.hits(), 3);
 }
 
 #[tokio::test]
@@ -664,6 +940,34 @@ async fn every_combination_of_schemes_dispatches_by_header() {
             .unwrap_err(),
         (StatusCode::UNAUTHORIZED, "Invalid token header".to_string())
     );
+}
+
+// A library user that fills `AppState::auth` with a default, or builds an
+// `Auth` with no scheme, must never get open mode by accident: only
+// `Auth::open()` (or a config with both schemes off) is open.
+#[tokio::test]
+async fn an_auth_without_a_scheme_refuses_unless_asked_to_be_open() {
+    let good_simple = simple_token(SIMPLE_KEY);
+    let missing = refused(StatusCode::UNAUTHORIZED, "Missing token");
+    for (name, auth) in [
+        ("Auth::default()", Auth::default()),
+        ("Auth::new(None, None)", Auth::new(None, None)),
+        ("Auth::deny_all()", Auth::deny_all()),
+        (
+            "Arc::<Auth>::default()",
+            Arc::try_unwrap(Arc::<Auth>::default()).ok().unwrap(),
+        ),
+    ] {
+        assert!(!auth.is_open(), "{name}");
+        assert_eq!(authorize(&auth, None, None).await, missing, "{name}");
+        assert_eq!(
+            authorize(&auth, Some(&good_simple), Some("Bearer garbage")).await,
+            missing,
+            "{name}"
+        );
+        assert_eq!(auth.health(), None, "{name}: no /health field");
+    }
+    assert!(Auth::open().is_open());
 }
 
 #[tokio::test]

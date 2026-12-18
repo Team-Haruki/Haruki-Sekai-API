@@ -180,8 +180,9 @@ pub struct HydraConfig {
     #[serde(default)]
     pub jwks_url: String,
     /// Accepted audiences: a token must name at least one of them in `aud`.
-    /// Empty: `aud` is not checked (then `required_scopes` or
-    /// `region_scope_template` must restrict the tokens).
+    /// Empty: `aud` is not checked (then `required_scopes`,
+    /// `region_scope_template` or `allowed_client_ids` must restrict the
+    /// tokens).
     #[serde(default, deserialize_with = "deserialize_one_or_many")]
     pub audience: Vec<String>,
     /// Scopes every token must carry (`scp` list or `scope` string).
@@ -193,6 +194,11 @@ pub struct HydraConfig {
     /// region.
     #[serde(default)]
     pub region_scope_template: String,
+    /// OAuth2 clients whose tokens are accepted (the token's `client_id`).
+    /// Empty: any client of the issuer (then `audience`, `required_scopes`
+    /// or `region_scope_template` must restrict the tokens).
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub allowed_client_ids: Vec<String>,
     /// Signature algorithms accepted (asymmetric only). Default RS256, ES256.
     #[serde(default = "default_hydra_algorithms")]
     pub algorithms: Vec<String>,
@@ -205,8 +211,8 @@ pub struct HydraConfig {
     #[serde(default = "default_hydra_jwks_refresh_secs")]
     pub jwks_refresh_secs: u64,
     /// Least seconds between two fetches a token with an unknown key id
-    /// triggers (key rotation); also the retry interval while no key set is
-    /// loaded.
+    /// triggers (key rotation; the scheduled fetches do not count); also the
+    /// retry interval while no key set is loaded.
     #[serde(default = "default_hydra_jwks_min_refresh_secs")]
     pub jwks_min_refresh_secs: u64,
     /// Bound of one key fetch, in seconds.
@@ -223,6 +229,7 @@ impl Default for HydraConfig {
             audience: Vec::new(),
             required_scopes: Vec::new(),
             region_scope_template: String::new(),
+            allowed_client_ids: Vec::new(),
             algorithms: default_hydra_algorithms(),
             jwks_cache_path: default_hydra_jwks_cache_path(),
             jwks_refresh_secs: default_hydra_jwks_refresh_secs(),

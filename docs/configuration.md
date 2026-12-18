@@ -181,7 +181,7 @@ Deprecated: <setting>: <what replaces it> (removed in the next major version; mi
 | `run_ingest` | always (the binary itself) |
 
 A deprecation is not a problem: it never counts toward `strict_config`, and the feature works as
-before until the next major version. `docs/deprecations.md` explains each replacement. No
+before until the next major version (8.0.0). `docs/deprecations.md` explains each replacement. No
 production node uses any of them (a test checks the configs in `src/testdata/config/`).
 
 ### Rolling out `strict_config`

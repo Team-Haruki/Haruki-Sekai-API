@@ -58,6 +58,15 @@ impl TestKey {
         encode(&header, claims, &self.encoding).unwrap()
     }
 
+    /// A token with this key's `kid` and algorithm and the header `typ`
+    /// (`None`: no `typ` at all).
+    pub fn sign_typed(&self, typ: Option<&str>, claims: &serde_json::Value) -> String {
+        let mut header = Header::new(self.alg);
+        header.kid = Some(self.kid.clone());
+        header.typ = typ.map(str::to_string);
+        encode(&header, claims, &self.encoding).unwrap()
+    }
+
     /// A token signed with this key but naming another `kid`.
     pub fn sign_as(&self, kid: &str, claims: &serde_json::Value) -> String {
         let mut header = Header::new(self.alg);

@@ -29,9 +29,10 @@ use crate::upstream::GameStreamRequest;
 /// The producer's version check.
 pub trait VersionSource: Send + Sync {
     /// Log in and report the version metadata, with the source of this
-    /// version's payloads. `None` when the check failed; the source has
-    /// logged why.
-    fn check(&self) -> BoxFuture<'_, Option<VersionCheck<'_>>>;
+    /// version's payloads. On failure the source has logged why, except
+    /// for `AppError::UnderMaintenance` (the game is down for maintenance),
+    /// which the producer reports once per maintenance, not every check.
+    fn check(&self) -> BoxFuture<'_, Result<VersionCheck<'_>, AppError>>;
 }
 
 /// What one version check found.
@@ -82,25 +83,26 @@ impl LocalAccounts {
 }
 
 impl VersionSource for LocalAccounts {
-    fn check(&self) -> BoxFuture<'_, Option<VersionCheck<'_>>> {
+    fn check(&self) -> BoxFuture<'_, Result<VersionCheck<'_>, AppError>> {
         Box::pin(async move {
             let region = self.client.region().as_str().to_uppercase();
             let Some(session) = self.client.get_session() else {
                 error!("{} No session available", region);
-                return None;
+                return Err(AppError::NoAccountError);
             };
             // The version check (`SekaiClient::probe_login`): its failures
             // never judge the serving egress route, and a 426 re-reads the
             // version file and logs in once more inside the client.
             match self.client.probe_login(&session).await {
-                Ok(login) => Some(VersionCheck {
+                Ok(login) => Ok(VersionCheck {
                     login,
                     remote_app: None,
                     payloads: Box::new(SessionSplits::new(&self.client, session)),
                 }),
+                Err(AppError::UnderMaintenance) => Err(AppError::UnderMaintenance),
                 Err(e) => {
                     error!("{} Version-check login failed: {}", region, e);
-                    None
+                    Err(e)
                 }
             }
         })
@@ -308,21 +310,24 @@ impl RemoteMasterSource {
 }
 
 impl VersionSource for RemoteMasterSource {
-    fn check(&self) -> BoxFuture<'_, Option<VersionCheck<'_>>> {
+    fn check(&self) -> BoxFuture<'_, Result<VersionCheck<'_>, AppError>> {
         Box::pin(async move {
             match self.probe().await {
-                Ok(probe) => Some(VersionCheck {
+                Ok(probe) => Ok(VersionCheck {
                     login: probe.login,
                     remote_app: Some(probe.app),
                     payloads: Box::new(self),
                 }),
+                // The account node's game login found the game under
+                // maintenance (`kind: under_maintenance`).
+                Err(AppError::UnderMaintenance) => Err(AppError::UnderMaintenance),
                 Err(e) => {
                     error!(
                         "{} Remote login probe failed: {}",
                         self.region.as_str().to_uppercase(),
                         e
                     );
-                    None
+                    Err(e)
                 }
             }
         })

@@ -651,6 +651,41 @@ async fn a_provider_first_login_refused_with_426_adopts_the_new_versions() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+// A game call's span names the region and the endpoint kind; the game path
+// (which holds the player id) is never a span field.
+#[tokio::test]
+async fn game_call_spans_carry_the_endpoint_kind_not_the_path() {
+    let (client, root) = make_client(ServerRegion::Jp, "http://127.0.0.1:1").await;
+    let capture = crate::test_support::SpanCapture::default();
+    {
+        let _guard = capture.install();
+        let result = client
+            .get_game_api("/user/{userId}/123456789/profile", None)
+            .await;
+        assert!(matches!(result, Err(AppError::NoClientAvailable)));
+        let result = client
+            .post_game_api_body("/user/{userId}/123456789/thing", &json!({}), None)
+            .await;
+        assert!(matches!(result, Err(AppError::NoClientAvailable)));
+    }
+    let spans = capture.spans();
+    let get = spans.iter().find(|s| s.name == "get_game_api").unwrap();
+    assert_eq!(get.field("region"), Some("Jp"));
+    assert_eq!(get.field("endpoint"), Some("profile"));
+    let post = spans
+        .iter()
+        .find(|s| s.name == "post_game_api_body")
+        .unwrap();
+    assert_eq!(post.field("endpoint"), Some("other"));
+    for span in &spans {
+        assert!(span.field("path").is_none(), "{span:?}");
+        for (name, value) in &span.fields {
+            assert!(!value.contains("123456789"), "{name}={value}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn public_housing_images_need_no_session_and_preserve_failures() {
     for status in [200, 404, 503] {
@@ -1965,6 +2000,49 @@ async fn version_check_logins_never_close_the_gate_or_probe_standbys() {
     assert_eq!(
         capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "ok")]),
         1
+    );
+    primary.task.abort();
+    standby.task.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// A version-check login the game answers with maintenance (503) is
+// counted as `maintenance`, not `failed`, and judges nothing: no switch, no
+// gate, no standby probe.
+#[tokio::test]
+async fn a_version_check_during_maintenance_is_counted_as_maintenance() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let primary = spawn_route(200, 200).await;
+    let standby = spawn_route(200, 200).await;
+    let (client, root) =
+        make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+    write_accounts(&root, &["10", "11"]);
+    client.reload_accounts().await.unwrap();
+
+    primary.set_login_status(503);
+    for _ in 0..4 {
+        let session = client.get_session().unwrap();
+        assert!(matches!(
+            client.probe_login(&session).await,
+            Err(AppError::UnderMaintenance)
+        ));
+    }
+    let status = client.egress.status();
+    assert_eq!(status.active, "primary");
+    assert!(!status.gated && status.switches == 0);
+    assert_eq!(standby.logins(), 0);
+    let en = ("region", "en");
+    assert_eq!(
+        capture.counter(
+            names::VERSION_PROBE_LOGINS,
+            &[en, ("result", "maintenance")]
+        ),
+        4
+    );
+    assert_eq!(
+        capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
+        0
     );
     primary.task.abort();
     standby.task.abort();

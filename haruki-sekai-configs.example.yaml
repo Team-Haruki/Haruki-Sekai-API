@@ -102,14 +102,16 @@ auth:
     required_scopes: [] # every token must carry all of these (scp list or scope string)
     # A scope per region, {region} = jp/en/tw/kr/cn; empty: a token with the
     # required scopes may call every region. At least one of audience,
-    # required_scopes and region_scope_template must be set.
+    # required_scopes, region_scope_template and allowed_client_ids must be set.
     region_scope_template: "" # e.g. "sekai:{region}"
+    allowed_client_ids: [] # accepted client_id values; empty: any client of the issuer
+    # ID tokens are always refused (a token needs client_id and no nonce/at_hash/c_hash).
     # algorithms: ["RS256", "ES256"] # asymmetric only (RS*, PS*, ES256, ES384)
     # Last fetched key set, loaded at startup: a restart while the portal is
     # down keeps accepting tokens. "" disables the disk cache.
     jwks_cache_path: "Data/auth/hydra_jwks.json"
     jwks_refresh_secs: 300 # scheduled key fetch
-    jwks_min_refresh_secs: 30 # least time between fetches an unknown key id triggers
+    jwks_min_refresh_secs: 30 # least time between fetches an unknown key id triggers (scheduled fetches do not count)
     jwks_timeout_secs: 5 # bound of one key fetch
 
 database:
@@ -117,7 +119,7 @@ database:
   dsn: "postgres://user:pass@host:port/database?sslmode=disable" # postgres://, sqlite:// or mysql://
   max_connections: 25
 
-master_database: # DEPRECATED in-sync ingest (removed in the next major version): use the master_ingest
+master_database: # DEPRECATED in-sync ingest (removed in 8.0.0): use the master_ingest
   # binary (`ingest` below; `source: local` without a registry). docs/deprecations.md#in-sync-ingest-and-run_ingest
   enabled: false # set to true to enable master data ingestion into PostgreSQL
   dsn: "postgres://haruki:sekai@localhost:5432/master_data"
@@ -393,8 +395,13 @@ servers:
     # fails at once instead of reaching the game. Startup, account-set
     # reloads and the every-minute version check are never refused.
     # burst: 0 (default) is twice the region's account count, at least 10;
-    # per_minute: 0 turns it off (logged at startup); a negative or
-    # non-finite per_minute is a config error.
+    # per_minute: 0 turns it off (logged at startup; it then never refuses
+    # a login, whatever burst says); a negative or non-finite per_minute is
+    # a config error.
+    # Recommended for the first deploy of a release that introduces the
+    # budget: write `login_rate: {per_minute: 0}` under every region, watch
+    # login rates for a week, then remove it to switch the budget on
+    # (docs/failover.md, "Login budget").
     # login_rate:
     #   burst: 0
     #   per_minute: 6

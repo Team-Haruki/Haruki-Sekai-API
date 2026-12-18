@@ -386,7 +386,7 @@ impl RegionSchema {
                 selected_for: None,
             },
         );
-        schema.publish_bundle_metric();
+        schema.publish_bundle_metric(None);
         Ok(Arc::new(schema))
     }
 
@@ -404,7 +404,7 @@ impl RegionSchema {
         if let (false, Some(key)) = (complete, key) {
             *schema.retry.lock() = Some((key, Instant::now() + RESELECT_RETRY));
         }
-        schema.publish_bundle_metric();
+        schema.publish_bundle_metric(None);
         schema.observe(key);
         Ok(Arc::new(schema))
     }
@@ -568,7 +568,7 @@ impl RegionSchema {
                 log_selected(region, dir, &next, Some(version), Some(&previous));
                 *self.selected.write() = next;
                 crate::telemetry::nuverse_schema_reload(region, "switched");
-                self.publish_bundle_metric();
+                self.publish_bundle_metric(Some(&previous));
             }
             Err(e) => {
                 *self.retry.lock() = Some((key, Instant::now() + RESELECT_RETRY));
@@ -632,12 +632,13 @@ impl RegionSchema {
         }
     }
 
-    fn publish_bundle_metric(&self) {
-        let game_version = self.game_version();
-        crate::telemetry::nuverse_schema_bundle(
-            self.region,
-            game_version.as_deref().unwrap_or("unknown"),
-        );
+    /// Publish the loaded bundle's version, and drop `replaced` (the bundle
+    /// this schema restored with before a switch) to 0.
+    fn publish_bundle_metric(&self, replaced: Option<&Selected>) {
+        let label = |version: Option<&str>| version.unwrap_or("unknown").to_string();
+        let game_version = label(self.game_version().as_deref());
+        let replaced = replaced.map(|selected| label(selected.game_version.as_deref()));
+        crate::telemetry::nuverse_schema_bundle(self.region, &game_version, replaced.as_deref());
     }
 }
 

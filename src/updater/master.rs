@@ -154,6 +154,7 @@ impl MasterUpdater {
         if let Some((step, _)) = outcome.failure {
             crate::telemetry::master_failure(self.region, step);
         }
+        self.log_maintenance_transition(outcome.result);
         let retry_at = self.backoff.lock().retry_at(std::time::Instant::now());
         let snapshot = self.status.record(&outcome, retry_at);
         crate::telemetry::master_producer_state(
@@ -161,6 +162,28 @@ impl MasterUpdater {
             snapshot.consecutive_failures,
             snapshot.backoff_until,
         );
+    }
+
+    /// Log a maintenance once when the checks start finding it and once
+    /// when they stop, not on every check in between (the version sources
+    /// leave `UnderMaintenance` to this).
+    fn log_maintenance_transition(&self, result: MasterRunResult) {
+        let region = self.region.as_str().to_uppercase();
+        match maintenance_transition(self.status.last_result(), result) {
+            Some(MaintenanceTransition::Started) => warn!(
+                "{} The game is under maintenance: version checks go on every tick without counting as failures until it ends",
+                region
+            ),
+            Some(MaintenanceTransition::Over) => {
+                info!("{} The game's maintenance is over", region)
+            }
+            Some(MaintenanceTransition::NoLongerReported) => info!(
+                "{} Version checks no longer report maintenance (result: {})",
+                region,
+                result.as_str()
+            ),
+            None => {}
+        }
     }
 
     /// One update check under the update lock.
@@ -181,8 +204,15 @@ impl MasterUpdater {
             }
         };
         let started = std::time::Instant::now();
-        let Some(check) = self.versions.check().await else {
-            return CheckOutcome::failed("version_check", None);
+        let check = match self.versions.check().await {
+            Ok(check) => check,
+            // Not a failure: no streak, no failure count and no backoff
+            // (the per-version backoff is only ever keyed by a version a
+            // check returned).
+            Err(crate::error::AppError::UnderMaintenance) => {
+                return CheckOutcome::of(MasterRunResult::Maintenance);
+            }
+            Err(_) => return CheckOutcome::failed("version_check", None),
         };
         let login_response = &check.login;
         let (need_master_update, need_asset_update, need_version_save) =
@@ -323,6 +353,35 @@ impl MasterUpdater {
 #[cfg(test)]
 #[path = "master_fixture_tests.rs"]
 mod fixture_tests;
+
+/// What a check's result says about a maintenance, given the previous
+/// check's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaintenanceTransition {
+    /// The checks start finding the game under maintenance.
+    Started,
+    /// A check got through after a maintenance: the game is back.
+    Over,
+    /// A check failed after a maintenance for some other reason, which does
+    /// not show that the game is back, only that the answer changed.
+    NoLongerReported,
+}
+
+fn maintenance_transition(
+    last_result: Option<&str>,
+    result: MasterRunResult,
+) -> Option<MaintenanceTransition> {
+    let maintenance = MasterRunResult::Maintenance;
+    let was = last_result == Some(maintenance.as_str());
+    match (was, result) {
+        (false, MasterRunResult::Maintenance) => Some(MaintenanceTransition::Started),
+        (true, MasterRunResult::Maintenance) | (false, _) => None,
+        (true, MasterRunResult::Failed) => Some(MaintenanceTransition::NoLongerReported),
+        (true, MasterRunResult::Ok | MasterRunResult::NoChange | MasterRunResult::Backoff) => {
+            Some(MaintenanceTransition::Over)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

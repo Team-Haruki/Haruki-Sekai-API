@@ -454,6 +454,33 @@ async fn a_new_major_minor_reselects_and_a_failure_keeps_the_loaded_bundle() {
 }
 
 #[tokio::test]
+async fn a_switch_drops_only_the_bundle_that_schema_replaced() {
+    let capture = testing::capture();
+    let bundle = |version: &str| {
+        capture.gauge(
+            names::NUVERSE_SCHEMA_BUNDLE,
+            &[("region", "cn"), ("game_version", version)],
+        )
+    };
+    let dir = temp_dir();
+    write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
+    write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    let api = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.0.0.48")).unwrap();
+    // Another schema of the region (the master producer's, or one in a
+    // concurrent test) opening on 6.4 leaves the first one's 6.0 reported.
+    let producer = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.4.0.1")).unwrap();
+    assert_eq!(producer.game_version().as_deref(), Some("6.4.0"));
+    assert_eq!(bundle("6.0.0"), Some(1.0));
+    assert_eq!(bundle("6.4.0"), Some(1.0));
+    // The first schema moving to 6.4 drops the 6.0 it replaced, although 6.4
+    // was already published.
+    assert_eq!(restored_field(&api.store_for(Some("6.4.0.1")).await), "b");
+    assert_eq!(bundle("6.0.0"), Some(0.0));
+    assert_eq!(bundle("6.4.0"), Some(1.0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn requests_do_not_wait_for_a_reselection_in_flight() {
     let dir = temp_dir();
     write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");

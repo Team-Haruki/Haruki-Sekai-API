@@ -47,6 +47,8 @@ pub struct HydraSettings {
     pub required_scopes: Vec<String>,
     /// Contains [`REGION_SCOPE_PLACEHOLDER`] when set.
     pub region_scope_template: Option<String>,
+    /// The accepted `client_id`s; empty: any client.
+    pub allowed_client_ids: Vec<String>,
     pub algorithms: Vec<Algorithm>,
     pub jwks_cache_path: Option<PathBuf>,
     pub jwks_refresh_interval: Duration,
@@ -188,11 +190,17 @@ impl Config {
             }
             Some(template.to_string())
         };
-        if audience.is_empty() && required_scopes.is_empty() && region_scope_template.is_none() {
+        let allowed_client_ids = trimmed(&hydra.allowed_client_ids);
+        if audience.is_empty()
+            && required_scopes.is_empty()
+            && region_scope_template.is_none()
+            && allowed_client_ids.is_empty()
+        {
             problem(
                 "auth.hydra",
-                "sets none of audience, required_scopes and region_scope_template: every \
-                 token the issuer signs, for any client, would be accepted"
+                "sets none of audience, required_scopes, region_scope_template and \
+                 allowed_client_ids: every token the issuer signs, for any client, would be \
+                 accepted"
                     .to_string(),
             );
         }
@@ -235,6 +243,7 @@ impl Config {
             audience,
             required_scopes,
             region_scope_template,
+            allowed_client_ids,
             algorithms,
             jwks_cache_path: (!cache.is_empty()).then(|| PathBuf::from(cache)),
             jwks_refresh_interval: Duration::from_secs(hydra.jwks_refresh_secs),
@@ -379,6 +388,7 @@ mod tests {
         assert_eq!(hydra.audience, ["sekai-api"]);
         assert!(hydra.required_scopes.is_empty());
         assert_eq!(hydra.region_scope_template, None);
+        assert!(hydra.allowed_client_ids.is_empty());
         assert_eq!(hydra.algorithms, [Algorithm::RS256, Algorithm::ES256]);
         assert_eq!(
             hydra.jwks_cache_path,
@@ -395,7 +405,7 @@ mod tests {
             "backend: {}\nauth:\n  hydra:\n    enabled: true\n    issuer: https://portal.example\n    \
              jwks_url: http://10.0.0.1:4444/.well-known/jwks.json\n    audience: [a, b]\n    \
              required_scopes: sekai\n    region_scope_template: 'sekai:{region}'\n    \
-             algorithms: [es256]\n    jwks_cache_path: ''\n    jwks_refresh_secs: 60\n    \
+             allowed_client_ids: [' bot ', '', cloud]\n    algorithms: [es256]\n    jwks_cache_path: ''\n    jwks_refresh_secs: 60\n    \
              jwks_min_refresh_secs: 5\n    jwks_timeout_secs: 2\n",
         )
         .auth_settings()
@@ -408,6 +418,7 @@ mod tests {
             hydra.region_scope_template.as_deref(),
             Some("sekai:{region}")
         );
+        assert_eq!(hydra.allowed_client_ids, ["bot", "cloud"]);
         assert_eq!(hydra.algorithms, [Algorithm::ES256]);
         assert_eq!(hydra.jwks_cache_path, None);
         assert_eq!(hydra.jwks_refresh_interval, Duration::from_secs(60));
@@ -441,6 +452,15 @@ mod tests {
         .auth_settings()
         .unwrap_err();
         assert_eq!(paths(problems), ["auth.hydra"]);
+        // Restricting the clients is a restriction too (a single string
+        // works as for the other lists).
+        let settings = config(
+            "backend: {}\nauth:\n  hydra:\n    enabled: true\n    issuer: https://portal.example/\n    \
+             allowed_client_ids: bot-client\n",
+        )
+        .auth_settings()
+        .unwrap();
+        assert_eq!(settings.hydra.unwrap().allowed_client_ids, ["bot-client"]);
         let problems = config(
             "backend: {}\nauth:\n  hydra:\n    enabled: true\n    issuer: https://portal.example/\n    \
              audience: a\n    algorithms: []\n",

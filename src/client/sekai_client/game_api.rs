@@ -14,7 +14,14 @@ use super::recovery::{Decoded, Raw, RecoveryDriver};
 use super::{RawTimeouts, SekaiClient};
 
 impl SekaiClient {
-    #[tracing::instrument(skip(self, params), fields(region = ?self.region))]
+    /// A decoded game GET. Its span carries the region and the endpoint
+    /// kind (`telemetry::endpoint_kind`), never the path: game paths hold
+    /// player ids. A call made for an HTTP request also logs that request's
+    /// route template (`api::routes`).
+    #[tracing::instrument(
+        skip(self, path, params),
+        fields(region = ?self.region, endpoint = telemetry::endpoint_kind(path))
+    )]
     pub async fn get_game_api(
         &self,
         path: &str,
@@ -57,7 +64,11 @@ impl SekaiClient {
         Ok((json_value, upstream_status))
     }
 
-    #[tracing::instrument(skip(self, body, params), fields(region = ?self.region))]
+    /// A decoded game POST; its span is the one of [`Self::get_game_api`].
+    #[tracing::instrument(
+        skip(self, path, body, params),
+        fields(region = ?self.region, endpoint = telemetry::endpoint_kind(path))
+    )]
     pub async fn post_game_api_body<T: serde::Serialize>(
         &self,
         path: &str,

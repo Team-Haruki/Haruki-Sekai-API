@@ -290,6 +290,7 @@ async fn hydra_tokens_are_checked_against_the_issuer_keys() {
     let token = |scope: &str| {
         let claims = serde_json::json!({
             "iss": ISSUER, "sub": "u", "aud": ["sekai-api"], "exp": now + 600, "scp": [scope],
+            "client_id": "bot-client",
         });
         format!("Bearer {}", encode(&header, &claims, &key).unwrap())
     };

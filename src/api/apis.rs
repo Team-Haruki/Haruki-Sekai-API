@@ -723,7 +723,7 @@ mod tests {
             master_db_pending: Default::default(),
             redis: Default::default(),
             jwt_secret: None,
-            auth: Default::default(),
+            auth: Arc::new(crate::auth::Auth::open()),
             coalescer: Arc::new(RequestCoalescer::default()),
         };
         (Arc::new(state), server)
@@ -812,7 +812,7 @@ mod tests {
             master_db_pending: Default::default(),
             redis: crate::db::RedisSlot::connected(redis),
             jwt_secret: None,
-            auth: Default::default(),
+            auth: Arc::new(crate::auth::Auth::open()),
             coalescer: Arc::new(RequestCoalescer::default()),
         };
         (Arc::new(state), store, requests)

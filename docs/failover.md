@@ -122,8 +122,19 @@ servers:
   `/internal/login-probe`: their schedule holds them to about one a minute per region, and
   relogin demand that takes every token as it refills must not stop the producer from
   seeing new versions). The login gate still applies to them.
-- `per_minute: 0` turns the budget off (logged at startup); a negative or non-finite value
-  is a config error.
+- `per_minute: 0` turns the budget off (logged at startup as `Login budget off`): it never
+  refuses a login, whatever `burst` says (it is not "the burst, then no refill"). A negative
+  or non-finite value is a config error.
+- **First deploy of a release that introduces the budget:** the default is on, so write
+  `login_rate: {per_minute: 0}` under every region of every node for that deploy, watch
+  `haruki_sekai_login_attempts_total` and `haruki_sekai_relogins_total` for a week (what the
+  budget would have to absorb), then remove the line (or set the rate you want) to switch it on:
+
+  ```yaml
+  servers:
+    jp:
+      login_rate: {per_minute: 0}   # first deploy only; remove after a week of observation
+  ```
 - The default allows a full relogin round of every account twice over (an egress switch, a
   data update right after a restart), then one relogin every 10 s. A loop at five logins a
   second gets its burst out and is then held to that rate. The gate is checked first: a
