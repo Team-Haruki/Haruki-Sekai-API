@@ -13,10 +13,10 @@
 //!    keyed by the dump's version)
 //! 3. [`PublishStage::Ingest`]: the in-sync DB ingest (`master_database`);
 //!    never fails the run, a failure is retried on the next trigger
-//! 4. [`PublishStage::Version`]: forward-only adoption of the owner's (or the
-//!    account node's) app identity, then the new master version through the
-//!    region's `VersionState` (`VersionEvent::Published`: file, snapshot,
-//!    request headers)
+//! 4. [`PublishStage::Version`]: the new master version through the region's
+//!    `VersionState` (`VersionEvent::Published`: file, snapshot, request
+//!    headers), with the forward-only adoption of the owner's (or the account
+//!    node's) app identity in the same write (`VersionEvent::PublishedAdopting`)
 //! 5. [`PublishStage::Git`]: stage, commit and push the master directory
 //! 6. [`PublishStage::Notify`]: webhook the region's `master_sync.notify` peers
 //!    (the producer, on new master data)
@@ -31,13 +31,14 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use super::git::GitHelper;
 use super::prune::{prune_stale_master_files_of, PrunePolicy};
-use crate::client::{VersionError, VersionEvent, VersionState};
+use crate::client::{VersionEvent, VersionState};
 use crate::config::{MasterSyncPeer, ServerRegion};
 use crate::error::AppError;
 use sekai_core::version::{AppIdentity, VersionInfo};
@@ -86,17 +87,14 @@ impl PublishStage {
     }
 }
 
-/// A peer identity adopted (forward only) before the version is published,
-/// so the version file and its snapshot carry the app identity the master
-/// was produced with.
+/// A peer identity adopted (forward only) with the version it publishes, so
+/// the version file and its snapshot carry the app identity the master was
+/// produced with (`VersionEvent::PublishedAdopting`).
 #[derive(Debug, Clone)]
 pub(crate) struct AdoptIdentity {
     pub identity: AppIdentity,
-    /// `VersionEvent::OwnerAdopt`'s source: `"owner"`, `"account node"`.
+    /// The peer, in the log: `"owner"`, `"account node"`.
     pub source: &'static str,
-    /// Adopt only into an existing version file (the syncer leaves a missing
-    /// file to the version merge, which takes the owner's identity as is).
-    pub require_file: bool,
 }
 
 /// The version a publication records.
@@ -343,8 +341,9 @@ impl PublishStep for IngestStep {
     }
 }
 
-/// The new master version through the region's `VersionState`, after the
-/// forward-only adoption of a peer's app identity.
+/// The new master version through the region's `VersionState`, with the
+/// forward-only adoption of a peer's app identity in the same write and
+/// apply: an adopted identity never goes live without its version.
 pub(crate) struct VersionStep;
 
 impl PublishStep for VersionStep {
@@ -361,52 +360,25 @@ impl PublishStep for VersionStep {
             let Some(update) = publication.version.take() else {
                 return Ok(());
             };
-            if let Some(adopt) = update.adopt {
-                adopt_identity(target, adopt).await?;
-            }
             // Serving requests need the published data/asset headers too,
             // not only a new app identity, or every call goes out with the
             // old data version and the game answers 426 until a relogin
             // supplies the new one.
-            let merged = target
-                .version_state
-                .apply(VersionEvent::Published(update.version))
-                .await?
-                .version;
+            let event = match update.adopt {
+                // The on-disk values otherwise win the merge (they belong to
+                // the app-identity push), so the peer's identity is an
+                // explicit, forward-only override.
+                Some(adopt) if adopt.identity.is_known() => VersionEvent::PublishedAdopting {
+                    version: update.version,
+                    identity: adopt.identity,
+                    source: adopt.source,
+                },
+                _ => VersionEvent::Published(update.version),
+            };
+            let merged = target.version_state.apply(event).await?.version;
             publication.published = Some(merged);
             Ok(())
         })
-    }
-}
-
-/// Record a peer's app identity before the version merge
-/// (`VersionEvent::OwnerAdopt`), so the committed snapshot carries the
-/// appVersion/appHash the master was produced with. The on-disk values
-/// otherwise win the merge (they are owned by the app-identity push), so this
-/// is an explicit override, and only forward (`version_file::adopt_decision`).
-/// A written file that was not read back is applied by the version save right
-/// after it.
-async fn adopt_identity(target: &PublishTarget, adopt: AdoptIdentity) -> Result<(), AppError> {
-    if !adopt.identity.is_known() {
-        return Ok(());
-    }
-    if adopt.require_file
-        && !tokio::fs::try_exists(&target.version_path)
-            .await
-            .unwrap_or(false)
-    {
-        return Ok(());
-    }
-    match target
-        .version_state
-        .apply(VersionEvent::OwnerAdopt {
-            identity: adopt.identity,
-            source: adopt.source,
-        })
-        .await
-    {
-        Ok(_) | Err(VersionError::Apply { .. }) => Ok(()),
-        Err(VersionError::Persist(e)) => Err(e),
     }
 }
 
@@ -451,13 +423,56 @@ impl GitPushFailure {
 
 /// Git publication of the master directory (`GitHelper`: wall-clock timeout,
 /// fetch before commit). Pushes after a published version; with `reconcile`
-/// (the syncer) also after an export change and while a push is pending (none
-/// succeeded in this process yet), so a failed push is retried at the same
-/// version and a restarted node reconciles its worktree once.
+/// (the producer and the syncer) also after an export change and while a
+/// push is pending (none succeeded in this process yet), so a failed push is
+/// retried at the same version and a restarted node reconciles its worktree
+/// once.
 pub(crate) struct GitStep {
     helper: Option<GitHelper>,
     reconcile: bool,
     state: parking_lot::Mutex<Option<GitPushState>>,
+    /// After failed pushes: how many in a row, and when a reconcile (a push
+    /// without a new version or export change) may run again.
+    backoff: parking_lot::Mutex<GitBackoff>,
+}
+
+/// The wait before the first reconcile after a failed push, doubled per
+/// failure up to [`GIT_RECONCILE_BACKOFF_MAX`]. A dead remote then costs a
+/// fetch and a push (each up to the git timeout, under the region's update
+/// or sync lock) every half hour instead of on every check.
+const GIT_RECONCILE_BACKOFF_BASE: Duration = Duration::from_secs(60);
+const GIT_RECONCILE_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Default)]
+struct GitBackoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl GitBackoff {
+    /// The wait after `failures` failed pushes in a row.
+    fn wait(failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(16);
+        GIT_RECONCILE_BACKOFF_BASE
+            .saturating_mul(1u32 << doublings)
+            .min(GIT_RECONCILE_BACKOFF_MAX)
+    }
+
+    fn record(&mut self, ok: bool, now: Instant) {
+        if ok {
+            *self = Self::default();
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            self.until = Some(now + Self::wait(self.failures));
+        }
+    }
+
+    /// The time left before the next reconcile, `None` when it may run.
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
 }
 
 impl GitStep {
@@ -469,6 +484,7 @@ impl GitStep {
     }
 
     fn record(&self, ok: bool, reason: Option<GitPushFailure>) {
+        self.backoff.lock().record(ok, Instant::now());
         *self.state.lock() = Some(GitPushState {
             ok,
             at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -528,14 +544,38 @@ impl PublishStep for GitStep {
             let Some(helper) = self.helper.clone() else {
                 return Ok(());
             };
-            let due = publication.published.is_some()
-                || (self.reconcile && (publication.exports_changed || self.pending()));
-            if !due {
+            // New content (a version, an export change) is pushed at once; a
+            // reconcile of a pending push waits out the backoff of the
+            // failures before it.
+            let news =
+                publication.published.is_some() || (self.reconcile && publication.exports_changed);
+            let reconcile = self.reconcile && self.pending();
+            if !news && !reconcile {
                 return Ok(());
+            }
+            if !news {
+                if let Some(left) = self.backoff.lock().remaining(Instant::now()) {
+                    debug!(
+                        "{} Git mirror still pending; next reconcile in {} s",
+                        target.region_upper(),
+                        left.as_secs()
+                    );
+                    return Ok(());
+                }
             }
             let data_version = match &publication.published {
                 Some(version) => version.data_version.clone(),
-                None => publication.current_data_version.clone(),
+                None => {
+                    if self.pending() {
+                        // The version is saved before pushing: after a crash
+                        // or a failed push the commit may still be local.
+                        info!(
+                            "{} Reconciling git mirror at the current version...",
+                            target.region_upper()
+                        );
+                    }
+                    publication.current_data_version.clone()
+                }
             };
             self.push(target, helper, data_version).await;
             Ok(())
@@ -627,6 +667,7 @@ impl MasterPublisher {
                 helper: config.git,
                 reconcile: config.git_reconcile,
                 state: parking_lot::Mutex::new(None),
+                backoff: parking_lot::Mutex::new(GitBackoff::default()),
             },
             notify: NotifyStep {
                 http: config.notify_http,
@@ -675,6 +716,18 @@ impl MasterPublisher {
     /// Whether git is on and no push succeeded in this process yet.
     pub(crate) fn git_push_pending(&self) -> bool {
         self.git.pending()
+    }
+
+    /// End the reconcile backoff now, as if it had run out.
+    #[cfg(test)]
+    pub(crate) fn expire_git_backoff(&self) {
+        self.git.backoff.lock().until = None;
+    }
+
+    /// Failed pushes in a row (the reconcile backoff's count).
+    #[cfg(test)]
+    pub(crate) fn git_failures(&self) -> u32 {
+        self.git.backoff.lock().failures
     }
 }
 
@@ -802,7 +855,6 @@ mod tests {
                 adopt: Some(AdoptIdentity {
                     identity: identity("6.1.0"),
                     source: "account node",
-                    require_file: false,
                 }),
                 version: version("2"),
             }),
@@ -822,7 +874,6 @@ mod tests {
                 adopt: Some(AdoptIdentity {
                     identity: identity("6.0.1"),
                     source: "owner",
-                    require_file: true,
                 }),
                 version: version("3"),
             }),
@@ -830,6 +881,64 @@ mod tests {
         };
         publisher.run(&mut publication).await.unwrap();
         assert_eq!(publication.published.unwrap().app_version, "6.1.0");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_reconcile_backoff_doubles_to_a_cap_and_resets_on_success() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(GitBackoff::wait(1), minute);
+        assert_eq!(GitBackoff::wait(2), 2 * minute);
+        assert_eq!(GitBackoff::wait(5), 16 * minute);
+        assert_eq!(GitBackoff::wait(6), 30 * minute);
+        assert_eq!(GitBackoff::wait(u32::MAX), 30 * minute);
+
+        let now = Instant::now();
+        let mut backoff = GitBackoff::default();
+        assert_eq!(backoff.remaining(now), None);
+        backoff.record(false, now);
+        backoff.record(false, now);
+        assert_eq!(backoff.failures, 2);
+        assert_eq!(backoff.remaining(now), Some(2 * minute));
+        assert_eq!(backoff.remaining(now + 2 * minute), None, "run out");
+        backoff.record(true, now);
+        assert_eq!(backoff.failures, 0);
+        assert_eq!(backoff.remaining(now), None);
+    }
+
+    /// After a failed push, a reconcile (no version, no export change) waits
+    /// out the backoff; a new version is pushed at once.
+    #[tokio::test]
+    async fn a_failed_push_backs_off_reconciles_but_not_new_versions() {
+        let root = temp_dir();
+        let git = GitHelper::new(
+            &crate::config::GitConfig {
+                enabled: true,
+                ..serde_yaml::from_str("{}").unwrap()
+            },
+            None,
+        );
+        let syncer = publisher(&root, PublishRole::Syncer, Some(git));
+        // No master directory: every push fails before git runs.
+        std::fs::remove_dir_all(root.join("master")).unwrap();
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 1);
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 1, "backing off");
+        let mut publication = Publication {
+            version: Some(VersionUpdate {
+                adopt: None,
+                version: version("2"),
+            }),
+            ..Publication::default()
+        };
+        syncer.run(&mut publication).await.unwrap();
+        assert_eq!(syncer.git_failures(), 2, "a new version is not held back");
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 2);
+        syncer.expire_git_backoff();
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 

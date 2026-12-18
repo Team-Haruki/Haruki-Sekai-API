@@ -160,11 +160,12 @@ impl MasterUpdater {
             let mut writer = MasterTableWriter::new(&master_dir, &region_upper, schema.as_deref());
             let tables = walk_master_payload(reader, &mut writer)?;
             info!(
-                "{} Decoded {} master tables from {} encrypted bytes ({} files written, {} skipped)",
+                "{} Decoded {} master tables from {} encrypted bytes ({} files written, {} unchanged, {} skipped)",
                 region_upper,
                 tables,
                 cipher_len,
                 writer.written(),
+                writer.unchanged(),
                 writer.skipped()
             );
             Ok(writer.take_produced())

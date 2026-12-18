@@ -119,10 +119,17 @@ pub(super) fn check_nuverse_versions(
 
 /// The identity of the dump a login's version produces, for the prune
 /// stage's two-dump rule (a re-dump of the same version is not a second
-/// dump): its data version and cdnVersion. `None` when the login reported
-/// neither, which keeps the rule as it was (every dump counts).
-pub(super) fn dump_version(login: &LoginResponse) -> Option<String> {
-    let data_version = login.data_version.trim();
+/// dump), as `<dataVersion>/<cdnVersion>`. A CDN master (Nuverse) is one
+/// package per cdnVersion, whatever the dataVersion, so its data part is
+/// left empty: a dataVersion that moved on alone does not make the same
+/// package a second dump. `None` when the login reported nothing that
+/// identifies the payload, which keeps the rule as it was (every dump
+/// counts).
+pub(super) fn dump_version(source: MasterSource, login: &LoginResponse) -> Option<String> {
+    let data_version = match source {
+        MasterSource::ApiSplits => login.data_version.trim(),
+        MasterSource::Cdn => "",
+    };
     (!data_version.is_empty() || login.cdn_version > 0)
         .then(|| format!("{}/{}", data_version, login.cdn_version))
 }

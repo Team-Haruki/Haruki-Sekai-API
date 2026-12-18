@@ -39,7 +39,10 @@ pub struct RegionContext {
 }
 
 impl RegionContext {
-    /// Fails when the configured API cipher is invalid.
+    /// Fails when the configured API cipher is invalid, or when
+    /// `version_state` is not the one `config` describes for `region` (another
+    /// region, version file or patch pin): every version write of the region
+    /// would go to the wrong file, or its headers to the wrong client.
     pub fn new(
         region: ServerRegion,
         config: ServerConfig,
@@ -47,6 +50,18 @@ impl RegionContext {
         schema: Option<Arc<RegionSchema>>,
         version_state: Arc<VersionState>,
     ) -> Result<Self, AppError> {
+        if !version_state.describes(region, &config) {
+            return Err(AppError::Internal(format!(
+                "{} version state is for region {} and version file {:?} (pin {}), not this \
+region's {:?} (pin {})",
+                region.as_str(),
+                version_state.region().as_str(),
+                version_state.path(),
+                version_state.pins_patch_to_zero(),
+                config.version_path,
+                config.pin_app_version_patch_to_zero
+            )));
+        }
         let cryptor = SekaiCryptor::from_hex(&config.aes_key_hex, &config.aes_iv_hex)?;
         Ok(Self {
             region,
@@ -198,6 +213,35 @@ mod tests {
         config.master_aes_iv_hex = master_iv.to_string();
         let state = Arc::new(VersionState::for_server(ServerRegion::Tw, &config));
         RegionContext::new(ServerRegion::Tw, config, Client::new(), None, state)
+    }
+
+    /// A context (and so a client) refuses a version state of another
+    /// region, version file or patch pin.
+    #[test]
+    fn the_version_state_must_be_the_regions() {
+        let mut config: ServerConfig = serde_yaml::from_str("{}").unwrap();
+        config.aes_key_hex = KEY.to_string();
+        config.aes_iv_hex = IV.to_string();
+        config.version_path = "versions/tw.json".to_string();
+        let build = |state: VersionState| {
+            RegionContext::new(
+                ServerRegion::Tw,
+                config.clone(),
+                Client::new(),
+                None,
+                Arc::new(state),
+            )
+        };
+        assert!(build(VersionState::for_server(ServerRegion::Tw, &config)).is_ok());
+        for state in [
+            VersionState::new(ServerRegion::Kr, "versions/tw.json", false),
+            VersionState::new(ServerRegion::Tw, "versions/kr.json", false),
+            VersionState::new(ServerRegion::Tw, "versions/tw.json", true),
+        ] {
+            let error = build(state).err().expect("refused");
+            assert!(matches!(error, AppError::Internal(_)), "{error}");
+            assert!(error.to_string().contains("version state"), "{error}");
+        }
     }
 
     #[test]

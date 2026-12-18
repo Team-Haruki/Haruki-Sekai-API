@@ -31,7 +31,7 @@ impl MasterUpdater {
         let produced = self.download_master_data(payloads, login).await?;
         let mut publication = Publication {
             produced: Some(produced),
-            dump: dump_version(login),
+            dump: dump_version(self.ctx.protocol().master_source(), login),
             ..Publication::default()
         };
         self.publisher
@@ -53,7 +53,6 @@ impl MasterUpdater {
                 adopt: remote_app.map(|app| AdoptIdentity {
                     identity: app.clone(),
                     source: "account node",
-                    require_file: false,
                 }),
                 version: VersionInfo {
                     app_version: current.app_version,
@@ -352,6 +351,42 @@ fn login_response() -> LoginResponse {
     }
 }
 
+/// #202: a CDN (Nuverse) dump is identified by its package (cdnVersion)
+/// alone, so a dataVersion that moved on alone does not make the same
+/// package a second dump; a CP dump keeps its data version.
+#[test]
+fn the_dump_key_identifies_the_payload() {
+    use crate::client::protocol::MasterSource;
+    let login = |data: &str, cdn: i32| LoginResponse {
+        data_version: data.to_string(),
+        cdn_version: cdn,
+        ..login_response()
+    };
+    assert_eq!(
+        dump_version(MasterSource::Cdn, &login("6.0.0.48", 159)),
+        dump_version(MasterSource::Cdn, &login("6.0.0.49", 159)),
+    );
+    assert_eq!(
+        dump_version(MasterSource::Cdn, &login("6.0.0.49", 159)).as_deref(),
+        Some("/159")
+    );
+    assert_ne!(
+        dump_version(MasterSource::Cdn, &login("6.0.0.49", 159)),
+        dump_version(MasterSource::Cdn, &login("6.0.0.49", 160)),
+    );
+    assert_eq!(dump_version(MasterSource::Cdn, &login("6.0.0.49", 0)), None);
+    // CP: unchanged format.
+    assert_eq!(
+        dump_version(MasterSource::ApiSplits, &login("6.0.0.49", 0)).as_deref(),
+        Some("6.0.0.49/0")
+    );
+    assert_ne!(
+        dump_version(MasterSource::ApiSplits, &login("6.0.0.48", 0)),
+        dump_version(MasterSource::ApiSplits, &login("6.0.0.49", 0)),
+    );
+    assert_eq!(dump_version(MasterSource::ApiSplits, &login(" ", 0)), None);
+}
+
 #[test]
 fn empty_nuverse_data_version_does_not_trigger_save() {
     assert_eq!(
@@ -464,11 +499,11 @@ async fn persisted_app_identity_follows_the_patch_pin() {
     // Unpinned (the default): the patch release is kept, also through the
     // version merge.
     assert!(persist_app_identity(false, path, &app).await.unwrap());
-    let merged = persist_version_file(ServerRegion::Cn, false, path, &version_info())
+    let merged = persist_version_file(ServerRegion::Cn, false, path, &version_info(), None)
         .await
         .unwrap();
     assert_eq!(merged.app_version, "6.4.1");
-    let merged = persist_version_file(ServerRegion::Cn, true, path, &version_info())
+    let merged = persist_version_file(ServerRegion::Cn, true, path, &version_info(), None)
         .await
         .unwrap();
     assert_eq!(merged.app_version, "6.4.0");
@@ -799,6 +834,81 @@ async fn retries_busy_409() {
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     task.abort();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Every `haruki_sekai_asset_updater_calls_total` outcome label
+/// (docs/metrics.md) is emitted for the case it names.
+#[tokio::test]
+async fn asset_updater_calls_are_counted_by_outcome() {
+    use super::asset_updater::AssetUpdaterNotifier;
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let count = |outcome: &str| {
+        capture.counter(
+            names::ASSET_UPDATER_CALLS,
+            &[("region", "jp"), ("outcome", outcome)],
+        )
+    };
+    let entry = |url: &str| AssetUpdaterInfo {
+        url: url.to_string(),
+        authorization: String::new(),
+        regions: Vec::new(),
+    };
+    let payload = |asset: &str| AssetUpdaterPayload::new(ServerRegion::Jp, asset, "hash", "");
+    let (ok, _, ok_task) = spawn_counting_server(204, "").await;
+    let (failing, _, failing_task) = spawn_counting_server(500, "").await;
+    let (disabled, _, disabled_task) =
+        spawn_counting_server(409, r#"{"error":"region `jp` is disabled"}"#).await;
+    let (busy, busy_hits, busy_task) =
+        spawn_counting_server(409, r#"{"error":"job already running"}"#).await;
+
+    let notifier = Arc::new(
+        AssetUpdaterNotifier::new(
+            ServerRegion::Jp,
+            vec![
+                entry(&ok),
+                entry(&failing),
+                entry(&disabled),
+                entry(&busy),
+                entry("http://127.0.0.1:1"),
+            ],
+            reqwest::Client::new(),
+        )
+        .with_conflict_retry_delay(Duration::ZERO),
+    );
+    tokio::time::timeout(Duration::from_secs(30), notifier.call_all(&payload("a1")))
+        .await
+        .expect("no retry waits");
+    assert_eq!(count("ok"), 1);
+    assert_eq!(count("error_status"), 1);
+    assert_eq!(count("disabled"), 1);
+    assert_eq!(count("busy_gave_up"), 1);
+    assert_eq!(count("network_error"), 1);
+    assert_eq!(
+        busy_hits.load(std::sync::atomic::Ordering::SeqCst),
+        11,
+        "the first call and ten retries"
+    );
+
+    // Background calls: one busy updater that keeps them running.
+    let background = Arc::new(AssetUpdaterNotifier::new(
+        ServerRegion::Jp,
+        vec![entry(&busy)],
+        reqwest::Client::new(),
+    ));
+    background.notify(payload("a2"));
+    assert!(background.is_running());
+    background.notify(payload("a2"));
+    assert_eq!(count("already_running"), 1);
+    assert_eq!(count("superseded"), 0);
+    background.notify(payload("a3"));
+    assert_eq!(count("superseded"), 1);
+    assert_eq!(count("already_running"), 1);
+    assert!(background.is_running());
+
+    for task in [ok_task, failing_task, disabled_task, busy_task] {
+        task.abort();
+    }
 }
 
 #[tokio::test]
@@ -1782,6 +1892,77 @@ fn nuverse_probe() -> Vec<u8> {
         app_hash: String::new(),
     })
     .unwrap()
+}
+
+/// Release §8: the producer reconciles its git mirror when the version did
+/// not change (once after a start, then while a push is pending), as the
+/// syncer does: a commit a failed push left behind is not stuck until the
+/// next version.
+#[tokio::test]
+async fn the_producer_reconciles_git_without_a_new_version() {
+    let probe = LoginProbeResponse {
+        ok: true,
+        kind: None,
+        message: None,
+        data_version: version_info().data_version,
+        asset_version: version_info().asset_version,
+        asset_hash: version_info().asset_hash,
+        cdn_version: version_info().cdn_version,
+        suite_master_split_path: Vec::new(),
+        app_version: String::new(),
+        app_hash: String::new(),
+    };
+    let (url, server) = spawn_server(Reply {
+        status: 200,
+        content_type: "application/json",
+        body: serde_json::to_vec(&probe).unwrap(),
+    })
+    .await;
+    let root = temp_dir();
+    let config = test_config(&url, &root, |_| {});
+    let region = ServerRegion::Cn;
+    let state = Arc::new(VersionState::for_server(region, &config));
+    let ctx = RegionContext::new(
+        region,
+        config,
+        SekaiClient::build_http_client(None).unwrap(),
+        None,
+        state,
+    )
+    .unwrap();
+    let git = crate::config::GitConfig {
+        enabled: true,
+        ..serde_yaml::from_str("{}").unwrap()
+    };
+    let updater = MasterUpdater::new(
+        Arc::new(ctx),
+        Box::new(remote_source(region, &url)),
+        Some(&git),
+        None,
+        Vec::new(),
+        None,
+        crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
+    );
+    let before = std::fs::read(root.join("version.json")).unwrap();
+    assert!(updater.publisher.git_push_pending());
+    updater.check_update().await;
+    assert_eq!(updater.status().snapshot().last_result, Some("no_change"));
+    assert_eq!(std::fs::read(root.join("version.json")).unwrap(), before);
+    // No master directory here, so the push fails; what matters is that it
+    // was attempted without a version, and stays pending for the next check.
+    let state = updater.publisher.git_state().expect("a push was attempted");
+    assert!(!state.ok);
+    assert!(updater.publisher.git_push_pending());
+    assert_eq!(updater.publisher.git_failures(), 1);
+    // A failed reconcile backs off: the next check does not push again
+    // until the backoff runs out.
+    updater.check_update().await;
+    assert_eq!(updater.publisher.git_failures(), 1);
+    updater.publisher.expire_git_backoff();
+    updater.check_update().await;
+    assert_eq!(updater.publisher.git_failures(), 2);
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A busy asset updater (409 "job running", retried every 60 s) no longer
