@@ -12,17 +12,20 @@
 -- columns.
 --
 -- Idempotent: creates missing tables, columns and indexes, rebuilds an index a failed
--- concurrent build left invalid, and drops the ent-named unique indexes the schema no
--- longer declares (step 4). Never drops, renames or retypes a table or a column.
+-- concurrent build left invalid, and drops the unique indexes with an ent name the schema
+-- no longer declares (step 4). Never drops, renames or retypes a table or a column.
 -- Everything is looked up in the catalog first: on an up-to-date database it changes
 -- nothing and locks no master table.
 --
 -- A psql script (\gexec, \if; psql 10 or later). Run it outside any transaction (never
 -- with -1), as (or SET ROLE to) the role that owns the master tables; it keeps its plan in
 -- temporary tables (the TEMPORARY privilege, which PUBLIC has by default). Preview first:
--- with dry_run set it prints the plan and changes nothing.
---   psql "$DSN" -X -v dry_run=1 -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql
+-- with dry_run on it prints the plan and changes nothing (dry_run is a psql boolean,
+-- default off).
+--   psql "$DSN" -X -v dry_run=on -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql
 --   psql "$DSN" -X -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql
+-- One run at a time per database: a run holds a session advisory lock and another run
+-- stops at once with an error while it is held (a dry run takes no lock).
 --
 -- Every statement is its own transaction, so no lock outlives its statement:
 --   1. CREATE TABLE IF NOT EXISTS: takes no lock on a table that exists.
@@ -34,29 +37,51 @@
 --   3. Indexes. On a table that existed before this run, CREATE INDEX CONCURRENTLY: it
 --      never blocks readers or writers, but it waits for every older transaction of the
 --      database (an ingest run included), so this step has no lock_timeout. On a table
---      step 1 created, a plain CREATE INDEX (the table is empty).
---      A new unique index on a table with rows changes master_ingest's key for it: the
---      next run rewrites that table once, every region, on that target. A unique index
---      whose key repeats in the rows is skipped with a WARNING (the key in
---      tools/schemagen/overrides.yaml does not hold for the data; the ingest keeps
---      deleting and inserting that table as before).
---   4. DROP INDEX CONCURRENTLY of every unique index on a master table that has an ent
---      name (the table's schema prefix), backs no constraint and is not generated any
---      more: a superseded key would refuse rows the current key accepts.
+--      step 1 created, a plain CREATE INDEX (the table is empty). An index another session
+--      is still building is left alone.
+--      A unique index on a table with rows, where no valid unique index on the same
+--      columns exists yet, changes master_ingest's key for it: the next run rewrites that
+--      table once, every region, on that target. A unique index whose key repeats in the
+--      rows is skipped with a WARNING (the key in tools/schemagen/overrides.yaml does not
+--      hold for the data; the ingest keeps deleting and inserting that table as before).
+--   4. DROP INDEX CONCURRENTLY of every unique index on a master table whose name is
+--      exactly the ent name of its columns, that backs no constraint and is not generated
+--      any more: a superseded key would refuse rows the current key accepts. Indexes
+--      named otherwise (by hand, a create_tables: true target's <table>_ingest_key) are
+--      never dropped.
 -- An interrupted run is safe to repeat: an index a cancelled build left invalid is dropped
 -- and built again.
 
 \set ON_ERROR_STOP on
 \set AUTOCOMMIT on
+\if :{?dry_run}
+\else
+\set dry_run off
+\endif
+-- A value that is not a boolean stops the script here (psql's \if would read it as off).
+SELECT :'dry_run'::boolean AS dry_run \gset
 SET client_min_messages = warning;
 SET lock_timeout = '5s';
+
+\if :dry_run
+\else
+-- One run at a time: an overlapping run would take another's concurrent builds for
+-- invalid leftovers. Released when the session ends (or at the end of the file).
+DO $$
+BEGIN
+    IF NOT pg_try_advisory_lock(hashtext('schemagen:master_tables.sql')) THEN
+        RAISE EXCEPTION 'master_tables.sql: another run holds this database''s lock; '
+            'wait for it to finish, then run it again';
+    END IF;
+END $$;
+\endif
 
 -- The schema this file brings the database to, in temporary tables (this session only).
 DROP TABLE IF EXISTS pg_temp.schemagen_tables, pg_temp.schemagen_columns,
     pg_temp.schemagen_indexes CASCADE;
 CREATE TEMP TABLE schemagen_tables (
     tbl text PRIMARY KEY,
-    ent_prefix text NOT NULL, -- every ent index name of the table starts with it
+    ent_schema text NOT NULL, -- the lowercased ent schema name its index names start with
     existed boolean           -- the table existed before this run
 );
 CREATE TEMP TABLE schemagen_columns (
@@ -72,144 +97,144 @@ CREATE TEMP TABLE schemagen_indexes (
     uniq boolean NOT NULL,
     cols text[] NOT NULL
 );
-INSERT INTO schemagen_tables (tbl, ent_prefix) VALUES
-    ('areaitemlevels', 'areaitemlevel_'),
-    ('areaitems', 'areaitem_'),
-    ('areas', 'area_'),
-    ('birthdayparties', 'birthdayparty_'),
-    ('birthdaypartydeliverytotalrewards', 'birthdaypartydeliverytotalrewa'),
-    ('bonds', 'bond_'),
-    ('bondshonors', 'bondshonor_'),
-    ('bondshonorwords', 'bondshonorword_'),
-    ('boostitems', 'boostitem_'),
-    ('cardcostume3ds', 'cardcostume3d_'),
-    ('cardepisodes', 'cardepisode_'),
-    ('cardmysekaicanvasbonuses', 'cardmysekaicanvasbonuse_'),
-    ('cardrarities', 'cardraritie_'),
-    ('cards', 'card_'),
-    ('cardsupplies', 'cardsupplie_'),
-    ('challengelivehighscorerewards', 'challengelivehighscorereward_'),
-    ('character2ds', 'character2d_'),
-    ('characterarchivemysekaicharactertalkgroups', 'characterarchivemysekaicharact'),
-    ('charactermissionv2areaitems', 'charactermissionv2areaitem_'),
-    ('charactermissionv2exjsons', 'charactermissionv2exjson_'),
-    ('charactermissionv2parametergroups', 'charactermissionv2parametergro'),
-    ('charactermissionv2s', 'charactermissionv2_'),
-    ('characterranks', 'characterrank_'),
-    ('cheerfulcarnivalteams', 'cheerfulcarnivalteam_'),
-    ('costume3ds', 'costume3d_'),
-    ('custommusicscoretags', 'custommusicscoretag_'),
-    ('customprofilecharactericonresources', 'customprofilecharactericonreso'),
-    ('customprofilecollectionresources', 'customprofilecollectionresourc'),
-    ('customprofileetcresources', 'customprofileetcresource_'),
-    ('customprofilegeneralbackgroundresources', 'customprofilegeneralbackground'),
-    ('customprofilematerialresources', 'customprofilematerialresource_'),
-    ('customprofilememberstandingpictureresources', 'customprofilememberstandingpic'),
-    ('customprofileplayerinforesources', 'customprofileplayerinforesourc'),
-    ('customprofileshaperesources', 'customprofileshaperesource_'),
-    ('customprofilestorybackgroundresources', 'customprofilestorybackgroundre'),
-    ('customprofiletextcolors', 'customprofiletextcolor_'),
-    ('customprofiletextfonts', 'customprofiletextfont_'),
-    ('customprofileuserinterfaceiconresources', 'customprofileuserinterfaceicon'),
-    ('eventcards', 'eventcard_'),
-    ('eventdeckbonuses', 'eventdeckbonuse_'),
-    ('eventexchangesummaries', 'eventexchangesummarie_'),
-    ('eventitems', 'eventitem_'),
-    ('eventmusics', 'eventmusic_'),
-    ('eventraritybonusrates', 'eventraritybonusrate_'),
-    ('events', 'event_'),
-    ('eventstories', 'eventstorie_'),
-    ('eventstoryunits', 'eventstoryunit_'),
-    ('gachaceilitems', 'gachaceilitem_'),
-    ('gachas', 'gacha_'),
-    ('gachatickets', 'gachaticket_'),
-    ('gamecharacters', 'gamecharacter_'),
-    ('gamecharacterunits', 'gamecharacterunit_'),
-    ('honorbackgrounds', 'honorbackground_'),
-    ('honorgroups', 'honorgroup_'),
-    ('honors', 'honor_'),
-    ('honorwords', 'honorword_'),
-    ('levels', 'level_'),
-    ('limitedtimemusics', 'limitedtimemusic_'),
-    ('masterlessons', 'masterlesson_'),
-    ('materials', 'material_'),
-    ('musicartists', 'musicartist_'),
-    ('musiccategories', 'musiccategorie_'),
-    ('musicdifficulties', 'musicdifficultie_'),
-    ('musics', 'music_'),
-    ('musictags', 'musictag_'),
-    ('musicvocals', 'musicvocal_'),
-    ('mysekaiblueprintmysekaimaterialcosts', 'mysekaiblueprintmysekaimateria'),
-    ('mysekaiblueprints', 'mysekaiblueprint_'),
-    ('mysekaiblueprintshops', 'mysekaiblueprintshop_'),
-    ('mysekaiblueprinttermmysekaimaterialcosts', 'mysekaiblueprinttermmysekaimat'),
-    ('mysekaiblueprintterms', 'mysekaiblueprintterm_'),
-    ('mysekaicharactertalkconditiongroups', 'mysekaicharactertalkconditiong'),
-    ('mysekaicharactertalkconditions', 'mysekaicharactertalkcondition_'),
-    ('mysekaicharactertalkfixturecommonmysekaifixturegroups', 'mysekaicharactertalkfixturecom'),
-    ('mysekaicharactertalkfixturecommons', 'mysekaicharactertalkfixturecom'),
-    ('mysekaicharactertalkpreactions', 'mysekaicharactertalkpreaction_'),
-    ('mysekaicharactertalks', 'mysekaicharactertalk_'),
-    ('mysekaicustomfixtures', 'mysekaicustomfixture_'),
-    ('mysekaifixturegamecharactergroupperformancebonuses', 'mysekaifixturegamecharactergro'),
-    ('mysekaifixturegamecharactergroups', 'mysekaifixturegamecharactergro'),
-    ('mysekaifixturemaingenres', 'mysekaifixturemaingenre_'),
-    ('mysekaifixtureonlydisassemblematerials', 'mysekaifixtureonlydisassemblem'),
-    ('mysekaifixtures', 'mysekaifixture_'),
-    ('mysekaifixturesubgenres', 'mysekaifixturesubgenre_'),
-    ('mysekaifixturetags', 'mysekaifixturetag_'),
-    ('mysekaigamecharacterunitgroups', 'mysekaigamecharacterunitgroup_'),
-    ('mysekaigatecharacterlotteries', 'mysekaigatecharacterlotterie_'),
-    ('mysekaigatecommonskins', 'mysekaigatecommonskin_'),
-    ('mysekaigatelevels', 'mysekaigatelevel_'),
-    ('mysekaigatematerialgroups', 'mysekaigatematerialgroup_'),
-    ('mysekaigates', 'mysekaigate_'),
-    ('mysekaigateskins', 'mysekaigateskin_'),
-    ('mysekaigateunitskins', 'mysekaigateunitskin_'),
-    ('mysekaihousingcompetitions', 'mysekaihousingcompetition_'),
-    ('mysekaiitems', 'mysekaiitem_'),
-    ('mysekaimaterialgamecharacterrelations', 'mysekaimaterialgamecharacterre'),
-    ('mysekaimaterialpossessions', 'mysekaimaterialpossession_'),
-    ('mysekaimaterials', 'mysekaimaterial_'),
-    ('mysekaimusicrecordcategories', 'mysekaimusicrecordcategorie_'),
-    ('mysekaimusicrecords', 'mysekaimusicrecord_'),
-    ('mysekaiphenomenabackgroundcolors', 'mysekaiphenomenabackgroundcolo'),
-    ('mysekaiphenomenas', 'mysekaiphenomenon_'),
-    ('mysekairankobtainedexps', 'mysekairankobtainedexp_'),
-    ('mysekairankreleases', 'mysekairankrelease_'),
-    ('mysekaishopcosts', 'mysekaishopcost_'),
-    ('mysekaishops', 'mysekaishop_'),
-    ('mysekaisitebulkharvests', 'mysekaisitebulkharvest_'),
-    ('mysekaisitebulkharvesttargetgroups', 'mysekaisitebulkharvesttargetgr'),
-    ('mysekaisitebulkharvesttargets', 'mysekaisitebulkharvesttarget_'),
-    ('mysekaisiteharvestfixtures', 'mysekaisiteharvestfixture_'),
-    ('mysekaisitelayouts', 'mysekaisitelayout_'),
-    ('mysekaisitelevels', 'mysekaisitelevel_'),
-    ('mysekaisites', 'mysekaisite_'),
-    ('mysekaitools', 'mysekaitool_'),
-    ('ngwords', 'ngword_'),
-    ('omikujis', 'omikuji_'),
-    ('outsidecharacters', 'outsidecharacter_'),
-    ('panelmissioncampaigns', 'panelmissioncampaign_'),
-    ('playerframegroups', 'playerframegroup_'),
-    ('playerframeparts', 'playerframepart_'),
-    ('playerframes', 'playerframe_'),
-    ('practicetickets', 'practiceticket_'),
-    ('resourceboxdetails', 'resourceboxdetail_'),
-    ('resourceboxes', 'resourceboxe_'),
-    ('shopitems', 'shopitem_'),
-    ('skillpracticetickets', 'skillpracticeticket_'),
-    ('skills', 'skill_'),
-    ('stamps', 'stamp_'),
-    ('unitstoryepisodegroups', 'unitstoryepisodegroup_'),
-    ('virtualitems', 'virtualitem_'),
-    ('virtuallivegroups', 'virtuallivegroup_'),
-    ('virtuallives', 'virtuallive_'),
-    ('worldbloomchapterrankingrewardranges', 'worldbloomchapterrankingreward'),
-    ('worldbloomdifferentattributebonuses', 'worldbloomdifferentattributebo'),
-    ('worldblooms', 'worldbloom_'),
-    ('worldbloomsupportdeckbonuses', 'worldbloomsupportdeckbonuse_'),
-    ('worldbloomsupportdeckuniteventlimitedbonuses', 'worldbloomsupportdeckunitevent');
+INSERT INTO schemagen_tables (tbl, ent_schema) VALUES
+    ('areaitemlevels', 'areaitemlevel'),
+    ('areaitems', 'areaitem'),
+    ('areas', 'area'),
+    ('birthdayparties', 'birthdayparty'),
+    ('birthdaypartydeliverytotalrewards', 'birthdaypartydeliverytotalreward'),
+    ('bonds', 'bond'),
+    ('bondshonors', 'bondshonor'),
+    ('bondshonorwords', 'bondshonorword'),
+    ('boostitems', 'boostitem'),
+    ('cardcostume3ds', 'cardcostume3d'),
+    ('cardepisodes', 'cardepisode'),
+    ('cardmysekaicanvasbonuses', 'cardmysekaicanvasbonuse'),
+    ('cardrarities', 'cardraritie'),
+    ('cards', 'card'),
+    ('cardsupplies', 'cardsupplie'),
+    ('challengelivehighscorerewards', 'challengelivehighscorereward'),
+    ('character2ds', 'character2d'),
+    ('characterarchivemysekaicharactertalkgroups', 'characterarchivemysekaicharactertalkgroup'),
+    ('charactermissionv2areaitems', 'charactermissionv2areaitem'),
+    ('charactermissionv2exjsons', 'charactermissionv2exjson'),
+    ('charactermissionv2parametergroups', 'charactermissionv2parametergroup'),
+    ('charactermissionv2s', 'charactermissionv2'),
+    ('characterranks', 'characterrank'),
+    ('cheerfulcarnivalteams', 'cheerfulcarnivalteam'),
+    ('costume3ds', 'costume3d'),
+    ('custommusicscoretags', 'custommusicscoretag'),
+    ('customprofilecharactericonresources', 'customprofilecharactericonresource'),
+    ('customprofilecollectionresources', 'customprofilecollectionresource'),
+    ('customprofileetcresources', 'customprofileetcresource'),
+    ('customprofilegeneralbackgroundresources', 'customprofilegeneralbackgroundresource'),
+    ('customprofilematerialresources', 'customprofilematerialresource'),
+    ('customprofilememberstandingpictureresources', 'customprofilememberstandingpictureresource'),
+    ('customprofileplayerinforesources', 'customprofileplayerinforesource'),
+    ('customprofileshaperesources', 'customprofileshaperesource'),
+    ('customprofilestorybackgroundresources', 'customprofilestorybackgroundresource'),
+    ('customprofiletextcolors', 'customprofiletextcolor'),
+    ('customprofiletextfonts', 'customprofiletextfont'),
+    ('customprofileuserinterfaceiconresources', 'customprofileuserinterfaceiconresource'),
+    ('eventcards', 'eventcard'),
+    ('eventdeckbonuses', 'eventdeckbonuse'),
+    ('eventexchangesummaries', 'eventexchangesummarie'),
+    ('eventitems', 'eventitem'),
+    ('eventmusics', 'eventmusic'),
+    ('eventraritybonusrates', 'eventraritybonusrate'),
+    ('events', 'event'),
+    ('eventstories', 'eventstorie'),
+    ('eventstoryunits', 'eventstoryunit'),
+    ('gachaceilitems', 'gachaceilitem'),
+    ('gachas', 'gacha'),
+    ('gachatickets', 'gachaticket'),
+    ('gamecharacters', 'gamecharacter'),
+    ('gamecharacterunits', 'gamecharacterunit'),
+    ('honorbackgrounds', 'honorbackground'),
+    ('honorgroups', 'honorgroup'),
+    ('honors', 'honor'),
+    ('honorwords', 'honorword'),
+    ('levels', 'level'),
+    ('limitedtimemusics', 'limitedtimemusic'),
+    ('masterlessons', 'masterlesson'),
+    ('materials', 'material'),
+    ('musicartists', 'musicartist'),
+    ('musiccategories', 'musiccategorie'),
+    ('musicdifficulties', 'musicdifficultie'),
+    ('musics', 'music'),
+    ('musictags', 'musictag'),
+    ('musicvocals', 'musicvocal'),
+    ('mysekaiblueprintmysekaimaterialcosts', 'mysekaiblueprintmysekaimaterialcost'),
+    ('mysekaiblueprints', 'mysekaiblueprint'),
+    ('mysekaiblueprintshops', 'mysekaiblueprintshop'),
+    ('mysekaiblueprinttermmysekaimaterialcosts', 'mysekaiblueprinttermmysekaimaterialcost'),
+    ('mysekaiblueprintterms', 'mysekaiblueprintterm'),
+    ('mysekaicharactertalkconditiongroups', 'mysekaicharactertalkconditiongroup'),
+    ('mysekaicharactertalkconditions', 'mysekaicharactertalkcondition'),
+    ('mysekaicharactertalkfixturecommonmysekaifixturegroups', 'mysekaicharactertalkfixturecommonmysekaifixturegroup'),
+    ('mysekaicharactertalkfixturecommons', 'mysekaicharactertalkfixturecommon'),
+    ('mysekaicharactertalkpreactions', 'mysekaicharactertalkpreaction'),
+    ('mysekaicharactertalks', 'mysekaicharactertalk'),
+    ('mysekaicustomfixtures', 'mysekaicustomfixture'),
+    ('mysekaifixturegamecharactergroupperformancebonuses', 'mysekaifixturegamecharactergroupperformancebonuse'),
+    ('mysekaifixturegamecharactergroups', 'mysekaifixturegamecharactergroup'),
+    ('mysekaifixturemaingenres', 'mysekaifixturemaingenre'),
+    ('mysekaifixtureonlydisassemblematerials', 'mysekaifixtureonlydisassemblematerial'),
+    ('mysekaifixtures', 'mysekaifixture'),
+    ('mysekaifixturesubgenres', 'mysekaifixturesubgenre'),
+    ('mysekaifixturetags', 'mysekaifixturetag'),
+    ('mysekaigamecharacterunitgroups', 'mysekaigamecharacterunitgroup'),
+    ('mysekaigatecharacterlotteries', 'mysekaigatecharacterlotterie'),
+    ('mysekaigatecommonskins', 'mysekaigatecommonskin'),
+    ('mysekaigatelevels', 'mysekaigatelevel'),
+    ('mysekaigatematerialgroups', 'mysekaigatematerialgroup'),
+    ('mysekaigates', 'mysekaigate'),
+    ('mysekaigateskins', 'mysekaigateskin'),
+    ('mysekaigateunitskins', 'mysekaigateunitskin'),
+    ('mysekaihousingcompetitions', 'mysekaihousingcompetition'),
+    ('mysekaiitems', 'mysekaiitem'),
+    ('mysekaimaterialgamecharacterrelations', 'mysekaimaterialgamecharacterrelation'),
+    ('mysekaimaterialpossessions', 'mysekaimaterialpossession'),
+    ('mysekaimaterials', 'mysekaimaterial'),
+    ('mysekaimusicrecordcategories', 'mysekaimusicrecordcategorie'),
+    ('mysekaimusicrecords', 'mysekaimusicrecord'),
+    ('mysekaiphenomenabackgroundcolors', 'mysekaiphenomenabackgroundcolor'),
+    ('mysekaiphenomenas', 'mysekaiphenomenon'),
+    ('mysekairankobtainedexps', 'mysekairankobtainedexp'),
+    ('mysekairankreleases', 'mysekairankrelease'),
+    ('mysekaishopcosts', 'mysekaishopcost'),
+    ('mysekaishops', 'mysekaishop'),
+    ('mysekaisitebulkharvests', 'mysekaisitebulkharvest'),
+    ('mysekaisitebulkharvesttargetgroups', 'mysekaisitebulkharvesttargetgroup'),
+    ('mysekaisitebulkharvesttargets', 'mysekaisitebulkharvesttarget'),
+    ('mysekaisiteharvestfixtures', 'mysekaisiteharvestfixture'),
+    ('mysekaisitelayouts', 'mysekaisitelayout'),
+    ('mysekaisitelevels', 'mysekaisitelevel'),
+    ('mysekaisites', 'mysekaisite'),
+    ('mysekaitools', 'mysekaitool'),
+    ('ngwords', 'ngword'),
+    ('omikujis', 'omikuji'),
+    ('outsidecharacters', 'outsidecharacter'),
+    ('panelmissioncampaigns', 'panelmissioncampaign'),
+    ('playerframegroups', 'playerframegroup'),
+    ('playerframeparts', 'playerframepart'),
+    ('playerframes', 'playerframe'),
+    ('practicetickets', 'practiceticket'),
+    ('resourceboxdetails', 'resourceboxdetail'),
+    ('resourceboxes', 'resourceboxe'),
+    ('shopitems', 'shopitem'),
+    ('skillpracticetickets', 'skillpracticeticket'),
+    ('skills', 'skill'),
+    ('stamps', 'stamp'),
+    ('unitstoryepisodegroups', 'unitstoryepisodegroup'),
+    ('virtualitems', 'virtualitem'),
+    ('virtuallivegroups', 'virtuallivegroup'),
+    ('virtuallives', 'virtuallive'),
+    ('worldbloomchapterrankingrewardranges', 'worldbloomchapterrankingrewardrange'),
+    ('worldbloomdifferentattributebonuses', 'worldbloomdifferentattributebonuse'),
+    ('worldblooms', 'worldbloom'),
+    ('worldbloomsupportdeckbonuses', 'worldbloomsupportdeckbonuse'),
+    ('worldbloomsupportdeckuniteventlimitedbonuses', 'worldbloomsupportdeckuniteventlimitedbonuse');
 INSERT INTO schemagen_columns VALUES
     ('areaitemlevels', 1, 'area_item_id', 'bigint'),
     ('areaitemlevels', 2, 'level', 'bigint'),
@@ -1342,6 +1367,38 @@ UPDATE schemagen_tables
     SET existed = to_regclass(format('%I.%I', current_schema(), tbl)) IS NOT NULL
     WHERE existed IS NULL;
 
+-- The name ent gives an index of these columns (tools/schemagen's ent_index_name): the
+-- schema name and the columns joined by _; over 63 bytes, its first 30 bytes, _ and the
+-- MD5 of the whole name.
+CREATE OR REPLACE FUNCTION pg_temp.schemagen_ent_name(ent_schema text, cols text[])
+RETURNS text LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN octet_length(n) <= 63 THEN n ELSE left(n, 30) || '_' || md5(n) END
+    FROM (SELECT ent_schema || '_' || array_to_string(cols, '_') AS n) AS full_name
+$$;
+
+-- An index's key columns, in order (NULL for an expression column).
+CREATE OR REPLACE FUNCTION pg_temp.schemagen_index_cols(idx oid)
+RETURNS text[] LANGUAGE sql STABLE AS $$
+    SELECT array_agg(a.attname::text ORDER BY k.ord)
+    FROM pg_index x
+    CROSS JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+    LEFT JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum
+    WHERE x.indexrelid = idx AND k.ord <= x.indnkeyatts
+$$;
+
+-- The generated names follow that rule (a guard on this file, not on the database).
+DO $$
+DECLARE
+    bad text;
+BEGIN
+    SELECT string_agg(d.name, ', ') INTO bad
+    FROM schemagen_indexes d JOIN schemagen_tables t ON t.tbl = d.tbl
+    WHERE d.name <> pg_temp.schemagen_ent_name(t.ent_schema, d.cols);
+    IF bad IS NOT NULL THEN
+        RAISE EXCEPTION 'master_tables.sql: index names do not follow the ent rule: %', bad;
+    END IF;
+END $$;
+
 -- Whether rows of a table repeat a key (NULLs never conflict in a unique index).
 CREATE OR REPLACE FUNCTION pg_temp.schemagen_has_duplicates(tbl text, cols text[])
 RETURNS boolean LANGUAGE plpgsql AS $$
@@ -1369,7 +1426,10 @@ WHERE to_regclass(format('%I.%I', current_schema(), c.tbl)) IS NOT NULL
       WHERE a.attrelid = to_regclass(format('%I.%I', current_schema(), c.tbl))
         AND a.attname = c.col AND a.attnum > 0 AND NOT a.attisdropped);
 
--- Step 3: indexes, by ent name (a valid index of that name is kept as it is).
+-- Step 3: indexes, by ent name (a valid index of that name is kept as it is, one another
+-- session is building is left alone). Its rows are checked for repeated keys only once
+-- every key column exists: before step 2 has added them the plan says so, and step 3
+-- plans again after step 2.
 CREATE TEMP VIEW schemagen_index_plan AS
 SELECT d.name, d.tbl, s.sub, s.action, s.stmt
 FROM schemagen_indexes d
@@ -1378,35 +1438,63 @@ LEFT JOIN pg_class i
     ON i.relname = d.name AND i.relnamespace = to_regnamespace(current_schema())
 LEFT JOIN pg_index x ON x.indexrelid = i.oid
 CROSS JOIN LATERAL (
-    SELECT x.indisvalid IS NOT TRUE AS needed,
-           CASE WHEN x.indisvalid IS NOT TRUE AND d.uniq AND t.existed
-                THEN pg_temp.schemagen_has_duplicates(d.tbl, d.cols) ELSE false END AS dup,
+    SELECT to_regclass(format('%I.%I', current_schema(), d.tbl)) AS rel,
+           x.indisvalid IS NOT TRUE AND NOT EXISTS (
+               SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = i.oid
+           ) AS needed,
+           EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = i.oid)
+               AS building,
            (SELECT string_agg(format('%I', c), ', ') FROM unnest(d.cols) AS c) AS cols
+) AS r
+CROSS JOIN LATERAL (
+    SELECT NOT EXISTS (
+               SELECT 1 FROM unnest(d.cols) AS c
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM pg_attribute a
+                   WHERE a.attrelid = r.rel AND a.attname = c
+                     AND a.attnum > 0 AND NOT a.attisdropped)
+           ) AS cols_exist,
+           EXISTS (
+               SELECT 1 FROM pg_index y
+               WHERE y.indrelid = r.rel AND y.indisunique AND y.indisvalid
+                 AND y.indpred IS NULL AND y.indexprs IS NULL
+                 AND (SELECT array_agg(c ORDER BY c)
+                      FROM unnest(pg_temp.schemagen_index_cols(y.indexrelid)) AS c)
+                     = (SELECT array_agg(c ORDER BY c) FROM unnest(d.cols) AS c)
+           ) AS same_key
+) AS k
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN r.needed AND d.uniq AND t.existed AND k.cols_exist
+                THEN pg_temp.schemagen_has_duplicates(d.tbl, d.cols) ELSE false END AS dup
 ) AS h
 CROSS JOIN LATERAL (VALUES
-    (1, CASE WHEN x.indisvalid IS FALSE THEN 'drop invalid index' END,
+    (0, CASE WHEN r.building THEN 'skip: another session is building it' END, NULL),
+    (1, CASE WHEN r.needed AND x.indisvalid IS FALSE THEN 'drop invalid index' END,
         format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I', current_schema(), d.name)),
-    (2, CASE WHEN h.needed AND h.dup THEN 'skip unique index: rows repeat its key' END,
+    (2, CASE WHEN r.needed AND h.dup THEN 'skip unique index: rows repeat its key' END,
         format('DO $w$BEGIN RAISE WARNING ''%%'', %L; END$w$',
             format('%s: unique index %s (%s) skipped: rows repeat its key; fix the key in '
-                   'tools/schemagen/overrides.yaml', d.tbl, d.name, h.cols))),
-    (3, CASE WHEN h.needed AND NOT h.dup THEN
-            format('create %sindex%s%s',
+                   'tools/schemagen/overrides.yaml', d.tbl, d.name, r.cols))),
+    (3, CASE WHEN r.needed AND NOT h.dup THEN
+            format('create %sindex%s%s%s',
                 CASE WHEN d.uniq THEN 'unique ' ELSE '' END,
                 CASE WHEN t.existed THEN ' concurrently' ELSE '' END,
-                CASE WHEN d.uniq AND t.existed
+                CASE WHEN t.existed AND NOT k.cols_exist
+                     THEN ' (after step 2 adds its columns)' ELSE '' END,
+                CASE WHEN d.uniq AND t.existed AND NOT k.same_key
                      THEN ' (a new ingest key: master_ingest rewrites the table once)'
                      ELSE '' END)
         END,
         format('CREATE %sINDEX %s%I ON %I.%I (%s)',
             CASE WHEN d.uniq THEN 'UNIQUE ' ELSE '' END,
             CASE WHEN t.existed THEN 'CONCURRENTLY ' ELSE '' END,
-            d.name, current_schema(), d.tbl, h.cols))
+            d.name, current_schema(), d.tbl, r.cols))
 ) AS s(sub, action, stmt)
 WHERE s.action IS NOT NULL;
 
--- Step 4: superseded unique indexes (ent-named, not generated, backing no constraint;
--- never the create_tables: true ingest's own <table>_ingest_key).
+-- Step 4: superseded unique indexes: named exactly what ent names an index of their
+-- columns, not generated, backing no constraint, not being built; never the
+-- create_tables: true ingest's <table>_ingest_key (as PostgreSQL truncates it).
 CREATE TEMP VIEW schemagen_superseded_plan AS
 SELECT t.tbl, i.relname::text AS name,
        format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I', current_schema(), i.relname) AS stmt
@@ -1414,10 +1502,14 @@ FROM schemagen_tables t
 JOIN pg_index x ON x.indrelid = to_regclass(format('%I.%I', current_schema(), t.tbl))
 JOIN pg_class i ON i.oid = x.indexrelid
 WHERE x.indisunique AND NOT x.indisprimary
-  AND left(i.relname, length(t.ent_prefix)) = t.ent_prefix
-  AND i.relname <> t.tbl || '_ingest_key'
-  AND NOT EXISTS (SELECT 1 FROM schemagen_indexes d WHERE d.name = i.relname)
-  AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = x.indexrelid);
+  AND x.indpred IS NULL AND x.indexprs IS NULL AND x.indnkeyatts = x.indnatts
+  AND i.relname::text
+      = pg_temp.schemagen_ent_name(t.ent_schema, pg_temp.schemagen_index_cols(x.indexrelid))
+  AND i.relname::text <> left(t.tbl || '_ingest_key', 63)
+  AND NOT EXISTS (SELECT 1 FROM schemagen_indexes d WHERE d.name = i.relname::text)
+  AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = x.indexrelid)
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = x.indexrelid);
 
 \echo 'master_tables.sql: what this database needs, by step (no rows: nothing)'
 SELECT step, tbl AS "table", action, object FROM (
@@ -1432,8 +1524,8 @@ SELECT step, tbl AS "table", action, object FROM (
 ) AS plan
 ORDER BY step, tbl, sub, object;
 
-\if :{?dry_run}
-\echo 'master_tables.sql: dry_run is set, nothing was changed'
+\if :dry_run
+\echo 'master_tables.sql: dry_run is on, nothing was changed'
 \quit
 \endif
 
@@ -3118,9 +3210,10 @@ SELECT stmt FROM schemagen_column_plan ORDER BY tbl, pos \gexec
 -- Steps 3 and 4: indexes. A concurrent build or drop never blocks readers or writers;
 -- it waits for older transactions instead, as long as they last.
 SET lock_timeout = 0;
-SELECT stmt FROM schemagen_index_plan ORDER BY tbl, name, sub \gexec
+SELECT stmt FROM schemagen_index_plan WHERE stmt IS NOT NULL ORDER BY tbl, name, sub \gexec
 SELECT stmt FROM schemagen_superseded_plan ORDER BY tbl, name \gexec
 
 RESET lock_timeout;
 RESET client_min_messages;
+DO $$BEGIN PERFORM pg_advisory_unlock(hashtext('schemagen:master_tables.sql')); END $$;
 \echo 'master_tables.sql: done'

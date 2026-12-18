@@ -91,11 +91,12 @@ named after a keyword (`select`, `order`) works.
 It is a psql script (`\gexec`, `\if`; psql 10 or later). It first loads the
 schema into temporary tables, looks everything up in the catalog and prints the
 plan: one row per change, by step (none on an up-to-date database, which it
-then leaves untouched without locking any master table). With `dry_run` set it
-stops there.
+then leaves untouched without locking any master table). With `dry_run` on it
+stops there. `dry_run` is a boolean (`on`/`off`, `1`/`0`, `true`/`false`; off
+when not set); any other value stops the script before it does anything.
 
 ```sh
-psql "$DSN" -X -v dry_run=1 -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql  # plan only
+psql "$DSN" -X -v dry_run=on -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql  # plan only
 psql "$DSN" -X -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql
 ```
 
@@ -115,23 +116,31 @@ no lock outlives its statement:
    of the database (an ingest run's included), so this step runs without a
    `lock_timeout`. On a table step 1 created, a plain `CREATE INDEX` (empty
    table). An index a failed or cancelled concurrent build left invalid is
-   dropped and built again. A unique index whose key repeats in the table's
-   rows is not built: a `WARNING` names it (the key in `overrides.yaml` does not
-   hold for the data) and the run goes on.
-4. `DROP INDEX CONCURRENTLY` of every unique index on a master table that has an
-   Ent name (the table's Ent prefix, `ent_index_prefix`), backs no constraint
-   and is no longer generated, e.g. the old key after `unique_keys` changed. A
-   superseded key would refuse rows the current key accepts. Other indexes (a
-   `create_tables: true` target's `<table>_ingest_key`, indexes created by
-   hand) are never dropped.
+   dropped and built again; one that another session is still building
+   (`pg_stat_progress_create_index`) is left alone. A unique index whose key
+   repeats in the table's rows is not built: a `WARNING` names it (the key in
+   `overrides.yaml` does not hold for the data) and the run goes on. The rows
+   are checked only once every key column exists: when step 2 has yet to add
+   one, the plan says `after step 2 adds its columns` and step 3 checks after
+   step 2.
+4. `DROP INDEX CONCURRENTLY` of every unique index on a master table whose name
+   is exactly the Ent name of its own columns (the same rule as the generated
+   names, MD5 shortening included; the script checks the generated names follow
+   it), that backs no constraint and is no longer generated, e.g. the old key
+   after `unique_keys` changed. A superseded key would refuse rows the current
+   key accepts. Every other index (a `create_tables: true` target's
+   `<table>_ingest_key`, indexes created by hand, whatever their prefix) is
+   never dropped.
 
-An interrupted run is safe to repeat. Run one at a time per database.
+An interrupted run is safe to repeat. One run at a time per database: a run
+takes a session advisory lock first, and a second run stops at once with an
+error while it is held (a dry run takes no lock).
 
 **A new unique index changes the ingest key.** `master_ingest` upserts a table
 on its schema key only when a valid unique index with exactly those columns
 exists, and deletes and inserts it otherwise; the key is part of the mapping
-hash. So when step 3 creates the key's index on a table that has rows (the plan
-says `a new ingest key`), the next ingest run rewrites that table once, every
+hash. So when step 3 creates the key's index on a table that has rows and no
+valid unique index on the same columns yet (the plan says `a new ingest key`), the next ingest run rewrites that table once, every
 region, on that target. That is one table's rows, not a full rewrite, but on a
 database where many keys were missing it adds up: read the plan first
 (`dry_run`) and apply it outside peak hours. The ingest ignores an index that is

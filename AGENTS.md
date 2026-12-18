@@ -328,7 +328,7 @@ docs/
                              the DDL, ENGINE_VERSION / mapping hash, Haruki-Cloud coordination
   migrations/              – DDL for ingest targets that run with `create_tables: false`:
                              master_tables.sql (generated psql script, idempotent, every
-                             table; `-v dry_run=1` prints the plan only) — apply before
+                             table; `-v dry_run=on` prints the plan only) — apply before
                              shipping a schema_info.json that adds tables or columns;
                              the dated files are the hand-written history
 Data/registry/             – Default `registry.state_dir` (runtime, git-ignored): registry
@@ -1228,7 +1228,7 @@ the current `v3.24` index.
    `ent_schemas/generated/`, `docs/migrations/master_tables.sql`) together. Every file in
    `src/models/` must define a table: one the generator cannot read fails it
 5. Rollout (docs/schema.md): apply `master_tables.sql` with psql to `create_tables: false` targets
-   (`-v dry_run=1` first: a new unique index on a table with rows rewrites that table once),
+   (`-v dry_run=on` first: a new unique index on a table with rows rewrites that table once),
    update Haruki-Cloud's copy of the Ent schemas, then deploy `master_ingest`
 
 ### Adding a New API Endpoint
