@@ -102,17 +102,17 @@ impl RegionContext {
         self.schema.as_ref()
     }
 
-    /// The bundle to restore a game-API response with: the one for the data
-    /// version the region sends ([`Self::identity_data_version`]); a
-    /// directory-mode region reselects when its major.minor moved, and
-    /// staleness is judged against it ([`RegionSchema::store_for`]).
-    pub async fn schema_for_api(&self) -> Option<Arc<NuverseSchemaStore>> {
+    /// The bundle to restore a game-API response with: the one for `sent`,
+    /// the data version its request went out with (the data the body is
+    /// in). A directory-mode region reselects when the major.minor of the
+    /// version it sends now ([`Self::identity_data_version`]) moved, and
+    /// staleness is judged against that one
+    /// ([`RegionSchema::store_for_response`]).
+    pub async fn schema_for_api(&self, sent: Option<&str>) -> Option<Arc<NuverseSchemaStore>> {
         let schema = self.schema.as_ref()?;
-        Some(
-            schema
-                .store_for(self.identity_data_version().as_deref())
-                .await,
-        )
+        let sent = sent.filter(|version| !version.is_empty());
+        let live = || self.identity_data_version();
+        Some(schema.store_for_response(sent, &live).await)
     }
 
     /// The bundle to decode a master of data version `version` with (the

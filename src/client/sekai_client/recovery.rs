@@ -221,13 +221,15 @@ impl<'a, M: ResponseMode> RecoveryDriver<'a, M> {
         }
     }
 
+    /// The answer, and what the attempt that got it was sent with (its data
+    /// version is the version of the data in the answer).
     pub(super) async fn run<T: serde::Serialize>(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<&T>,
         params: Option<&HashMap<String, String>>,
-    ) -> Result<M::Output, AppError> {
+    ) -> Result<(M::Output, Sent), AppError> {
         let client = self.client;
         // Kind of the error the previous attempt recovered from. Meeting it
         // again right after a successful relogin means relogin does not help,
@@ -248,7 +250,7 @@ impl<'a, M: ResponseMode> RecoveryDriver<'a, M> {
             match self.mode.read(client, resp).await? {
                 Attempt::Done(output) => {
                     client.egress.note_api_success(epoch);
-                    return Ok(output);
+                    return Ok((output, sent));
                 }
                 Attempt::Recover(error) => {
                     let kind = error.kind();

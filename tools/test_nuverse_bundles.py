@@ -8,7 +8,8 @@
   generated with --suite-master-keys took from Sekai.SuiteMaster (listed in its
   manifest), and nothing else
 - a set's fieldAdditions (--field-additions) are in their records, each with a source
-- the refs a committed bundle cannot resolve are only nested-type refs (Outer/Inner)
+- the refs a committed bundle cannot resolve are only nested-type refs (Outer/Inner);
+  a set generated with --resolve-nested-refs (resolveNestedRefs) has none
 
 Stdlib only; run with `python3 -m unittest discover -s tools -p "test_*.py"`.
 """
@@ -282,11 +283,53 @@ class CommittedBundleSetsTest(unittest.TestCase):
 
     def test_only_nested_type_refs_are_unresolved(self):
         for path in [*bundle_sets(), STRUCTURES]:
-            bundle = load(path / "nuverse_schema_bundle.json")
-            refs = unresolved_refs(bundle)
-            self.assertTrue(refs, path)
-            for ref in refs:
-                self.assertRegex(ref, r"^Sekai\.[\w.]+/\w+$", f"{path}: {ref}")
+            self.check_unresolved_refs(path)
+
+    def check_unresolved_refs(self, path):
+        """A set generated with --resolve-nested-refs (resolveNestedRefs in its manifest)
+        leaves no ref unresolved; any other bundle (the root copy has no manifest) keeps
+        writing nested-type refs as Outer/Inner, and only those. A manifest that lists
+        unresolvedRefs lists exactly these."""
+        manifest_path = path / "manifest.json"
+        manifest = load(manifest_path) if manifest_path.is_file() else {}
+        refs = unresolved_refs(load(path / "nuverse_schema_bundle.json"))
+        if "unresolvedRefs" in manifest:
+            self.assertEqual(sorted(manifest["unresolvedRefs"]), refs, path)
+        if manifest.get("resolveNestedRefs"):
+            self.assertEqual(refs, [], path)
+            return
+        self.assertTrue(refs, path)
+        for ref in refs:
+            self.assertRegex(ref, r"^Sekai\.[\w.]+/\w+$", f"{path}: {ref}")
+
+    def test_a_set_with_nested_refs_resolved_has_none_left(self):
+        import tempfile
+
+        nested = {"type": "record", "name": "Outer", "namespace": "Sekai", "fields": [
+            {"name": "inner", "type": "Sekai.Outer/Inner", "msgpack_key": 0}]}
+        resolved = {"type": "record", "name": "Outer", "namespace": "Sekai", "fields": [
+            {"name": "inner", "type": "Sekai.Outer.Inner", "msgpack_key": 0}]}
+        inner = {"type": "record", "name": "Inner", "namespace": "Sekai.Outer", "fields": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+
+            def write(schemas, manifest):
+                bundle = {"schemas": schemas, "master": {"outers": "Sekai.Outer"}, "api": []}
+                (path / "nuverse_schema_bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
+                (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            write([inner, resolved], {"resolveNestedRefs": True, "unresolvedRefs": []})
+            self.check_unresolved_refs(path)
+            write([inner, nested], {"resolveNestedRefs": False})
+            self.check_unresolved_refs(path)
+            # A set that claims to resolve nested refs but leaves one is refused, as is
+            # one that writes them the old way and has none.
+            write([inner, nested], {"resolveNestedRefs": True})
+            with self.assertRaises(AssertionError):
+                self.check_unresolved_refs(path)
+            write([inner, resolved], {"resolveNestedRefs": False})
+            with self.assertRaises(AssertionError):
+                self.check_unresolved_refs(path)
 
 
 if __name__ == "__main__":
