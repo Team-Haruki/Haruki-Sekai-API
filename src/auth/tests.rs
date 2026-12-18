@@ -1126,6 +1126,8 @@ struct FakeIntrospection {
     url: String,
     answers: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
     status: Arc<Mutex<u16>>,
+    /// How long each answer takes.
+    delay: Arc<Mutex<Duration>>,
     requests: IntrospectionRequests,
 }
 
@@ -1133,15 +1135,24 @@ impl FakeIntrospection {
     async fn new() -> Self {
         let answers = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let status = Arc::new(Mutex::new(200));
+        let delay = Arc::new(Mutex::new(Duration::ZERO));
         let requests = IntrospectionRequests::default();
         let app = axum::Router::new().route(
             "/admin/oauth2/introspect",
             axum::routing::post({
-                let (answers, status, requests) =
-                    (answers.clone(), status.clone(), requests.clone());
+                let (answers, status, delay, requests) = (
+                    answers.clone(),
+                    status.clone(),
+                    delay.clone(),
+                    requests.clone(),
+                );
                 move |headers: HeaderMap, body: String| {
-                    let (answers, status, requests) =
-                        (answers.clone(), status.clone(), requests.clone());
+                    let (answers, status, delay, requests) = (
+                        answers.clone(),
+                        status.clone(),
+                        delay.clone(),
+                        requests.clone(),
+                    );
                     async move {
                         assert_eq!(
                             headers.get("content-type").unwrap(),
@@ -1157,6 +1168,8 @@ impl FakeIntrospection {
                             .get("authorization")
                             .map(|value| value.to_str().unwrap().to_string());
                         requests.lock().push((token.clone(), bearer));
+                        let pause = *delay.lock();
+                        tokio::time::sleep(pause).await;
                         let answer = answers
                             .lock()
                             .get(&token)
@@ -1176,6 +1189,7 @@ impl FakeIntrospection {
             url: format!("{url}/admin/oauth2/introspect"),
             answers,
             status,
+            delay,
             requests,
         }
     }
@@ -1223,7 +1237,10 @@ fn introspecting(jwks_url: String, endpoint: &str, cache: Duration) -> HydraSett
         token: "admin-secret".to_string(),
         timeout: Duration::from_secs(2),
         cache_ttl: cache,
-        cache_max_entries: 2,
+        cache_max_entries: 20,
+        max_concurrent: 4,
+        queue_wait: Duration::from_millis(300),
+        token_prefix: String::new(),
     });
     settings
 }
@@ -1355,7 +1372,9 @@ async fn opaque_tokens_are_refused_without_introspection() {
 }
 
 // Answers are cached under the token's digest for `cache_secs`, an active
-// one never past its `exp`, and the cache never outgrows its bound.
+// one never past its `exp`. Active and inactive answers are kept apart
+// (`cache_max_entries` and a tenth of it), each evicting its expired then
+// its oldest entries: a flood of unknown tokens never evicts a valid one.
 #[tokio::test]
 async fn introspection_answers_are_cached_within_bounds() {
     let issuer = issuer_with(&[rsa_a()]).await;
@@ -1374,21 +1393,42 @@ async fn introspection_answers_are_cached_within_bounds() {
     assert!(check(&hydra, "a", "jp").await.is_ok());
     assert_eq!(endpoint.asked(), 1);
 
-    // An inactive answer is cached too (a refused token does not ask again).
+    // An inactive answer is cached too (a refused token does not ask again),
+    // in its own cache (two entries here).
     for _ in 0..2 {
         assert!(check(&hydra, "b", "jp").await.is_err());
     }
     assert_eq!(endpoint.asked(), 2);
-    assert_eq!(introspector.cached_answers(), 2);
+    assert_eq!(introspector.cached_answers(), (1, 1));
 
-    // Full (two entries) of live answers: the cache starts over.
-    assert!(check(&hydra, "c", "jp").await.is_err());
-    assert_eq!(introspector.cached_answers(), 1);
+    // A flood of unknown tokens churns the inactive cache only, oldest
+    // first; the active answer stays.
+    for i in 0..30 {
+        assert!(check(&hydra, &format!("garbage-{i}"), "jp").await.is_err());
+    }
+    assert_eq!(endpoint.asked(), 32);
+    assert_eq!(introspector.cached_answers(), (1, 2));
+    assert!(check(&hydra, "garbage-29", "jp").await.is_err());
+    assert!(check(&hydra, "a", "jp").await.is_ok(), "still cached");
+    assert_eq!(endpoint.asked(), 32);
+    assert!(check(&hydra, "b", "jp").await.is_err());
+    assert_eq!(endpoint.asked(), 33, "the oldest inactive answer went");
+
+    // A full active cache drops its oldest answer: "a" is asked again and
+    // the revocation shows.
+    for i in 0..20 {
+        let token = format!("valid-{i}");
+        endpoint.answer(&token, introspected(serde_json::json!({})));
+        assert!(check(&hydra, &token, "jp").await.is_ok());
+    }
+    assert_eq!(introspector.cached_answers().0, 20);
     assert!(
         check(&hydra, "a", "jp").await.is_err(),
         "the revocation shows"
     );
-    assert_eq!(endpoint.asked(), 4);
+    assert_eq!(endpoint.asked(), 54);
+    assert!(check(&hydra, "valid-19", "jp").await.is_ok());
+    assert_eq!(endpoint.asked(), 54);
 
     // An active token about to expire is cached no longer than it lives;
     // one already past its exp (within the leeway) is not cached at all.
@@ -1397,11 +1437,107 @@ async fn introspection_answers_are_cached_within_bounds() {
     endpoint.answer("e", introspected(serde_json::json!({"exp": now() - 10})));
     assert!(check(&hydra, "e", "jp").await.is_ok());
     assert!(check(&hydra, "e", "jp").await.is_ok());
-    assert_eq!(endpoint.asked(), 7, "an expired answer is asked again");
+    assert_eq!(endpoint.asked(), 57, "an expired answer is asked again");
     tokio::time::sleep(Duration::from_millis(2100)).await;
     endpoint.answer("d", serde_json::json!({"active": false}));
     assert!(
         check(&hydra, "d", "jp").await.is_err(),
         "expired from the cache"
     );
+}
+
+// Concurrent requests with the same uncached token share one call; at most
+// `max_concurrent` calls run at once, and a request that cannot get one
+// within the queue wait is a 503 (unasked).
+#[tokio::test]
+async fn introspection_calls_are_shared_and_bounded() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let endpoint = FakeIntrospection::new().await;
+    let mut settings = introspecting(issuer.jwks_url(), &endpoint.url, Duration::ZERO);
+    settings.introspection.as_mut().unwrap().max_concurrent = 2;
+    let hydra = Arc::new(hydra(settings).await);
+    *endpoint.delay.lock() = Duration::from_millis(600);
+
+    let concurrently = |tokens: Vec<String>| {
+        let hydra = hydra.clone();
+        async move {
+            let checks = tokens.into_iter().map(|token| {
+                let hydra = hydra.clone();
+                tokio::spawn(async move { id(check(&hydra, &token, "jp").await) })
+            });
+            let mut results = Vec::new();
+            for check in checks.collect::<Vec<_>>() {
+                results.push(check.await.unwrap());
+            }
+            results
+        }
+    };
+
+    endpoint.answer("shared", introspected(serde_json::json!({})));
+    let results = concurrently(vec!["shared".to_string(); 8]).await;
+    assert!(results.iter().all(|r| r.as_deref() == Ok("portal-user")));
+    assert_eq!(endpoint.asked(), 1, "one call for the same token");
+
+    // Three distinct tokens, two calls at once: the third waits 300 ms for
+    // a call that takes 600 ms, and is refused unasked.
+    let tokens: Vec<String> = (0..3).map(|i| format!("t{i}")).collect();
+    for token in &tokens {
+        endpoint.answer(token, introspected(serde_json::json!({})));
+    }
+    let results = concurrently(tokens).await;
+    let unavailable = refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Token introspection unavailable",
+    );
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 2);
+    assert_eq!(results.iter().filter(|r| **r == unavailable).count(), 1);
+    assert_eq!(endpoint.asked(), 3);
+
+    // A request that gets a call within the wait is served.
+    *endpoint.delay.lock() = Duration::from_millis(100);
+    let results = concurrently((0..3).map(|i| format!("t{i}")).collect()).await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(endpoint.asked(), 6);
+}
+
+// With `token_prefix` set, an opaque token without it is refused locally;
+// a redirect from the endpoint is not followed (the token is not replayed).
+#[tokio::test]
+async fn foreign_tokens_and_redirects_never_reach_an_endpoint() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let endpoint = FakeIntrospection::new().await;
+    let mut settings = introspecting(issuer.jwks_url(), &endpoint.url, Duration::ZERO);
+    settings.introspection.as_mut().unwrap().token_prefix = "ory_at_".to_string();
+    let hydra = hydra(settings).await;
+    assert_eq!(
+        id(check(&hydra, "random-garbage", "jp").await),
+        refused(
+            StatusCode::UNAUTHORIZED,
+            "Invalid token: not a JWT nor an opaque token of the issuer"
+        )
+    );
+    assert_eq!(endpoint.asked(), 0);
+    endpoint.answer("ory_at_x", introspected(serde_json::json!({})));
+    assert!(check(&hydra, "ory_at_x", "jp").await.is_ok());
+    assert_eq!(endpoint.asked(), 1);
+
+    let target = endpoint.url.clone();
+    let redirector = crate::test_support::serve(axum::Router::new().fallback(move || {
+        let target = target.clone();
+        async move { (StatusCode::TEMPORARY_REDIRECT, [("location", target)]) }
+    }))
+    .await;
+    let redirected = hydra_with_endpoint(issuer.jwks_url(), &format!("{redirector}/introspect"));
+    assert_eq!(
+        id(check(&redirected, "ory_at_x", "jp").await),
+        refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Token introspection unavailable"
+        )
+    );
+    assert_eq!(endpoint.asked(), 1, "the redirect was not followed");
+}
+
+fn hydra_with_endpoint(jwks_url: String, endpoint: &str) -> HydraAuthenticator {
+    HydraAuthenticator::new(introspecting(jwks_url, endpoint, Duration::ZERO)).unwrap()
 }

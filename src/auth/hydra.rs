@@ -240,6 +240,10 @@ impl HydraAuthenticator {
         let Some(introspector) = &self.introspector else {
             return Err(invalid("not a JWT"));
         };
+        if !introspector.may_be_issued(token) {
+            // Not the issuer's token format: refused unasked.
+            return Err(invalid("not a JWT nor an opaque token of the issuer"));
+        }
         let answer = introspector.introspect(token).await.map_err(|e| {
             tracing::error!("Hydra token introspection failed: {}", e.0);
             auth_failure(

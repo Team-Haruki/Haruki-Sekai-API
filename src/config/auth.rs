@@ -74,16 +74,30 @@ pub struct IntrospectionSettings {
     pub timeout: Duration,
     pub cache_ttl: Duration,
     pub cache_max_entries: usize,
+    /// Calls to the endpoint at once.
+    pub max_concurrent: usize,
+    /// How long a request waits for one of them before its 503
+    /// ([`INTROSPECTION_QUEUE_WAIT`], shorter in tests).
+    pub queue_wait: Duration,
+    /// Empty: none.
+    pub token_prefix: String,
 }
+
+/// How long a request waits for a free introspection call (at most the
+/// call's own timeout) before it is refused with a 503.
+pub const INTROSPECTION_QUEUE_WAIT: Duration = Duration::from_secs(1);
 
 impl std::fmt::Debug for IntrospectionSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IntrospectionSettings")
-            .field("url", &self.url)
+            .field("url", &redact_userinfo(&self.url))
             .field("token", &(!self.token.is_empty()).then_some("<redacted>"))
             .field("timeout", &self.timeout)
             .field("cache_ttl", &self.cache_ttl)
             .field("cache_max_entries", &self.cache_max_entries)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("queue_wait", &self.queue_wait)
+            .field("token_prefix", &self.token_prefix)
             .finish()
     }
 }
@@ -113,9 +127,12 @@ impl AuthSettings {
             Some(hydra) => format!(
                 "on (Authorization: Bearer; issuer {}, keys from {}{})",
                 hydra.issuer,
-                hydra.jwks_url,
+                redact_userinfo(&hydra.jwks_url),
                 match &hydra.introspection {
-                    Some(introspection) => format!(", opaque tokens via {}", introspection.url),
+                    Some(introspection) => format!(
+                        ", opaque tokens via {}",
+                        redact_userinfo(&introspection.url)
+                    ),
                     None => String::new(),
                 }
             ),
@@ -320,7 +337,13 @@ fn introspection_settings(
     } else if !is_http_url(&url) {
         problem(
             "auth.hydra.introspection.url",
-            format!("'{url}' is not an http(s) URL"),
+            format!("'{}' is not an http(s) URL", redact_userinfo(&url)),
+        );
+    }
+    if config.max_concurrent == 0 {
+        problem(
+            "auth.hydra.introspection.max_concurrent",
+            "must be at least 1".to_string(),
         );
     }
     if config.timeout_secs == 0 {
@@ -341,6 +364,28 @@ fn introspection_settings(
         timeout: Duration::from_secs(config.timeout_secs),
         cache_ttl: Duration::from_secs(config.cache_secs),
         cache_max_entries: config.cache_max_entries,
+        max_concurrent: config.max_concurrent,
+        queue_wait: INTROSPECTION_QUEUE_WAIT.min(Duration::from_secs(config.timeout_secs)),
+        token_prefix: config.token_prefix.trim().to_string(),
+    }
+}
+
+/// `url` with any userinfo (`user:password@`) replaced, for logs.
+pub(crate) fn redact_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| authority_start + i);
+    match url[authority_start..authority_end].rfind('@') {
+        Some(at) => format!(
+            "{}<redacted>{}",
+            &url[..authority_start],
+            &url[authority_start + at..]
+        ),
+        None => url.to_string(),
     }
 }
 
@@ -536,6 +581,9 @@ mod tests {
         assert_eq!(introspection.timeout, Duration::from_secs(5));
         assert_eq!(introspection.cache_ttl, Duration::from_secs(60));
         assert_eq!(introspection.cache_max_entries, 10_000);
+        assert_eq!(introspection.max_concurrent, 16);
+        assert_eq!(introspection.queue_wait, INTROSPECTION_QUEUE_WAIT);
+        assert_eq!(introspection.token_prefix, "");
         let debug = format!("{introspection:?}");
         assert!(!debug.contains("t0ken") && debug.contains("<redacted>"));
 
@@ -552,6 +600,10 @@ mod tests {
             (
                 "{enabled: true, url: 'http://x', cache_max_entries: 0}",
                 "auth.hydra.introspection.cache_max_entries",
+            ),
+            (
+                "{enabled: true, url: 'http://x', max_concurrent: 0}",
+                "auth.hydra.introspection.max_concurrent",
             ),
         ] {
             let block = if block.starts_with('{') {
@@ -573,6 +625,43 @@ mod tests {
         ))
         .auth_settings()
         .is_ok());
+    }
+
+    // URL userinfo never reaches the startup log or a Debug print.
+    #[test]
+    fn logged_urls_hide_their_userinfo() {
+        for (url, shown) in [
+            (
+                "http://admin:s3cret@hydra:4445/admin/oauth2/introspect",
+                "http://<redacted>@hydra:4445/admin/oauth2/introspect",
+            ),
+            ("https://user@h/p?q=a@b", "https://<redacted>@h/p?q=a@b"),
+            ("http://h/p?next=a@b", "http://h/p?next=a@b"),
+            ("http://h", "http://h"),
+            ("not a url", "not a url"),
+        ] {
+            assert_eq!(redact_userinfo(url), shown, "{url}");
+        }
+        let settings = config(&format!(
+            "backend: {{}}\n{HYDRA}    introspection: {{enabled: true, \
+             url: 'http://admin:s3cret@hydra:4445/i', timeout_secs: 3, token_prefix: ' ory_at_ '}}\n"
+        ))
+        .auth_settings()
+        .unwrap();
+        assert!(!settings.describe().contains("s3cret"));
+        assert!(settings
+            .describe()
+            .contains("http://<redacted>@hydra:4445/i"));
+        let introspection = settings.hydra.unwrap().introspection.unwrap();
+        assert!(!format!("{introspection:?}").contains("s3cret"));
+        assert_eq!(introspection.token_prefix, "ory_at_");
+        assert_eq!(introspection.queue_wait, Duration::from_secs(1));
+        let problems = config(&format!(
+            "backend: {{}}\n{HYDRA}    introspection: {{enabled: true, url: 'ftp://u:s3cret@h'}}\n"
+        ))
+        .auth_settings()
+        .unwrap_err();
+        assert!(!format!("{problems:?}").contains("s3cret"));
     }
 
     #[test]

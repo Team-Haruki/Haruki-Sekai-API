@@ -4,6 +4,14 @@
 //! `/admin/oauth2/introspect`), and [`super::hydra`] checks the answer like a
 //! JWT's claims. Answers are cached for `cache_secs` under the token's
 //! SHA-256 (never the token itself), an active one never past its `exp`.
+//!
+//! Any caller can present a Bearer token, so the endpoint is guarded
+//! against being driven by garbage: at most `max_concurrent` calls run at
+//! once (a request that finds them busy waits briefly, then gets a 503),
+//! concurrent requests with the same uncached token share one call, a
+//! `token_prefix` refuses foreign tokens unasked, and inactive answers are
+//! cached apart from active ones, so unknown tokens never evict a valid
+//! token's answer.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,6 +20,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::config::IntrospectionSettings;
 
@@ -59,56 +68,158 @@ impl Audience {
     }
 }
 
-/// Why no answer could be had: the endpoint failed (never cached).
-#[derive(Debug)]
+/// Why no answer could be had: the endpoint failed or was busy (never
+/// cached).
+#[derive(Debug, Clone)]
 pub struct IntrospectionError(pub String);
 
+type Key = [u8; 32];
+type Outcome = Result<Arc<Introspected>, IntrospectionError>;
+
 struct Cached {
+    stored: Instant,
     until: Instant,
     answer: Arc<Introspected>,
+}
+
+/// A bounded answer cache: expired entries go first, then the oldest.
+struct AnswerCache {
+    entries: HashMap<Key, Cached>,
+    max_entries: usize,
+}
+
+impl AnswerCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+        }
+    }
+
+    fn get(&self, key: &Key, now: Instant) -> Option<Arc<Introspected>> {
+        self.entries
+            .get(key)
+            .filter(|cached| now < cached.until)
+            .map(|cached| cached.answer.clone())
+    }
+
+    fn insert(&mut self, key: Key, answer: Arc<Introspected>, now: Instant, ttl: Duration) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.entries.retain(|_, cached| now < cached.until);
+            if self.entries.len() >= self.max_entries {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, cached)| cached.stored)
+                    .map(|(key, _)| *key);
+                if let Some(oldest) = oldest {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            Cached {
+                stored: now,
+                until: now + ttl,
+                answer,
+            },
+        );
+    }
 }
 
 pub struct Introspector {
     settings: IntrospectionSettings,
     http: reqwest::Client,
-    cache: Mutex<HashMap<[u8; 32], Cached>>,
+    /// Answers about active tokens (`cache_max_entries`).
+    active: Mutex<AnswerCache>,
+    /// Answers about inactive tokens, apart (a tenth of the bound): a flood
+    /// of unknown tokens only churns this one.
+    inactive: Mutex<AnswerCache>,
+    /// The calls running now, one per token (single flight).
+    in_flight: Mutex<HashMap<Key, Arc<OnceCell<Outcome>>>>,
+    /// Bounds the calls running at once (`max_concurrent`).
+    calls: Semaphore,
 }
 
 impl Introspector {
     pub fn new(settings: IntrospectionSettings) -> Result<Self, reqwest::Error> {
+        // The endpoint is an admin API addressed directly: no proxy from
+        // the environment, and a redirect is not followed (the token would
+        // be replayed to wherever it points).
         let http = reqwest::Client::builder()
             .timeout(settings.timeout)
             .connect_timeout(settings.timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let inactive_entries = if settings.cache_max_entries == 0 {
+            0
+        } else {
+            (settings.cache_max_entries / 10).max(1)
+        };
         Ok(Self {
-            settings,
+            active: Mutex::new(AnswerCache::new(settings.cache_max_entries)),
+            inactive: Mutex::new(AnswerCache::new(inactive_entries)),
+            in_flight: Mutex::new(HashMap::new()),
+            calls: Semaphore::new(settings.max_concurrent.max(1)),
             http,
-            cache: Mutex::new(HashMap::new()),
+            settings,
         })
     }
 
+    /// Whether `token` may be one of the issuer's opaque tokens
+    /// (`token_prefix`); one that is not is refused without a call.
+    pub fn may_be_issued(&self, token: &str) -> bool {
+        token.starts_with(&self.settings.token_prefix)
+    }
+
     /// The endpoint's answer about `token`, from the cache while it is
-    /// fresh. An unreachable endpoint, a non-200 status or an undecodable
-    /// body is an error and is not cached.
-    pub async fn introspect(&self, token: &str) -> Result<Arc<Introspected>, IntrospectionError> {
-        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    /// fresh. An unreachable or busy endpoint, a non-200 status or an
+    /// undecodable body is an error and is not cached.
+    pub async fn introspect(&self, token: &str) -> Outcome {
+        let key: Key = Sha256::digest(token.as_bytes()).into();
         if let Some(answer) = self.cached(&key) {
             return Ok(answer);
         }
-        let answer = Arc::new(self.ask(token).await?);
-        self.remember(key, answer.clone());
-        Ok(answer)
+        let flight = self
+            .in_flight
+            .lock()
+            .entry(key)
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone();
+        // The first caller asks; the others wait for its outcome (if it is
+        // dropped mid-call, the next waiter asks instead).
+        let outcome = flight
+            .get_or_init(|| async {
+                let outcome = self.ask_bounded(token).await.map(Arc::new);
+                if let Ok(answer) = &outcome {
+                    self.remember(key, answer.clone());
+                }
+                outcome
+            })
+            .await
+            .clone();
+        let mut in_flight = self.in_flight.lock();
+        if in_flight
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &flight))
+        {
+            in_flight.remove(&key);
+        }
+        outcome
     }
 
-    fn cached(&self, key: &[u8; 32]) -> Option<Arc<Introspected>> {
-        let cache = self.cache.lock();
-        cache
-            .get(key)
-            .filter(|cached| Instant::now() < cached.until)
-            .map(|cached| cached.answer.clone())
+    fn cached(&self, key: &Key) -> Option<Arc<Introspected>> {
+        let now = Instant::now();
+        let active = self.active.lock().get(key, now);
+        active.or_else(|| self.inactive.lock().get(key, now))
     }
 
-    fn remember(&self, key: [u8; 32], answer: Arc<Introspected>) {
+    fn remember(&self, key: Key, answer: Arc<Introspected>) {
         let mut ttl = self.settings.cache_ttl;
         if answer.active {
             // Never past the token's own expiry.
@@ -118,26 +229,30 @@ impl Introspector {
                 .unwrap_or(0);
             ttl = ttl.min(Duration::from_secs(left));
         }
-        if ttl.is_zero() || self.settings.cache_max_entries == 0 {
+        if ttl.is_zero() {
             return;
         }
-        let now = Instant::now();
-        let mut cache = self.cache.lock();
-        if cache.len() >= self.settings.cache_max_entries {
-            cache.retain(|_, cached| now < cached.until);
-            if cache.len() >= self.settings.cache_max_entries {
-                // Still full of live answers (a flood of distinct tokens):
-                // start over rather than grow.
-                cache.clear();
-            }
-        }
-        cache.insert(
-            key,
-            Cached {
-                until: now + ttl,
-                answer,
-            },
-        );
+        let cache = if answer.active {
+            &self.active
+        } else {
+            &self.inactive
+        };
+        cache.lock().insert(key, answer, Instant::now(), ttl);
+    }
+
+    /// [`Self::ask`] within the bound on concurrent calls: waits at most
+    /// `queue_wait` for a free one.
+    async fn ask_bounded(&self, token: &str) -> Result<Introspected, IntrospectionError> {
+        let _permit = tokio::time::timeout(self.settings.queue_wait, self.calls.acquire())
+            .await
+            .map_err(|_| {
+                IntrospectionError(format!(
+                    "{} introspection calls already running",
+                    self.settings.max_concurrent
+                ))
+            })?
+            .map_err(|_| IntrospectionError("introspection closed".to_string()))?;
+        self.ask(token).await
     }
 
     async fn ask(&self, token: &str) -> Result<Introspected, IntrospectionError> {
@@ -174,8 +289,12 @@ impl Introspector {
             .map_err(|e| failed(format!("introspection answer undecodable: {e}")))
     }
 
+    /// Cached answers: (active, inactive).
     #[cfg(test)]
-    pub(super) fn cached_answers(&self) -> usize {
-        self.cache.lock().len()
+    pub(super) fn cached_answers(&self) -> (usize, usize) {
+        (
+            self.active.lock().entries.len(),
+            self.inactive.lock().entries.len(),
+        )
     }
 }

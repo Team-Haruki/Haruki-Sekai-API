@@ -123,7 +123,9 @@ auth:
     #   token: "" # bearer for the endpoint, if it needs one (or token_env / token_file)
     #   timeout_secs: 5
     #   cache_secs: 60 # answers are reused this long; a revoked token passes that long
-    #   cache_max_entries: 10000
+    #   cache_max_entries: 10000 # active answers; inactive ones are kept apart, a tenth of this
+    #   max_concurrent: 16 # calls at once; a request finding them busy for 1 s gets a 503
+    #   token_prefix: "ory_at_" # other opaque tokens are refused without a call
 
 database:
   enabled: true # the users database of simple JWT (auth); false: simple JWT stays off (open mode unless auth.hydra is on)

@@ -741,6 +741,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `introspection.enabled` (a token whose header is not a JWT's): the answer must be `active`, an
   `access_token` (Hydra introspects refresh tokens as active), then the JWT's time/iss/aud rules
   and `check_access`; an endpoint failure is 503, never cached; a JWT is never introspected.
+  Introspection is reachable by any caller: keep it bounded (`max_concurrent` calls, single
+  flight per token, `token_prefix` refusing unasked, inactive answers cached apart so they never
+  evict active ones; no clear-all), and its client uses no proxy and follows no redirect.
   `leeway_secs` is per scheme (default 60, at most 3600). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
   at most once per `jwks_min_refresh_secs` (single flight), a window only those fetches use (the
   startup and scheduled fetches never consume it, or a rotated key is refused until it reopens;

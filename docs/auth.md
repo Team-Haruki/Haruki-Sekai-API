@@ -83,7 +83,9 @@ auth:
       token: ""                          # bearer for the endpoint, if any (token_env / token_file)
       timeout_secs: 5
       cache_secs: 60                     # answers reused this long (an active one never past exp); 0: none
-      cache_max_entries: 10000
+      cache_max_entries: 10000           # active answers kept (inactive ones: a tenth of this, apart)
+      max_concurrent: 16                 # calls to the endpoint at once; busy past 1 s: 503
+      token_prefix: ""                   # e.g. "ory_at_": other opaque tokens are refused unasked
 ```
 
 `leeway_secs` is per scheme and defaults to 60 s, the allowance both schemes always used, so a
@@ -115,8 +117,8 @@ listener is bound or account logs in (it must never quietly run the API open):
   `region_scope_template` and `allowed_client_ids` (every token the issuer signs, for any client,
   would pass); a `region_scope_template` without `{region}`; an empty or unknown `algorithms`
   entry (HMAC and `none` are never accepted); a zero interval or timeout
-- `hydra.introspection.enabled: true` with an empty or non-http(s) `url`, a zero `timeout_secs`, or
-  `cache_max_entries: 0` with a non-zero `cache_secs`
+- `hydra.introspection.enabled: true` with an empty or non-http(s) `url`, a zero `timeout_secs` or
+  `max_concurrent`, or `cache_max_entries: 0` with a non-zero `cache_secs`
 - a scheme that is on (simple JWT derived or enabled, Hydra enabled) with a `leeway_secs` above
   3600
 
@@ -176,11 +178,23 @@ never goes there, and with introspection off an opaque token is refused as befor
    `client_id`, `allowed_client_ids`, `required_scopes`, `region_scope_template`.
 
 An endpoint that cannot answer is `503 Token introspection unavailable` (fail closed, logged,
-never cached). Answers, active or not, are cached for `cache_secs` under the token's SHA-256 (the
-token itself is not kept), an active one never past its `exp`; so a token revoked at the portal
-keeps working for up to `cache_secs` (0: every request asks). At most `cache_max_entries` answers
-are kept: when it is full of live answers the cache starts over. Every distinct uncached token
-costs one call, so size the endpoint for the callers' request rate.
+never cached). The endpoint is called directly: no proxy from the environment, and a redirect is
+not followed (it is a non-2xx answer, so a 503).
+
+Answers, active or not, are cached for `cache_secs` under the token's SHA-256 (the token itself is
+not kept), an active one never past its `exp`; so a token revoked at the portal keeps working for
+up to `cache_secs` (0: every request asks).
+
+Anyone can present a Bearer token, so the endpoint is guarded against garbage:
+
+- With `token_prefix` set (Hydra: `ory_at_`), an opaque token without it is refused locally
+  (`401 Invalid token: not a JWT nor an opaque token of the issuer`), never sent.
+- At most `max_concurrent` calls run at once. A request that finds them all busy waits up to 1 s
+  (at most `timeout_secs`), then gets the 503. Concurrent requests with the same uncached token
+  share one call.
+- Active answers are kept in their own cache (`cache_max_entries`), inactive ones apart (a tenth
+  of it). Each drops its expired entries, then its oldest, when full: a flood of unknown tokens
+  churns only the inactive cache and never evicts a valid token's answer.
 
 ### ID tokens are never accepted
 

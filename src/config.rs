@@ -276,9 +276,20 @@ pub struct HydraIntrospectionConfig {
     /// passing for up to this long.
     #[serde(default = "default_introspection_cache_secs")]
     pub cache_secs: u64,
-    /// Most answers kept at once.
+    /// Most active answers kept at once (inactive ones are kept apart, in
+    /// a tenth of this, so a flood of unknown tokens never evicts them).
     #[serde(default = "default_introspection_cache_entries")]
     pub cache_max_entries: usize,
+    /// Most calls to the endpoint at once; a request that finds them all
+    /// busy waits briefly, then gets a 503. Concurrent requests with the
+    /// same uncached token share one call.
+    #[serde(default = "default_introspection_max_concurrent")]
+    pub max_concurrent: usize,
+    /// The prefix every opaque token of the issuer has (Hydra: `ory_at_`).
+    /// Set, an opaque token without it is refused locally (401), never sent
+    /// to the endpoint. Empty: every opaque token is asked about.
+    #[serde(default)]
+    pub token_prefix: String,
 }
 
 impl Default for HydraIntrospectionConfig {
@@ -290,6 +301,8 @@ impl Default for HydraIntrospectionConfig {
             timeout_secs: default_introspection_timeout_secs(),
             cache_secs: default_introspection_cache_secs(),
             cache_max_entries: default_introspection_cache_entries(),
+            max_concurrent: default_introspection_max_concurrent(),
+            token_prefix: String::new(),
         }
     }
 }
@@ -302,6 +315,9 @@ fn default_introspection_cache_secs() -> u64 {
 }
 fn default_introspection_cache_entries() -> usize {
     10_000
+}
+fn default_introspection_max_concurrent() -> usize {
+    16
 }
 
 impl Default for HydraConfig {
