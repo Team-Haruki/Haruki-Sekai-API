@@ -24,16 +24,16 @@ use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 
 use super::git::GitHelper;
-use super::master::{is_safe_path_component, AppIdentity};
 use super::prune::PrunePolicy;
 use super::publish::{
     AdoptIdentity, MasterPublisher, Publication, PublishRole, PublishTarget, PublisherConfig,
     VersionUpdate,
 };
-use crate::client::{SekaiClient, VersionError, VersionEvent, VersionState};
+use crate::client::{VersionError, VersionEvent, VersionState};
 use crate::config::{Config, ServerRegion};
 use crate::error::AppError;
-use sekai_core::version::VersionInfo;
+use sekai_core::fs::is_safe_path_component;
+use sekai_core::version::{AppIdentity, VersionInfo};
 
 /// Name of the tar entry carrying the owner's version file (defined with the
 /// bundle format in `sekai-core`).
@@ -61,12 +61,10 @@ pub struct MasterSyncer {
     source: sekai_internal::InternalClient,
     /// Let the owner compress the bundle (see `MasterSyncConfig`).
     compress_bundle: bool,
-    /// The local client, when this node also serves the region itself (its
-    /// version state is then `version_state`).
-    client: Option<Arc<SekaiClient>>,
     /// The region's version identity: every version-file write of the sync
     /// goes through it, serialized with any local updaters for the region,
-    /// and a local client's headers follow.
+    /// and the headers of the region's client, when this node serves the
+    /// region ([`VersionState::has_client`]), follow.
     version_state: Arc<VersionState>,
     /// Collapses concurrent triggers (webhook + poll) into one running sync.
     sync_lock: tokio::sync::Mutex<()>,
@@ -249,9 +247,9 @@ impl MasterSyncer {
             Err(VersionError::Apply {
                 file_changed,
                 error,
-            }) => match self.client {
-                Some(_) => Err(error),
-                None => Ok(file_changed),
+            }) => match self.version_state.has_client() {
+                true => Err(error),
+                false => Ok(file_changed),
             },
             Err(VersionError::Persist(e)) => Err(e),
         }
@@ -499,7 +497,6 @@ impl MasterSyncer {
         server_config: &crate::config::ServerConfig,
         source: sekai_internal::InternalClient,
         publishing: SyncPublishing,
-        client: Option<Arc<SekaiClient>>,
         version_state: Arc<VersionState>,
     ) -> Self {
         let publisher = MasterPublisher::new(PublisherConfig {
@@ -529,7 +526,6 @@ impl MasterSyncer {
             version_path: server_config.version_path.clone(),
             source,
             compress_bundle: server_config.master_sync.compress_bundle,
-            client,
             version_state,
             sync_lock: tokio::sync::Mutex::new(()),
             skipped_sync: AtomicBool::new(false),
@@ -541,11 +537,16 @@ impl MasterSyncer {
 
 /// Build the per-region syncers for every region that configures a
 /// `master_sync.source_url`. `version_states` must be the same instances
-/// handed to the scheduler and `AppState`, so version-file writers stay
-/// serialized; a region missing there uses its client's state, else its own.
+/// handed to the scheduler and `AppState` (a served region's is its
+/// client's), so version-file writers stay serialized and a served region's
+/// headers follow the sync; a region missing there gets its own.
+///
+/// The syncer never takes a client: whether the region is served here is its
+/// version state's ([`VersionState::has_client`]). The registry builds its
+/// syncers here, so this module's `crate::client` items are the version
+/// identity only (`tests/module_boundaries.rs`).
 pub fn build_syncers(
     config: &Config,
-    clients: &HashMap<ServerRegion, Arc<crate::client::SekaiClient>>,
     master_db: Option<sea_orm::DatabaseConnection>,
     version_states: &HashMap<ServerRegion, Arc<VersionState>>,
 ) -> HashMap<ServerRegion, Arc<MasterSyncer>> {
@@ -585,7 +586,6 @@ pub fn build_syncers(
         let version_state = version_states
             .get(region)
             .cloned()
-            .or_else(|| clients.get(region).map(|c| c.version_state().clone()))
             .unwrap_or_else(|| Arc::new(VersionState::for_server(*region, server_config)));
         syncers.insert(
             *region,
@@ -602,7 +602,6 @@ pub fn build_syncers(
                     ingest_concurrency: config.master_database.ingest_concurrency,
                     git_helper: git_helper.clone(),
                 },
-                clients.get(region).cloned(),
                 version_state,
             )),
         );
@@ -618,6 +617,7 @@ mod tests {
     use axum::Router;
 
     use super::*;
+    use crate::client::SekaiClient;
 
     #[derive(Clone)]
     struct SyncReply {
@@ -880,7 +880,7 @@ mod tests {
             server_config.master_sync.source_url = url.clone();
             server_config.master_sync.compress_bundle = compress;
             config.servers.insert(ServerRegion::Kr, server_config);
-            let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+            let syncers = build_syncers(&config, None, &HashMap::new());
             let (_, produced) = syncers[&ServerRegion::Kr].pull_and_unpack().await.unwrap();
             assert_eq!(produced.len(), 1);
             assert_eq!(
@@ -934,7 +934,7 @@ mod tests {
         server_config.master_sync.source_url = url;
         server_config.master_sync.source_token = "token".to_string();
         config.servers.insert(ServerRegion::Cn, server_config);
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         let syncer = syncers.get(&ServerRegion::Cn).unwrap();
 
         assert!(syncer.sync_once().await.unwrap());
@@ -1017,8 +1017,16 @@ mod tests {
             .unwrap();
         server_config.master_sync.source_url = url;
         config.servers.insert(ServerRegion::Cn, server_config);
-        let clients = HashMap::from([(ServerRegion::Cn, client.clone())]);
-        let syncer = build_syncers(&config, &clients, None, &HashMap::new())
+        let states = HashMap::from([(ServerRegion::Cn, client.version_state().clone())]);
+        assert!(
+            states[&ServerRegion::Cn].has_client(),
+            "the served region's state"
+        );
+        assert!(
+            !VersionState::for_server(ServerRegion::Cn, &config.servers[&ServerRegion::Cn])
+                .has_client()
+        );
+        let syncer = build_syncers(&config, None, &states)
             .remove(&ServerRegion::Cn)
             .unwrap();
 
@@ -1050,7 +1058,7 @@ mod tests {
         }
 
         fn syncer(config: &Config) -> Arc<MasterSyncer> {
-            build_syncers(config, &HashMap::new(), None, &HashMap::new())
+            build_syncers(config, None, &HashMap::new())
                 .remove(&ServerRegion::Cn)
                 .unwrap()
         }
@@ -1175,7 +1183,7 @@ mod tests {
         settings.version_path = root.join("version.json").to_string_lossy().into_owned();
         settings.master_sync.source_url = url;
         config.servers.insert(ServerRegion::Jp, settings);
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         let syncer = &syncers[&ServerRegion::Jp];
         assert!(syncer.sync_once().await.unwrap());
         let compact = root.join("master/compactCards.json");
@@ -1221,7 +1229,7 @@ mod tests {
             server_config.version_path = root.join("version.json").to_string_lossy().into_owned();
             server_config.master_sync.source_url = url;
             config.servers.insert(ServerRegion::Tw, server_config);
-            build_syncers(&config, &HashMap::new(), None, &HashMap::new())
+            build_syncers(&config, None, &HashMap::new())
                 .remove(&ServerRegion::Tw)
                 .unwrap()
         };
@@ -1318,7 +1326,7 @@ mod tests {
         config
             .servers
             .insert(ServerRegion::Jp, server_config.clone());
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         assert!(syncers[&ServerRegion::Jp].sync_once().await.unwrap());
         assert!(!master.join("dropped.json").exists());
         assert!(master.join("events.json").exists());
@@ -1338,7 +1346,7 @@ mod tests {
         config
             .servers
             .insert(ServerRegion::Jp, server_config.clone());
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         assert!(syncers[&ServerRegion::Jp].sync_once().await.is_err());
         assert!(master.join("dropped.json").exists());
         server.abort();
@@ -1356,7 +1364,7 @@ mod tests {
         config
             .servers
             .insert(ServerRegion::Jp, server_config.clone());
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         assert!(syncers[&ServerRegion::Jp].sync_once().await.unwrap());
         assert!(master.join("dropped.json").exists());
         server.abort();
@@ -1379,7 +1387,7 @@ mod tests {
         config
             .servers
             .insert(ServerRegion::Jp, server_config.clone());
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         assert!(syncers[&ServerRegion::Jp].sync_once().await.unwrap());
         assert!(!master.join("dropped.json").exists());
         assert!(master.join("events.json").exists());
@@ -1405,7 +1413,7 @@ mod tests {
         server_config.prune_max_files = 10;
         server_config.prune_stale = false;
         config.servers.insert(ServerRegion::Jp, server_config);
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         assert!(syncers[&ServerRegion::Jp].sync_once().await.unwrap());
         assert!(master.join("dropped.json").exists());
         server.abort();
@@ -1435,7 +1443,7 @@ mod tests {
         server_config.version_path = root.join("version.json").to_string_lossy().into_owned();
         server_config.master_sync.source_url = url;
         config.servers.insert(ServerRegion::Jp, server_config);
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         let syncer = &syncers[&ServerRegion::Jp];
         match syncer.fetch_remote_version().await {
             Err(AppError::NetworkError(message)) => assert_eq!(
@@ -1465,7 +1473,7 @@ mod tests {
         let mut incomplete: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
         incomplete.master_sync.source_url = "http://127.0.0.1:1".to_string();
         config.servers.insert(ServerRegion::Tw, incomplete);
-        assert!(build_syncers(&config, &HashMap::new(), None, &HashMap::new()).is_empty());
+        assert!(build_syncers(&config, None, &HashMap::new()).is_empty());
 
         let mut settings: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
         settings.master_dir = root.join("master").to_string_lossy().into_owned();
@@ -1479,7 +1487,6 @@ mod tests {
                 ingest_concurrency: crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
                 git_helper: None,
             },
-            None,
             Arc::new(VersionState::new(
                 ServerRegion::Jp,
                 &root.join("missing.json").to_string_lossy(),

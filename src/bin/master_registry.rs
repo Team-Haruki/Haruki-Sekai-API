@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
             )
         })
         .collect();
-    let syncers = build_syncers(&config, &HashMap::new(), master_db, &version_states);
+    let syncers = build_syncers(&config, master_db, &version_states);
     let mut state = if config.registry.state_dsn.trim().is_empty() {
         info!("Registry state: files under {}", config.registry.state_dir);
         RegistryState::new(&config.registry.state_dir)

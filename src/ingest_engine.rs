@@ -1754,7 +1754,7 @@ mod tests {
             // Combination player frames (JP 6.8+); Nuverse 6.4 and EN 6.0 have none.
             ("playerframeparts", &["jp"][..]),
         ]);
-        for region in ["jp", "en", "tw", "kr", "cn"] {
+        for region in crate::config::ServerRegion::ALL.map(|region| region.as_str()) {
             let mut resolved: HashMap<String, Vec<&str>> = HashMap::new();
             for (stem, regions) in &fixture.files {
                 if !regions.split(',').any(|r| r == region) {
