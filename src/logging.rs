@@ -1,10 +1,14 @@
 use std::fmt;
 
 use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::Layer;
 
 const COLOR_GREEN: &str = "\x1b[32m";
 const COLOR_BLUE: &str = "\x1b[34m";
@@ -28,10 +32,57 @@ pub fn init(default_level: &str) {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .or_else(|_| tracing_subscriber::EnvFilter::try_new(&default_directives))
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("haruki_sekai_api=info,warn"));
-    let _ = tracing_subscriber::fmt()
-        .event_format(ColoredFormatter)
-        .with_env_filter(env_filter)
-        .try_init();
+    let _ = subscriber(env_filter, std::io::stdout).try_init();
+}
+
+fn subscriber<W>(
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+) -> impl Subscriber + Send + Sync + 'static
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(SpanFieldsLayer)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .event_format(ColoredFormatter)
+                .with_writer(writer),
+        )
+}
+
+/// Fields of a span as the formatter prints them, recorded once when the
+/// span opens (and on `record`) with the same visitor as event fields.
+#[derive(Default)]
+struct SpanFields(EventVisitor);
+
+/// Stores each span's fields in its extensions so the formatter can show
+/// them on the events inside it (`#[instrument]` puts `region` there).
+struct SpanFieldsLayer;
+
+impl<S> Layer<S> for SpanFieldsLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut fields = SpanFields::default();
+        attrs.record(&mut fields.0);
+        span.extensions_mut().insert(fields);
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut extensions = span.extensions_mut();
+        if let Some(fields) = extensions.get_mut::<SpanFields>() {
+            values.record(&mut fields.0);
+        }
+    }
 }
 
 struct ColoredFormatter;
@@ -43,7 +94,7 @@ where
 {
     fn format_event(
         &self,
-        _ctx: &FmtContext<'_, S, N>,
+        ctx: &FmtContext<'_, S, N>,
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
@@ -55,6 +106,16 @@ where
         let component_color = component_color(component);
         let mut visitor = EventVisitor::default();
         event.record(&mut visitor);
+        // Fields of the enclosing spans, innermost first: the event's own
+        // region/user win, span fields follow the event's. Events outside
+        // any span print exactly as before.
+        if let Some(scope) = ctx.event_scope() {
+            for span in scope {
+                if let Some(fields) = span.extensions().get::<SpanFields>() {
+                    visitor.inherit(&fields.0);
+                }
+            }
+        }
 
         let identity_tags = visitor.identity_tags();
         let after_component = if identity_tags.is_empty() { " " } else { "" };
@@ -101,6 +162,17 @@ struct EventVisitor {
 }
 
 impl EventVisitor {
+    /// Take what an enclosing span knows and this event does not.
+    fn inherit(&mut self, span: &EventVisitor) {
+        if self.region.is_none() {
+            self.region = span.region.clone();
+        }
+        if self.user_id.is_none() {
+            self.user_id = span.user_id.clone();
+        }
+        self.fields.extend(span.fields.iter().cloned());
+    }
+
     fn record_value(&mut self, field: &Field, value: String) {
         match field.name() {
             "message" => {
@@ -218,5 +290,108 @@ fn component_color(component: &str) -> &'static str {
         "crypto" => COLOR_YELLOW,
         "models" | "config" => COLOR_BRIGHT_MAGENTA,
         _ => COLOR_BRIGHT_CYAN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+        type Writer = Buffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl Buffer {
+        /// Output lines with the timestamp cut out.
+        fn lines(&self) -> Vec<String> {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .map(|line| {
+                    let (_, rest) = line.split_once(']').expect("timestamp");
+                    rest.to_string()
+                })
+                .collect()
+        }
+    }
+
+    fn filter() -> tracing_subscriber::EnvFilter {
+        tracing_subscriber::EnvFilter::new("haruki_sekai_api=debug,warn")
+    }
+
+    fn events_without_spans() {
+        tracing::info!(target: "haruki_sekai_api::client::sekai_client", region = "cn", "hello");
+        tracing::warn!(target: "haruki_sekai_api::updater::master", user_id = "42", count = 3, "plain");
+        tracing::error!(target: "haruki_sekai_api", "top");
+    }
+
+    // Lines outside any span keep the exact bytes of the previous
+    // `fmt().event_format(..)` setup.
+    #[test]
+    fn lines_without_spans_are_unchanged() {
+        let current = Buffer::default();
+        tracing::subscriber::with_default(
+            subscriber(filter(), current.clone()),
+            events_without_spans,
+        );
+        let legacy = Buffer::default();
+        let legacy_subscriber = tracing_subscriber::fmt()
+            .event_format(ColoredFormatter)
+            .with_env_filter(filter())
+            .with_writer(legacy.clone())
+            .finish();
+        tracing::subscriber::with_default(legacy_subscriber, events_without_spans);
+        assert_eq!(current.lines(), legacy.lines());
+        assert_eq!(
+            current.lines(),
+            vec![
+                "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mCN\x1b[0m] \x1b[37mhello\x1b[0m",
+                "\x1b[0m[\x1b[38;5;208mWARNING\x1b[0m][\x1b[96mmaster\x1b[0m][\x1b[38;5;51mUser-42\x1b[0m] \x1b[37mplain count=3\x1b[0m",
+                "\x1b[0m[\x1b[31mERROR\x1b[0m][\x1b[96mmain\x1b[0m] \x1b[37mtop\x1b[0m",
+            ]
+        );
+    }
+
+    #[test]
+    fn events_inside_spans_show_the_span_fields() {
+        let out = Buffer::default();
+        tracing::subscriber::with_default(subscriber(filter(), out.clone()), || {
+            let span = tracing::info_span!(
+                target: "haruki_sekai_api::client::sekai_client",
+                "get_game_api",
+                region = ?"Jp",
+                path = "/system"
+            );
+            let _entered = span.enter();
+            tracing::info!(target: "haruki_sekai_api::client::sekai_client", "inside");
+            tracing::info!(target: "haruki_sekai_api::client::sekai_client", region = "kr", "own region wins");
+        });
+        assert_eq!(
+            out.lines(),
+            vec![
+                "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mJP\x1b[0m] \x1b[37minside path=/system\x1b[0m",
+                "\x1b[0m[\x1b[32mINFO\x1b[0m][\x1b[94msekai_client\x1b[0m][\x1b[34mKR\x1b[0m] \x1b[37mown region wins path=/system\x1b[0m",
+            ]
+        );
     }
 }

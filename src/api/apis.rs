@@ -123,6 +123,8 @@ fn decode_cache_entry(entry: &str) -> Option<(u64, &str)> {
 /// How one cached read behaves.
 #[derive(Clone, Copy)]
 struct CachePolicy {
+    /// The `cache` label of this endpoint's cache metrics.
+    kind: &'static str,
     /// Freshness window in seconds; 0 turns the cache off for the endpoint.
     ttl_secs: f64,
     /// How long past the freshness window an entry may still be served while
@@ -246,6 +248,13 @@ async fn proxy_game_api_cached(
         Some((name, value)) => format!("haruki_sekai_resp:{server}:{path}?{name}={value}"),
         None => format!("haruki_sekai_resp:{server}:{path}"),
     };
+    // Metrics only for a known region: the segment is caller input.
+    let region = server.parse::<ServerRegion>().ok();
+    let record = |result: &'static str| {
+        if let Some(region) = region {
+            crate::telemetry::api_cache(region, policy.kind, result);
+        }
+    };
 
     if policy.read && policy.ttl_secs > 0.0 {
         if let Some(entry) = cache_get(state, &cache_key).await {
@@ -255,6 +264,7 @@ async fn proxy_game_api_cached(
                     if !fresh {
                         spawn_revalidation(state, server, path, &cache_key, policy);
                     }
+                    record(if fresh { "hit" } else { "stale" });
                     return Ok(json_string_response(StatusCode::OK, json.to_string()));
                 }
                 // Past its window on an endpoint that never serves stale
@@ -266,6 +276,7 @@ async fn proxy_game_api_cached(
     // An endpoint with no window and no stale allowance is a plain proxy
     // call: nothing is stored, and callers do not share a call or its error.
     if policy.ttl_secs <= 0.0 && policy.max_stale_secs <= 0.0 {
+        record("disabled");
         let (status, json) = fetch_and_cache(state, server, path, &cache_key, policy).await?;
         return Ok(json_string_response(
             StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
@@ -279,12 +290,16 @@ async fn proxy_game_api_cached(
     // caller that joins a call already in flight gets that call's answer
     // rather than starting a second one: it comes from the game, not from
     // the cache, but was requested when the first caller arrived.
-    let (outcome, _is_leader) = state
+    record(if policy.read { "miss" } else { "bypass" });
+    let (outcome, is_leader) = state
         .coalescer
         .coalesce(&cache_key, || {
             fetch_and_cache(state, server, path, &cache_key, policy)
         })
         .await;
+    if let (Some(region), false) = (region, is_leader) {
+        crate::telemetry::api_cache_coalesced(region, policy.kind);
+    }
 
     let (status, json) = outcome?;
     Ok(json_string_response(
@@ -354,6 +369,7 @@ pub async fn get_user_profile(
     // The short window only absorbs repeats of the same profile arriving
     // within seconds of each other; it is never served stale.
     let policy = CachePolicy {
+        kind: "profile",
         ttl_secs: cache_ttls(&state, &server).profile,
         max_stale_secs: 0.0,
         read: query.read_cache()?,
@@ -365,11 +381,13 @@ pub async fn get_user_profile(
 
 /// The policy of the endpoints that serve stale data while refreshing.
 fn swr_policy(
+    kind: &'static str,
     ttl_secs: f64,
     max_stale_secs: f64,
     query: &CacheQuery,
 ) -> Result<CachePolicy, AppError> {
     Ok(CachePolicy {
+        kind,
         ttl_secs,
         max_stale_secs,
         read: query.read_cache()?,
@@ -384,7 +402,7 @@ pub async fn get_system(
     Query(query): Query<CacheQuery>,
 ) -> Result<Response, AppError> {
     let ttls = cache_ttls(&state, &server);
-    let policy = swr_policy(ttls.static_endpoints, ttls.max_stale, &query)?;
+    let policy = swr_policy("system", ttls.static_endpoints, ttls.max_stale, &query)?;
     proxy_game_api_cached(&state, &server, "/system", policy).await
 }
 
@@ -394,7 +412,7 @@ pub async fn get_information(
     Query(query): Query<CacheQuery>,
 ) -> Result<Response, AppError> {
     let ttls = cache_ttls(&state, &server);
-    let policy = swr_policy(ttls.static_endpoints, ttls.max_stale, &query)?;
+    let policy = swr_policy("information", ttls.static_endpoints, ttls.max_stale, &query)?;
     proxy_game_api_cached(&state, &server, "/information", policy).await
 }
 
@@ -428,6 +446,7 @@ pub async fn get_mysekai_housing_competition_list(
         housing_id
     );
     let policy = CachePolicy {
+        kind: "housing_list",
         // A lottery list is a draw: every call gets its own, so only the
         // full list is reused.
         ttl_secs: if is_lottery {
@@ -553,7 +572,12 @@ pub async fn get_event_ranking_top100(
         event_id
     );
     let ttls = cache_ttls(&state, &server);
-    let policy = swr_policy(ttls.ranking_top100, ttls.max_stale, &query)?;
+    let policy = swr_policy(
+        "ranking_top100",
+        ttls.ranking_top100,
+        ttls.max_stale,
+        &query,
+    )?;
     proxy_game_api_cached(&state, &server, &path, policy).await
 }
 
@@ -567,7 +591,12 @@ pub async fn get_event_ranking_border(
     }
     let path = ranking_border_path(&server, &event_id);
     let ttls = cache_ttls(&state, &server);
-    let policy = swr_policy(ttls.ranking_border, ttls.max_stale, &query)?;
+    let policy = swr_policy(
+        "ranking_border",
+        ttls.ranking_border,
+        ttls.max_stale,
+        &query,
+    )?;
     proxy_game_api_cached(&state, &server, &path, policy).await
 }
 
@@ -949,6 +978,96 @@ mod tests {
                 .contains_key(&format!("{base}?isLottery={value}"))
         };
         assert!(cached("False") && !cached("True"));
+    }
+
+    #[tokio::test]
+    async fn cache_results_are_counted_per_endpoint() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let (state, store, _requests) = counting_state("backend: {}").await;
+        let profile = |cache: Option<&str>| {
+            let state = state.clone();
+            let query = CacheQuery {
+                cache: cache.map(str::to_string),
+            };
+            async move {
+                get_user_profile(
+                    State(state),
+                    axum::Extension(None),
+                    Path(("jp".to_string(), "42".to_string())),
+                    Query(query),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        profile(None).await;
+        profile(None).await;
+        profile(Some("false")).await;
+        let jp = ("region", "jp");
+        let count = |cache, result| {
+            capture.counter(
+                names::API_CACHE_REQUESTS,
+                &[jp, ("cache", cache), ("result", result)],
+            )
+        };
+        assert_eq!(
+            (
+                count("profile", "miss"),
+                count("profile", "hit"),
+                count("profile", "bypass")
+            ),
+            (1, 1, 1)
+        );
+
+        let top100 = || {
+            let state = state.clone();
+            async move {
+                get_event_ranking_top100(
+                    State(state),
+                    Path(("jp".to_string(), "9".to_string())),
+                    Query(CacheQuery::default()),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        top100().await;
+        let ranking_key = store
+            .lock()
+            .keys()
+            .find(|k| k.contains("ranking"))
+            .cloned()
+            .unwrap();
+        store
+            .lock()
+            .insert(ranking_key, encode_cache_entry(1, "{\"n\":0}"));
+        top100().await;
+        assert_eq!(count("ranking_top100", "stale"), 1);
+
+        get_mysekai_housing_competition_list(
+            State(state.clone()),
+            Path(("jp".to_string(), "3".to_string())),
+            Query(MySekaiHousingCompetitionListQuery {
+                is_lottery: Some("true".to_string()),
+                cache: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count("housing_list", "disabled"), 1);
+
+        // An unknown region segment is caller input: no series for it.
+        let _ = get_system(
+            State(state.clone()),
+            Path("xx".to_string()),
+            Query(CacheQuery::default()),
+        )
+        .await;
+        assert_eq!(
+            capture.counter(names::API_CACHE_REQUESTS, &[("region", "xx")]),
+            0
+        );
     }
 
     #[tokio::test]

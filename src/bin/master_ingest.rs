@@ -22,6 +22,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 async fn main() -> anyhow::Result<()> {
     let config = Config::load()?;
     logging::init(&config.backend.log_level);
+    haruki_sekai_api::telemetry::install("master_ingest");
     info!(
         "Haruki Master Ingest v{} starting",
         env!("CARGO_PKG_VERSION")
@@ -67,7 +68,12 @@ async fn main() -> anyhow::Result<()> {
     let addr: SocketAddr = ingester.config.listen.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("Ingest listening on {}", addr);
-    server::serve(listener, ingest::http::router(ingester), async {
+    let metrics_token = haruki_sekai_api::telemetry::metrics_token(
+        &config.backend.internal_token,
+        &ingester.config.webhook_token,
+    );
+    let app = ingest::http::router_with_metrics(ingester, metrics_token);
+    server::serve(listener, app, async {
         if let Err(e) = tokio::signal::ctrl_c().await {
             error!("Failed to listen for shutdown signal: {}", e);
         }

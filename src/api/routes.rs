@@ -46,6 +46,10 @@ pub struct HealthResponse {
     pub uptime_secs: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub regions: BTreeMap<&'static str, RegionHealth>,
+    /// Each region router's targets in priority order with their circuit
+    /// breaker state. Informational: it does not change `status`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub routers: BTreeMap<&'static str, Vec<crate::upstream::RouterTargetStatus>>,
 }
 
 pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<HealthResponse> {
@@ -87,12 +91,30 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
     let serving = regions
         .values()
         .all(|region| region.sessions > 0 && !region.gated);
+    let routers = state
+        .routers
+        .iter()
+        .map(|(region, router)| (region.as_str(), router.status()))
+        .collect();
     Json(HealthResponse {
         status: if serving { "ok" } else { "degraded" },
         version: env!("CARGO_PKG_VERSION"),
         uptime_secs: uptime,
         regions,
+        routers,
     })
+}
+
+/// Snapshot gauges for `/metrics`: sessions, egress gate and route, router
+/// breakers. Their values depend on timers, not only on events.
+pub fn refresh_metrics(state: &MainAppState) {
+    for (region, client) in &state.clients {
+        crate::telemetry::sessions(*region, client.session_count());
+        client.egress.publish_metrics();
+    }
+    for router in state.routers.values() {
+        router.publish_metrics();
+    }
 }
 
 /// The default predicate plus a content-type exclusion for octet streams:
@@ -202,6 +224,17 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
             post(internal::post_master_updated),
         );
 
+    // Prometheus scrape endpoint, gated by backend.internal_token like the
+    // internal routes (404 when unset).
+    let metrics_refresh: crate::telemetry::Refresh = {
+        let state = state.clone();
+        Arc::new(move || refresh_metrics(&state))
+    };
+    let metrics_routes = crate::telemetry::router(
+        state.config.backend.internal_token.clone(),
+        Some(metrics_refresh),
+    );
+
     Router::new()
         .merge(public_routes)
         .merge(authed_image_routes)
@@ -213,6 +246,7 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
         .layer(CompressionLayer::new().compress_when(compression_predicate()))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+        .merge(metrics_routes)
 }
 
 #[cfg(test)]
@@ -299,6 +333,83 @@ mod tests {
         assert_eq!(json["regions"]["cn"]["primary"], true);
         assert!(json["regions"]["cn"].get("lastSuccessAt").is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Router state is additive: existing fields and `status` keep their
+    // meaning, a router-only region does not degrade the node.
+    #[tokio::test]
+    async fn health_lists_router_targets_without_changing_status() {
+        let Json(empty) = health_check(State(empty_state())).await;
+        let json = serde_json::to_value(&empty).unwrap();
+        let keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["status", "version", "uptime_secs"],
+            "no new keys when empty"
+        );
+
+        let mut state = Arc::try_unwrap(empty_state()).ok().unwrap();
+        let upstreams = [crate::config::UpstreamConfig {
+            url: "http://127.0.0.1:1".to_string(),
+            token: "t".to_string(),
+            priority: 0,
+            name: "master".to_string(),
+        }];
+        let router = crate::upstream::RegionRouter::new(
+            crate::config::ServerRegion::Kr,
+            None,
+            &upstreams,
+            crate::upstream::build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        state
+            .routers
+            .insert(crate::config::ServerRegion::Kr, Arc::new(router));
+        let Json(health) = health_check(State(Arc::new(state))).await;
+        assert_eq!(health.status, "ok");
+        assert!(health.regions.is_empty());
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(
+            json["routers"]["kr"],
+            serde_json::json!([{
+                "name": "master",
+                "priority": 0,
+                "kind": "remote",
+                "breaker": "closed",
+                "consecutiveFailures": 0
+            }])
+        );
+    }
+
+    async fn get_metrics(app: Router, auth: Option<&str>) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::get("/metrics");
+        if let Some(auth) = auth {
+            req = req.header("authorization", auth);
+        }
+        app.oneshot(req.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_follows_the_internal_token() {
+        // No internal token: the endpoint does not exist.
+        let app = create_router(empty_state());
+        assert_eq!(get_metrics(app, Some("Bearer x")).await, 404);
+
+        let mut state = Arc::try_unwrap(empty_state()).ok().unwrap();
+        state.config.backend.internal_token = "secret".to_string();
+        let app = create_router(Arc::new(state));
+        assert_eq!(get_metrics(app.clone(), None).await, 401);
+        assert_eq!(get_metrics(app.clone(), Some("Bearer wrong")).await, 401);
+        assert_eq!(get_metrics(app, Some("Bearer secret")).await, 200);
     }
 
     #[tokio::test]

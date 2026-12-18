@@ -212,6 +212,7 @@ impl Ingester {
     /// Reconcile one region now (all targets), waiting for a slot.
     pub async fn reconcile_region(&self, region: ServerRegion) -> Vec<(String, TargetOutcome)> {
         let _slot = self.slots.acquire().await;
+        let started = std::time::Instant::now();
         let outcomes = run::reconcile_region(
             &self.registry,
             &self.targets,
@@ -220,9 +221,11 @@ impl Ingester {
             self.config.stage_bytes,
         )
         .await;
+        crate::telemetry::ingest_run_duration(region, started.elapsed());
         let at = chrono::Utc::now().to_rfc3339();
         let mut status = self.status.lock();
         for (target, outcome) in &outcomes {
+            crate::telemetry::ingest_run(target, region, outcome.label());
             if let TargetOutcome::Skipped { reason } = outcome {
                 warn!(
                     "{} Target {} skipped: {}",

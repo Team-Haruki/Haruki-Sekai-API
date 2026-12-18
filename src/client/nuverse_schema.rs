@@ -149,7 +149,10 @@ impl NuverseSchemaStore {
     pub fn restore_master_row(&self, key: &str, row: JsonValue) -> Result<JsonValue, AppError> {
         match self.master.get(key).and_then(|name| self.schema(name)) {
             Some(schema) => restore_json(schema, row, &self.registry),
-            None => Ok(row),
+            None => {
+                crate::telemetry::nuverse_unmapped_master_key(key);
+                Ok(row)
+            }
         }
     }
 
@@ -160,7 +163,10 @@ impl NuverseSchemaStore {
     pub fn restore_master_whole(&self, key: &str, value: JsonValue) -> Result<JsonValue, AppError> {
         match self.master.get(key).and_then(|name| self.schema(name)) {
             Some(schema) => restore_master_value(schema, value, &self.registry),
-            None => Ok(value),
+            None => {
+                crate::telemetry::nuverse_unmapped_master_key(key);
+                Ok(value)
+            }
         }
     }
 
@@ -608,16 +614,21 @@ fn restore_record_array(
     registry: &Registry,
 ) -> Result<JsonValue, AppError> {
     let mut out = JsonMap::new();
+    let mut unmapped = 0u64;
     for (idx, item) in items
         .into_iter()
         .enumerate()
         .filter(|(_, item)| !item.is_null())
     {
         let Some(Some(field_idx)) = schema.int_field_index.get(idx) else {
+            unmapped += 1;
             continue;
         };
         let field = &schema.fields[*field_idx];
         out.insert(field.name.clone(), restore_json(&field.ty, item, registry)?);
+    }
+    if unmapped > 0 {
+        crate::telemetry::nuverse_unmapped_positions(schema.name.as_deref(), unmapped);
     }
     Ok(JsonValue::Object(out))
 }
@@ -865,6 +876,44 @@ mod tests {
         assert_eq!(restored["honorId"], json!(1001));
         assert_eq!(restored["level"], json!(2));
         assert_eq!(restored["obtainedAt"], json!(1711000000_i64));
+    }
+
+    // Values the bundle cannot place are counted (and warned about once):
+    // array positions past a record's schema, master tables without one.
+    #[test]
+    fn counts_values_the_schema_cannot_place() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let schema = json!({
+            "type": "record",
+            "name": "MetricsProbeRecord",
+            "fields": [{"name": "id", "type": "int", "msgpack_key": 0}]
+        });
+        let store = bundle(
+            vec![schema],
+            HashMap::from([("probeRows".to_string(), "MetricsProbeRecord".to_string())]),
+        );
+        let restored = store
+            .restore_master_row("probeRows", json!([7, "new", null, 9]))
+            .unwrap();
+        assert_eq!(restored, json!({"id": 7}));
+        assert_eq!(capture.counter(names::NUVERSE_UNMAPPED_POSITIONS, &[]), 2);
+        store.restore_master_row("probeRows", json!([8])).unwrap();
+        assert_eq!(capture.counter(names::NUVERSE_UNMAPPED_POSITIONS, &[]), 2);
+
+        let key = "metricsProbeUnmappedTable";
+        for _ in 0..3 {
+            assert_eq!(
+                store.restore_master_row(key, json!([1])).unwrap(),
+                json!([1])
+            );
+        }
+        store.restore_master_whole(key, json!([[1]])).unwrap();
+        assert_eq!(
+            capture.counter(names::NUVERSE_UNMAPPED_MASTER_KEYS, &[]),
+            1,
+            "once per key"
+        );
     }
 
     #[test]

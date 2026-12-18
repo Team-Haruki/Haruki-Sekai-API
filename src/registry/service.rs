@@ -412,6 +412,22 @@ impl Registry {
     /// subscribers when it changed. Returns the manifest and whether it was
     /// a new publish.
     pub async fn publish(&self, region: ServerRegion) -> Result<(MasterManifest, bool), AppError> {
+        let result = self.publish_manifest(region).await;
+        crate::telemetry::registry_publish(
+            region,
+            match &result {
+                Ok((_, true)) => "published",
+                Ok((_, false)) => "unchanged",
+                Err(_) => "failed",
+            },
+        );
+        result
+    }
+
+    async fn publish_manifest(
+        &self,
+        region: ServerRegion,
+    ) -> Result<(MasterManifest, bool), AppError> {
         let (manifest, changed, previous) = {
             // The lock covers manifest build and state write only; the
             // subscriber fan-out (up to one client timeout when a peer is

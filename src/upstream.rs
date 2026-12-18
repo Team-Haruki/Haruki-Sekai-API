@@ -24,6 +24,7 @@ use tracing::{info, warn};
 use crate::client::SekaiClient;
 use crate::config::{ServerRegion, UpstreamConfig};
 use crate::error::AppError;
+use crate::telemetry;
 
 /// Consecutive target-fault failures before a target's breaker opens.
 const BREAKER_FAILURE_THRESHOLD: u32 = 3;
@@ -259,6 +260,18 @@ impl CircuitBreaker {
         now_ms() < self.open_until_ms.load(Ordering::Relaxed)
     }
 
+    /// `closed`, `open` (sidelined), or `half_open` (cooldown over, the next
+    /// request probes the target; one more failure re-opens it).
+    fn state(&self) -> &'static str {
+        if self.is_open() {
+            "open"
+        } else if self.consecutive_failures.load(Ordering::Relaxed) >= BREAKER_FAILURE_THRESHOLD {
+            "half_open"
+        } else {
+            "closed"
+        }
+    }
+
     fn on_success(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
         self.open_until_ms.store(0, Ordering::Relaxed);
@@ -377,6 +390,10 @@ enum TargetKind {
 
 struct Target {
     name: String,
+    /// Name in metrics and `/health`: the configured name, `local`, or
+    /// `upstream<n>` (1-based list position) for an unnamed upstream, whose
+    /// `name` is its URL.
+    label: String,
     priority: i32,
     kind: TargetKind,
     breaker: CircuitBreaker,
@@ -409,6 +426,27 @@ impl Target {
     }
 }
 
+/// One router target as `/health` reports it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterTargetStatus {
+    pub name: String,
+    pub priority: i32,
+    /// `local` or `remote`.
+    pub kind: &'static str,
+    /// `closed`, `open` or `half_open`.
+    pub breaker: &'static str,
+    pub consecutive_failures: u32,
+}
+
+fn breaker_gauge(state: &str) -> f64 {
+    match state {
+        "open" => telemetry::BREAKER_OPEN,
+        "half_open" => telemetry::BREAKER_HALF_OPEN,
+        _ => telemetry::BREAKER_CLOSED,
+    }
+}
+
 /// Ordered set of targets serving one region's game API calls.
 pub struct RegionRouter {
     region: ServerRegion,
@@ -431,12 +469,13 @@ impl RegionRouter {
         if let Some((client, priority)) = local {
             targets.push(Target {
                 name: "local".to_string(),
+                label: "local".to_string(),
                 priority,
                 kind: TargetKind::Local(client),
                 breaker: CircuitBreaker::new(),
             });
         }
-        for up in upstreams {
+        for (position, up) in upstreams.iter().enumerate() {
             if up.url.is_empty() {
                 warn!(
                     "{} Skipping upstream with empty url",
@@ -449,8 +488,14 @@ impl RegionRouter {
             } else {
                 up.name.clone()
             };
+            let label = if up.name.is_empty() {
+                format!("upstream{}", position + 1)
+            } else {
+                up.name.clone()
+            };
             targets.push(Target {
                 name,
+                label,
                 priority: up.priority,
                 kind: TargetKind::Remote(RemoteUpstream {
                     name: if up.name.is_empty() {
@@ -532,17 +577,63 @@ impl RegionRouter {
         for target in self.candidates() {
             match target.call_image(&req).await {
                 Ok(bytes) => {
-                    target.breaker.on_success();
+                    self.note_success(target, "image");
                     return Ok(bytes);
                 }
                 Err(e) if is_target_fault(&e) => {
-                    self.note_target_fault(target, &e);
+                    self.note_target_fault(target, "image", &e);
                     last_err = e;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    telemetry::router_request(self.region, &target.label, "image", "game_error");
+                    return Err(e);
+                }
             }
         }
         Err(last_err)
+    }
+
+    /// Every target in priority order with its breaker state.
+    pub fn status(&self) -> Vec<RouterTargetStatus> {
+        self.targets
+            .iter()
+            .map(|target| RouterTargetStatus {
+                name: target.label.clone(),
+                priority: target.priority,
+                kind: match target.kind {
+                    TargetKind::Local(_) => "local",
+                    TargetKind::Remote(_) => "remote",
+                },
+                breaker: target.breaker.state(),
+                consecutive_failures: target.breaker.consecutive_failures.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    /// Refresh the breaker gauges (cooldowns expire without an event).
+    pub fn publish_metrics(&self) {
+        for target in &self.targets {
+            self.publish_breaker(target);
+        }
+    }
+
+    fn publish_breaker(&self, target: &Target) {
+        telemetry::router_breaker_state(
+            self.region,
+            &target.label,
+            breaker_gauge(target.breaker.state()),
+        );
+    }
+
+    /// A call served by any target but the top-priority one (it failed over,
+    /// or its breaker is open) counts as a fallback.
+    fn note_success(&self, target: &Target, kind: &'static str) {
+        target.breaker.on_success();
+        telemetry::router_request(self.region, &target.label, kind, "ok");
+        if !std::ptr::eq(target, &self.targets[0]) {
+            telemetry::router_fallback(self.region, &target.label);
+        }
+        self.publish_breaker(target);
     }
 
     /// Targets in priority order, closed breakers first; targets with open
@@ -554,8 +645,13 @@ impl RegionRouter {
         closed.chain(open)
     }
 
-    fn note_target_fault(&self, target: &Target, e: &AppError) {
+    fn note_target_fault(&self, target: &Target, kind: &'static str, e: &AppError) {
         let opened = target.breaker.on_failure();
+        telemetry::router_request(self.region, &target.label, kind, "target_fault");
+        if opened {
+            telemetry::router_breaker_opened(self.region, &target.label);
+        }
+        self.publish_breaker(target);
         warn!(
             "{} Target '{}' failed ({}){}, trying next",
             self.region.as_str().to_uppercase(),
@@ -572,14 +668,17 @@ impl RegionRouter {
         for target in self.candidates() {
             match target.call(req).await {
                 Ok(result) => {
-                    target.breaker.on_success();
+                    self.note_success(target, "api");
                     return Ok(result);
                 }
                 Err(e) if is_target_fault(&e) => {
-                    self.note_target_fault(target, &e);
+                    self.note_target_fault(target, "api", &e);
                     last_err = e;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    telemetry::router_request(self.region, &target.label, "api", "game_error");
+                    return Err(e);
+                }
             }
         }
         Err(last_err)
@@ -928,6 +1027,107 @@ mod tests {
             ));
             server.abort();
         }
+    }
+
+    // Failover, the breaker and its states are visible in metrics and in
+    // `status()` (what `/health` lists); an unnamed upstream is labelled by
+    // position, never by its URL.
+    #[tokio::test]
+    async fn router_reports_fallbacks_and_breaker_state() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let api_body = serde_json::to_vec(&InternalApiResponse {
+            ok: true,
+            status: None,
+            data: Some(serde_json::json!({"remote": true})),
+            kind: None,
+            message: None,
+        })
+        .unwrap();
+        let (api_url, api_server) = spawn_mock(MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: api_body,
+        })
+        .await;
+        let configs = [
+            UpstreamConfig {
+                url: "http://127.0.0.1:1".to_string(),
+                token: String::new(),
+                priority: 0,
+                name: "broken".to_string(),
+            },
+            UpstreamConfig {
+                url: api_url.clone(),
+                token: "token".to_string(),
+                priority: 1,
+                name: String::new(),
+            },
+        ];
+        let router = RegionRouter::new(
+            ServerRegion::Tw,
+            None,
+            &configs,
+            build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            router.get_game_api("/system", None).await.unwrap();
+        }
+        let tw = ("region", "tw");
+        assert_eq!(
+            capture.counter(
+                names::ROUTER_REQUESTS,
+                &[tw, ("target", "broken"), ("outcome", "target_fault")]
+            ),
+            u64::from(BREAKER_FAILURE_THRESHOLD)
+        );
+        assert_eq!(
+            capture.counter(names::ROUTER_FALLBACKS, &[tw, ("target", "upstream2")]),
+            u64::from(BREAKER_FAILURE_THRESHOLD)
+        );
+        assert_eq!(
+            capture.counter(names::ROUTER_BREAKER_OPENS, &[tw, ("target", "broken")]),
+            1
+        );
+        assert_eq!(
+            capture.gauge(names::ROUTER_BREAKER_STATE, &[tw, ("target", "broken")]),
+            Some(crate::telemetry::BREAKER_OPEN)
+        );
+
+        // Open: the broken target is skipped; still a fallback.
+        router.get_game_api("/system", None).await.unwrap();
+        assert_eq!(
+            capture.counter(
+                names::ROUTER_REQUESTS,
+                &[tw, ("target", "upstream2"), ("outcome", "ok")]
+            ),
+            u64::from(BREAKER_FAILURE_THRESHOLD) + 1
+        );
+        let status = router.status();
+        assert_eq!(status[0].name, "broken");
+        assert_eq!((status[0].breaker, status[0].kind), ("open", "remote"));
+        assert_eq!(status[0].consecutive_failures, BREAKER_FAILURE_THRESHOLD);
+        assert_eq!(
+            (status[1].name.as_str(), status[1].breaker),
+            ("upstream2", "closed")
+        );
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json[0]["consecutiveFailures"], BREAKER_FAILURE_THRESHOLD);
+        assert!(!json.to_string().contains(&api_url), "no URLs in /health");
+
+        // Cooldown over: half-open until the next request decides.
+        router.targets[0]
+            .breaker
+            .open_until_ms
+            .store(0, Ordering::Relaxed);
+        router.publish_metrics();
+        assert_eq!(router.status()[0].breaker, "half_open");
+        assert_eq!(
+            capture.gauge(names::ROUTER_BREAKER_STATE, &[tw, ("target", "broken")]),
+            Some(crate::telemetry::BREAKER_HALF_OPEN)
+        );
+        api_server.abort();
     }
 
     #[tokio::test]

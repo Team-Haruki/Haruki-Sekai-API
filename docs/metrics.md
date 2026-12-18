@@ -1,0 +1,151 @@
+# Prometheus metrics
+
+`haruki-sekai-api`, `master_registry` and `master_ingest` serve Prometheus metrics on
+`GET /metrics` of their HTTP listener (text format 0.0.4, `Cache-Control: no-store`). The
+code is `src/telemetry.rs`: every metric goes through the `metrics` facade, and each of those
+binaries installs one Prometheus recorder at startup. Other binaries (`run_ingest`,
+`egress_relay`, the benches) install none, so their metric calls are no-ops.
+
+## Access
+
+`/metrics` is gated like `/internal/*`: `Authorization: Bearer <token>`, compared in
+constant time. With no token configured the endpoint answers **404**, a wrong or missing
+bearer **401**. There is no unauthenticated variant.
+
+| Binary | Token |
+|---|---|
+| `haruki-sekai-api` | `backend.internal_token` |
+| `master_registry` | `backend.internal_token`, else `registry.token` |
+| `master_ingest` | `backend.internal_token`, else `ingest.webhook_token` |
+
+No new config key: a node that already has its internal (or admin/webhook) token gets
+`/metrics` on the next start. Scrape it over the private network only, like `/internal`.
+
+```yaml
+scrape_configs:
+  - job_name: haruki-sekai-api
+    authorization:
+      credentials_file: /etc/prometheus/haruki-internal-token
+    static_configs:
+      - targets: ["<node>:9999"]
+```
+
+## Labels
+
+Only small, bounded label sets: `region` (`jp`, `en`, `tw`, `kr`, `cn`), names from the
+config (egress `route`, router `target`, ingest `target`), error kinds (`AppError::kind()`),
+and fixed sets listed below. Never a user id, uid, token, URL or free-form path. A router
+target that has no `name` in `upstreams` is labelled `upstream<n>` (its 1-based position in
+the list), not by its URL.
+
+Gauges that describe state driven by timers (the egress gate, breaker cooldowns, session
+counts) are refreshed on every scrape of the API server, so they are current even when no
+event happened since.
+
+## Metrics
+
+### Process
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_build_info` | gauge | `binary`, `version` | Always 1 |
+
+### Game client (`haruki-sekai-api`)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_login_attempts_total` | counter | `region` | Login requests sent to the game, on any route, standby and failback probes and the master producer's check included: the login rate an egress IP shows |
+| `haruki_sekai_login_success_total` | counter | `region` | Logins the game accepted |
+| `haruki_sekai_login_failures_total` | counter | `region`, `reason` | Failed logins. `reason` is the error kind (`session_error` for a CP login refused with 403, `upgrade_required`, `network`, ...) or `http_<status>` for an unexpected 4xx/5xx |
+| `haruki_sekai_login_gate_rejections_total` | counter | `region` | Logins refused locally because the login gate is closed (nothing was sent) |
+| `haruki_sekai_relogins_total` | counter | `region`, `trigger` | Recoveries that went for a new login: `403` (session rejected), `426` (upgrade required; versions refreshed first), `xml403` (cookies expired; a cookie refresh), `provider` (a Provider credential re-read after a rejected login), `first_use` (a session without a usable token, e.g. after an egress switch). The gate may still refuse the login itself |
+| `haruki_sekai_futile_recoveries_total` | counter | `region`, `kind` | A relogin succeeded but the game rejected the retried call with the same error (`kind`) |
+| `haruki_sekai_sessions` | gauge | `region` | Account sessions in the pool (refreshed on scrape) |
+| `haruki_sekai_egress_gate_closed` | gauge | `region` | 1 while the login gate refuses logins |
+| `haruki_sekai_egress_gate_closures_total` | counter | `region`, `cause` | Gate closures: `login` (logins failed on every probed route) or `futile` (futile relogins) |
+| `haruki_sekai_egress_active_route` | gauge | `region`, `route` | 1 for the active egress route, 0 for the others (`default` on a region without `egress`) |
+| `haruki_sekai_egress_switches_total` | counter | `region`, `route` | Switches to `route` (failover, failback or operator) |
+| `haruki_sekai_egress_probes_total` | counter | `region`, `route`, `kind`, `outcome` | Probe logins: `kind` `standby` (failover evaluation) or `failback` (primary check); `outcome` `success` / `failure` |
+| `haruki_sekai_api_lock_wait_seconds` | histogram | `region` | Time a game call waited for its account's api lock |
+| `haruki_sekai_api_lock_waiters` | gauge | `region` | Calls currently queued on an account api lock |
+| `haruki_sekai_game_api_requests_total` | counter | `region`, `endpoint`, `outcome` | Game API calls executed on this node's client, recovery included. `outcome` is `ok` or the error kind |
+| `haruki_sekai_game_api_duration_seconds` | histogram | `region`, `endpoint` | Duration of those calls (retries and recoveries included) |
+
+`endpoint` is one of `profile`, `system`, `information`, `ranking`, `ranking_border`,
+`housing_competition`, `custom_music_score`, `mysekai_photo`, `master` (CP master
+splits), `login_metadata`, `other`.
+
+### Region router (`haruki-sekai-api`)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_router_requests_total` | counter | `region`, `target`, `kind`, `outcome` | Attempts per target. `kind`: `api` / `image`; `outcome`: `ok`, `target_fault` (failed over, counts toward the breaker), `game_error` (returned as is) |
+| `haruki_sekai_router_fallbacks_total` | counter | `region`, `target` | Calls served by a target other than the top-priority one (it failed over, or its breaker was open). On a standby node whose master is the top target this is the local serving rate |
+| `haruki_sekai_router_breaker_state` | gauge | `region`, `target` | 0 closed, 1 open, 2 half-open (cooldown over, the next call probes it) |
+| `haruki_sekai_router_breaker_opens_total` | counter | `region`, `target` | Breaker (re-)openings |
+
+### API response cache (`haruki-sekai-api`)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_api_cache_requests_total` | counter | `region`, `cache`, `result` | Cached-endpoint requests. `result`: `hit` (fresh), `stale` (served stale, refresh started), `miss` (no usable entry; also every request when Redis is off), `bypass` (`?cache=false`), `disabled` (no window for the endpoint, e.g. a lottery housing list) |
+| `haruki_sekai_api_cache_coalesced_total` | counter | `region`, `cache` | Requests that joined another request's in-flight upstream call |
+
+`cache`: `profile`, `system`, `information`, `ranking_top100`, `ranking_border`,
+`housing_list`. A request whose `{server}` segment is not a known region is not counted.
+
+### Master producer (`haruki-sekai-api`)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_master_runs_total` | counter | `region`, `result` | Update checks: `ok` (new master data written), `no_change`, `failed`. A check skipped because one is still running is not counted |
+| `haruki_sekai_master_last_run_timestamp_seconds` | gauge | `region` | Unix time the last check finished |
+| `haruki_sekai_master_last_result` | gauge | `region`, `result` | 1 for the last check's result, 0 for the other two |
+| `haruki_sekai_master_run_duration_seconds` | histogram | `region` | Check duration |
+| `haruki_sekai_master_data_version_info` | gauge | `region`, `data_version` | 1 for the data version last written to the version file; the version it replaced (in this process) drops to 0. Query with `== 1` |
+| `haruki_sekai_master_download_bytes_total` | counter | `region` | Encrypted master payload bytes downloaded (CP splits, Nuverse blob) |
+
+### Registry (`master_registry`)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_registry_publishes_total` | counter | `region`, `outcome` | Publish attempts: `published` (new `current`), `unchanged`, `failed` |
+| `haruki_sekai_registry_last_publish_timestamp_seconds` | gauge | `region` | Unix time of the last publish that changed `current` |
+| `haruki_sekai_registry_blob_read_errors_total` | counter | `op` | `pg` blob store read failures (`file`: one blob, served from disk when possible; `bundle`: a manifest's blobs) |
+
+### Ingest (`master_ingest`)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_ingest_runs_total` | counter | `target`, `region`, `result` | Per-target outcome of a region run: `up_to_date`, `ingested`, `busy`, `skipped`, `failed` |
+| `haruki_sekai_ingest_last_run_timestamp_seconds` | gauge | `target`, `region` | Unix time of the last run for that target |
+| `haruki_sekai_ingest_rows_written_total` | counter | `target`, `region` | Rows written by runs that committed (a failed staged run's committed tables are not counted) |
+| `haruki_sekai_ingest_run_duration_seconds` | histogram | `region` | Duration of a region run (all targets) |
+
+### Nuverse restoration (any binary that decodes Nuverse data)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `haruki_sekai_nuverse_unmapped_master_keys_total` | counter | — | Distinct master tables seen without an entry in the schema bundle (passed through unrestored); counted once per key per process |
+| `haruki_sekai_nuverse_unmapped_array_positions_total` | counter | — | Non-null values in a record array at positions its schema has no field for (the array is longer than the schema, or has a gap): they are dropped |
+
+Both also log one warning per key (table or record schema) per process, naming it. Either
+rising means the schema bundle is behind the game: regenerate it
+(`docs/nuverse-schema-guide.md`).
+
+## Histogram buckets
+
+- `haruki_sekai_game_api_duration_seconds`, `haruki_sekai_api_lock_wait_seconds`:
+  5 ms … 60 s
+- `haruki_sekai_master_run_duration_seconds`, `haruki_sekai_ingest_run_duration_seconds`:
+  0.5 s … 30 min
+
+## Suggested alerts
+
+- `haruki_sekai_egress_gate_closed == 1` for a few minutes
+- `rate(haruki_sekai_login_attempts_total[5m])` well above its baseline (a relogin loop is
+  what got an egress IP refused on 2026-11-12)
+- `haruki_sekai_router_breaker_state == 1`
+- `haruki_sekai_master_last_result{result="failed"} == 1` for several checks, or
+  `time() - haruki_sekai_master_last_run_timestamp_seconds` far above the cron interval
+- `increase(haruki_sekai_nuverse_unmapped_array_positions_total[1h]) > 0`

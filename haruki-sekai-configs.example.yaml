@@ -30,6 +30,8 @@ backend:
   sekai_user_jwt_signing_key: ""
   # Shared secret other Haruki nodes must present (Authorization: Bearer ...)
   # to call this node's /internal/* endpoints. Empty disables them entirely.
+  # It also gates GET /metrics (Prometheus, docs/metrics.md) on this server and,
+  # when set, on master_registry and master_ingest started with this file.
   internal_token: ""
   enable_trust_proxy: true
   trusted_proxies:
@@ -58,6 +60,7 @@ registry: # master data manager (`master_registry` binary); ignored by the API s
   host: "0.0.0.0"
   port: 9998
   token: "" # bearer for PUT/POST endpoints and owner webhooks; empty disables them
+  # (also GET /metrics when backend.internal_token is empty)
   state_dir: "./Data/registry" # manifests, publish history, app-identity overrides
   # Registry state in a database instead of JSON files under state_dir (PostgreSQL in production;
   # tables registry_state + registry_publish_history are created on start). Empty keeps the files.
@@ -96,6 +99,7 @@ ingest: # registry-driven ingest (`master_ingest` binary); absent = role off. Ig
   registry_url: "http://127.0.0.1:9998" # reads only current and blob/{sha256}
   listen: "127.0.0.1:9997" # POST /internal/master-updated, POST /v1/ingest/{target}/{region}/allow-shrink, GET /health
   webhook_token: "" # bearer on both POSTs (= the registry's subscribers[].token); empty = webhook off (404)
+  # (also GET /metrics when backend.internal_token is empty)
   reconcile_cron: "0 */5 * * * *" # fallback reconcile of every region; "" disables the timer
   parse_concurrency: 2 # regions reconciled at once (memory knob: a few ~1 MiB row batches per target per region)
   stage_tables: 25 # a run rewriting more tables than this (or stage_bytes of JSON) commits per table

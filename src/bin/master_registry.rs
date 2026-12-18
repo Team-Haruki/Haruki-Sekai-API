@@ -27,6 +27,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 async fn main() -> anyhow::Result<()> {
     let config = Config::load()?;
     logging::init(&config.backend.log_level);
+    haruki_sekai_api::telemetry::install("master_registry");
     info!(
         "Haruki Master Registry v{} starting",
         env!("CARGO_PKG_VERSION")
