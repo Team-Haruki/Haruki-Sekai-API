@@ -69,7 +69,7 @@ metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 [dev-dependencies]
 # Parses the scheduler's cron expressions the way tokio-cron-scheduler does.
-croner = "3"
+croner = "4"
 # Keepalive getters for the `server` unit test (not available on Windows).
 socket2 = { version = "0.6", features = ["all"] }
 
