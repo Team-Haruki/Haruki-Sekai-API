@@ -29,14 +29,14 @@ use super::master::{
     AppIdentity,
 };
 use super::prune::{prune_stale_master_files, PrunePolicy};
-use crate::client::helper::VersionInfo;
 use crate::client::SekaiClient;
 use crate::config::{Config, ServerRegion};
 use crate::error::AppError;
+use sekai_core::version::VersionInfo;
 
-/// Name of the tar entry carrying the owner's version file. Uses characters
-/// that can never collide with a master table name.
-pub const BUNDLE_VERSION_ENTRY: &str = "__haruki_version__.json";
+/// Name of the tar entry carrying the owner's version file (defined with the
+/// bundle format in `sekai-core`).
+pub use sekai_core::manifest::BUNDLE_VERSION_ENTRY;
 
 /// A bundle's embedded version (when present) and its master file names.
 type UnpackedBundle = (Option<VersionInfo>, HashSet<String>);
@@ -401,7 +401,7 @@ impl MasterSyncer {
         ));
         let result = async {
             let mut file = tokio::io::BufWriter::with_capacity(
-                crate::utils::FILE_STREAM_CHUNK,
+                sekai_core::fs::FILE_STREAM_CHUNK,
                 tokio::fs::File::create(&tmp_tar).await?,
             );
             let mut stream = resp.bytes_stream();

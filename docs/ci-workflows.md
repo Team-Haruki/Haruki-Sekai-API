@@ -21,7 +21,7 @@ while the main branch never prepared native release binaries.
 
 | Workflow / job | PR | main | Version tag |
 | --- | --- | --- | --- |
-| CI / Rust | fmt + Clippy (main crate and `tools/ent_generator`); tests once under cargo-llvm-cov with Postgres, incl. the ignored `ingest::tests postgres` tests; MSRV 1.94 `cargo check` | Same; saves the Rust caches | — |
+| CI / Rust | fmt + Clippy (every workspace member, and `tools/ent_generator`); tests once under cargo-llvm-cov with Postgres, incl. the ignored `ingest::tests postgres` tests; MSRV 1.94 `cargo check` | Same; saves the Rust caches | — |
 | CI / Python tools | unittest + coverage | Same | — |
 | CI / Sonar | Scans the uploaded coverage (no second test run) | Same | — |
 | CI / Docker | Build only, when Docker inputs change; reads the registry cache | Runs in parallel with the tests; pushes `:sha-<sha>`, `:sha-<sha7>` as soon as the build finishes; writes the registry cache | — |
@@ -38,14 +38,16 @@ never points at a commit that failed CI.
 
 Docker uses cargo-chef 0.1.78 with the same Rust base for planning and building.
 Its recipe isolates dependency compilation (including masking local package
-versions) from application source changes. Only Cargo inputs, `src`, the
-schema and committed structures enter the build context. Registry cache
+versions) from application source changes. Only Cargo inputs, `src`,
+`crates` (the workspace's leaf crates), the schema and committed structures
+enter the build context. Registry cache
 `ghcr.io/team-haruki/haruki-sekai-api:buildcache` replaces the per-ref GHA
 BuildKit cache; only main writes it. PRs and tags do not save large Rust caches.
 Coverage is produced by the single CI test run and handed to Sonar as an artifact.
 
-Native archives contain the API, registry, ingester, standalone ingest command
-and `schema_info.json`. Benchmark executables are not release targets. Release
+Native archives contain the API, registry, ingester, standalone ingest command,
+egress relay, `schema_info.json` and `Data/structures` (the Nuverse schema
+assets, at the same relative path as in the image). Benchmark executables are not release targets. Release
 archive artifacts are kept for one day and Docker build records for three; published GitHub
 Release assets are independent of that temporary retention.
 

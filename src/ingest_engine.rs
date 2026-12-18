@@ -20,11 +20,8 @@ pub(crate) type ColumnTypeMap = HashMap<String, String>;
 pub(crate) type UniqueKeys = Vec<Vec<String>>;
 type SchemaMap = HashMap<String, (ColumnTypeMap, UniqueKeys)>;
 
-/// Files ingested concurrently by default. Each in-flight file holds at most
-/// a few row batches in memory, so this bounds the ingest footprint on a
-/// shared node; raise it via `master_database.ingest_concurrency` where RAM
-/// allows.
-pub const DEFAULT_INGEST_CONCURRENCY: usize = 2;
+/// Files ingested concurrently by default (defined with the config default).
+pub use crate::config::DEFAULT_INGEST_CONCURRENCY;
 /// Rows parsed per batch before they are turned into an INSERT.
 pub(crate) const ROWS_PER_BATCH: usize = 2_000;
 /// Estimated in-memory size (see [`approx_value_bytes`]) at which a batch is

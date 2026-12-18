@@ -101,24 +101,13 @@ fn cache_ttls(state: &AppState, server: &str) -> crate::config::CacheTtlConfig {
         .unwrap_or_default()
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-/// Cache entries are `<fresh_until_ms>|<json>`: the Redis TTL spans freshness
-/// plus the stale window, and the embedded timestamp splits the two so a read
-/// can tell a fresh hit from a stale one (undecodable entries read as a miss).
-fn encode_cache_entry(fresh_until_ms: u64, json: &str) -> String {
-    format!("{fresh_until_ms}|{json}")
-}
-
-fn decode_cache_entry(entry: &str) -> Option<(u64, &str)> {
-    let (fresh_until, json) = entry.split_once('|')?;
-    Some((fresh_until.parse().ok()?, json))
-}
+// Cache entries are `<fresh_until_ms>|<json>` (`sekai_http::swr`): the Redis
+// TTL spans freshness plus the stale window, and the embedded timestamp splits
+// the two so a read can tell a fresh hit from a stale one (undecodable entries
+// read as a miss).
+use sekai_http::swr::{
+    decode_entry as decode_cache_entry, encode_entry as encode_cache_entry, now_ms,
+};
 
 /// How one cached read behaves.
 #[derive(Clone, Copy)]

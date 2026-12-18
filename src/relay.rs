@@ -107,7 +107,9 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// after about two minutes, and the tunnel and its two sockets are released
 /// instead of piling up.
 fn enable_keepalive(stream: &TcpStream) {
-    if let Err(e) = crate::server::set_tcp_keepalive(stream, &crate::server::default_keepalive()) {
+    if let Err(e) =
+        sekai_http::server::set_tcp_keepalive(stream, &sekai_http::server::default_keepalive())
+    {
         debug!("Relay could not enable TCP keepalive: {}", e);
     }
 }

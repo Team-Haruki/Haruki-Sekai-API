@@ -1,5 +1,6 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use sekai_core::ErrorKind;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Error)]
@@ -73,28 +74,33 @@ impl AppError {
     /// upstream-forwarding envelope so a remote node's failure class survives
     /// the HTTP hop and the primary can classify it (failover vs terminal).
     pub fn kind(&self) -> &'static str {
+        self.error_kind().as_str()
+    }
+
+    /// The wire class of this error (`sekai_core::ErrorKind`).
+    pub fn error_kind(&self) -> ErrorKind {
         match self {
-            AppError::SessionError => "session_error",
-            AppError::CookieExpired => "cookie_expired",
-            AppError::UpgradeRequired => "upgrade_required",
-            AppError::UnderMaintenance => "under_maintenance",
-            AppError::SignatureError => "signature_error",
-            AppError::NoAccountError => "no_account",
-            AppError::NoClientAvailable => "no_client",
-            AppError::InvalidServerRegion(_) => "invalid_server_region",
-            AppError::InvalidHttpStatus(_) => "invalid_http_status",
-            AppError::CryptoError(_) => "crypto",
-            AppError::ParseError(_) => "parse",
-            AppError::UpstreamData(_) => "upstream_data",
-            AppError::NetworkError(_) => "network",
-            AppError::DatabaseError(_) => "database",
-            AppError::RedisError(_) => "redis",
-            AppError::IoError(_) => "io",
-            AppError::AuthError(_) => "auth",
-            AppError::NotFound(_) => "not_found",
-            AppError::Forbidden(_) => "forbidden",
-            AppError::Internal(_) => "internal",
-            AppError::Unknown { .. } => "unknown",
+            AppError::SessionError => ErrorKind::SessionError,
+            AppError::CookieExpired => ErrorKind::CookieExpired,
+            AppError::UpgradeRequired => ErrorKind::UpgradeRequired,
+            AppError::UnderMaintenance => ErrorKind::UnderMaintenance,
+            AppError::SignatureError => ErrorKind::SignatureError,
+            AppError::NoAccountError => ErrorKind::NoAccount,
+            AppError::NoClientAvailable => ErrorKind::NoClient,
+            AppError::InvalidServerRegion(_) => ErrorKind::InvalidServerRegion,
+            AppError::InvalidHttpStatus(_) => ErrorKind::InvalidHttpStatus,
+            AppError::CryptoError(_) => ErrorKind::Crypto,
+            AppError::ParseError(_) => ErrorKind::Parse,
+            AppError::UpstreamData(_) => ErrorKind::UpstreamData,
+            AppError::NetworkError(_) => ErrorKind::Network,
+            AppError::DatabaseError(_) => ErrorKind::Database,
+            AppError::RedisError(_) => ErrorKind::Redis,
+            AppError::IoError(_) => ErrorKind::Io,
+            AppError::AuthError(_) => ErrorKind::Auth,
+            AppError::NotFound(_) => ErrorKind::NotFound,
+            AppError::Forbidden(_) => ErrorKind::Forbidden,
+            AppError::Internal(_) => ErrorKind::Internal,
+            AppError::Unknown { .. } => ErrorKind::Unknown,
         }
     }
 
@@ -102,32 +108,34 @@ impl AppError {
     /// Inverse of `kind()` up to message contents; an unrecognized kind (e.g.
     /// from a newer remote node) degrades to `Internal` rather than failing.
     pub fn from_kind(kind: &str, status: Option<u16>, message: String) -> Self {
-        match kind {
-            "session_error" => AppError::SessionError,
-            "cookie_expired" => AppError::CookieExpired,
-            "upgrade_required" => AppError::UpgradeRequired,
-            "under_maintenance" => AppError::UnderMaintenance,
-            "signature_error" => AppError::SignatureError,
-            "no_account" => AppError::NoAccountError,
-            "no_client" => AppError::NoClientAvailable,
-            "invalid_server_region" => AppError::InvalidServerRegion(message),
-            "invalid_http_status" => AppError::InvalidHttpStatus(status.unwrap_or(0)),
-            "crypto" => AppError::CryptoError(message),
-            "parse" => AppError::ParseError(message),
-            "upstream_data" => AppError::UpstreamData(message),
-            "network" => AppError::NetworkError(message),
-            "database" => AppError::DatabaseError(message),
-            "redis" => AppError::RedisError(message),
-            "io" => AppError::IoError(message),
-            "auth" => AppError::AuthError(message),
-            "not_found" => AppError::NotFound(message),
-            "forbidden" => AppError::Forbidden(message),
-            "internal" => AppError::Internal(message),
-            "unknown" => AppError::Unknown {
+        let Some(parsed) = ErrorKind::parse(kind) else {
+            return AppError::Internal(format!("unrecognized error kind '{kind}': {message}"));
+        };
+        match parsed {
+            ErrorKind::SessionError => AppError::SessionError,
+            ErrorKind::CookieExpired => AppError::CookieExpired,
+            ErrorKind::UpgradeRequired => AppError::UpgradeRequired,
+            ErrorKind::UnderMaintenance => AppError::UnderMaintenance,
+            ErrorKind::SignatureError => AppError::SignatureError,
+            ErrorKind::NoAccount => AppError::NoAccountError,
+            ErrorKind::NoClient => AppError::NoClientAvailable,
+            ErrorKind::InvalidServerRegion => AppError::InvalidServerRegion(message),
+            ErrorKind::InvalidHttpStatus => AppError::InvalidHttpStatus(status.unwrap_or(0)),
+            ErrorKind::Crypto => AppError::CryptoError(message),
+            ErrorKind::Parse => AppError::ParseError(message),
+            ErrorKind::UpstreamData => AppError::UpstreamData(message),
+            ErrorKind::Network => AppError::NetworkError(message),
+            ErrorKind::Database => AppError::DatabaseError(message),
+            ErrorKind::Redis => AppError::RedisError(message),
+            ErrorKind::Io => AppError::IoError(message),
+            ErrorKind::Auth => AppError::AuthError(message),
+            ErrorKind::NotFound => AppError::NotFound(message),
+            ErrorKind::Forbidden => AppError::Forbidden(message),
+            ErrorKind::Internal => AppError::Internal(message),
+            ErrorKind::Unknown => AppError::Unknown {
                 status: status.unwrap_or(0),
                 body: message,
             },
-            other => AppError::Internal(format!("unrecognized error kind '{other}': {message}")),
         }
     }
 
@@ -220,6 +228,31 @@ impl From<rmp_serde::encode::Error> for AppError {
     }
 }
 
+/// Each core error class maps onto the application error it was before the
+/// helper moved to `sekai-core`, with the same message.
+impl From<sekai_core::CoreError> for AppError {
+    fn from(e: sekai_core::CoreError) -> Self {
+        match e {
+            sekai_core::CoreError::Io(message) => AppError::IoError(message),
+            sekai_core::CoreError::Parse(message) => AppError::ParseError(message),
+            sekai_core::CoreError::NotFound(message) => AppError::NotFound(message),
+        }
+    }
+}
+
+/// Each codec error class maps onto the application error it was before the
+/// codec moved to `sekai-crypto`, with the same message.
+impl From<sekai_crypto::Error> for AppError {
+    fn from(e: sekai_crypto::Error) -> Self {
+        match e {
+            sekai_crypto::Error::Crypto(message) => AppError::CryptoError(message),
+            sekai_crypto::Error::Decode(message) => AppError::UpstreamData(message),
+            sekai_crypto::Error::Encode(message) => AppError::ParseError(message),
+            sekai_crypto::Error::Io(message) => AppError::IoError(message),
+        }
+    }
+}
+
 impl From<std::io::Error> for AppError {
     fn from(e: std::io::Error) -> Self {
         AppError::IoError(e.to_string())
@@ -288,6 +321,43 @@ mod tests {
             AppError::from_kind("future_kind", None, "detail".to_string()),
             AppError::Internal(message) if message.contains("future_kind")
         ));
+    }
+
+    // A core helper's error becomes the application error of the same class
+    // with the same message, so moving a helper changed no response body.
+    #[test]
+    fn core_errors_map_to_the_same_app_errors() {
+        use sekai_core::CoreError;
+        let core = CoreError::Io("version file: gone".to_string());
+        let text = core.to_string();
+        let io = AppError::from(core);
+        assert!(matches!(&io, AppError::IoError(m) if m == "version file: gone"));
+        assert_eq!(io.to_string(), "IO error: version file: gone");
+        assert_eq!(io.to_string(), text);
+        assert!(matches!(
+            AppError::from(CoreError::Parse("p".to_string())),
+            AppError::ParseError(m) if m == "p"
+        ));
+        assert!(matches!(
+            AppError::from(CoreError::NotFound("master directory is empty".to_string())),
+            AppError::NotFound(m) if m == "master directory is empty"
+        ));
+    }
+
+    #[test]
+    fn codec_errors_map_to_the_same_app_errors() {
+        use sekai_crypto::Error;
+        for (error, kind) in [
+            (Error::Crypto("c".to_string()), "crypto"),
+            (Error::Decode("d".to_string()), "upstream_data"),
+            (Error::Encode("e".to_string()), "parse"),
+            (Error::Io("i".to_string()), "io"),
+        ] {
+            let text = error.to_string();
+            let app = AppError::from(error);
+            assert_eq!(app.kind(), kind);
+            assert_eq!(app.to_string(), text);
+        }
     }
 
     #[test]

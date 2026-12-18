@@ -14,11 +14,8 @@ use haruki_sekai_api::db;
 use haruki_sekai_api::registry::blobs::open_blob_store;
 use haruki_sekai_api::registry::state::RegistryState;
 use haruki_sekai_api::registry::{http, Registry};
-use haruki_sekai_api::server;
 use haruki_sekai_api::updater::sync::build_syncers;
-
-#[path = "../logging.rs"]
-mod logging;
+use sekai_http::server;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -26,7 +23,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::load()?;
-    logging::init(&config.backend.log_level);
+    sekai_http::logging::init(&config.backend.log_level);
     haruki_sekai_api::telemetry::install("master_registry");
     info!(
         "Haruki Master Registry v{} starting",

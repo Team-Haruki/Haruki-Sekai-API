@@ -1528,8 +1528,6 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
- "hyper",
- "hyper-util",
  "indexmap",
  "jsonwebtoken",
  "libc",
@@ -1547,10 +1545,12 @@ dependencies = [
  "rmp-serde",
  "rmpv",
  "sea-orm",
+ "sekai-core",
+ "sekai-crypto",
+ "sekai-http",
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "socket2",
  "sonic-rs",
  "tar",
  "thiserror 2.0.21",
@@ -4158,6 +4158,66 @@ checksum = "cc1f0cbffaac4852523ce30d8bd3c5cdc873501d96ff467ca09b6767bb8cd5c0"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "sekai-core"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sonic-rs",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "yaml_serde",
+]
+
+[[package]]
+name = "sekai-crypto"
+version = "0.0.0"
+dependencies = [
+ "aes 0.9.4",
+ "base64 0.23.1",
+ "cbc 0.2.1",
+ "cipher 0.5.2",
+ "hex",
+ "indexmap",
+ "rmp-serde",
+ "rmpv",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sekai-http"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "sha2 0.11.1",
+ "socket2",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "yaml_serde",
 ]
 
 [[package]]

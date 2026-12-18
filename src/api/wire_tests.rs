@@ -21,7 +21,6 @@ use crate::api::internal::{
     manifest_content_hash, EgressSwitchRequest, MasterManifest, MasterUpdatedNotice,
 };
 use crate::client::egress::EgressStatus;
-use crate::client::helper::VersionInfo;
 use crate::config::ServerRegion;
 use crate::test_support::{app_state, fake_peer, remote_router};
 use crate::upstream::{
@@ -29,6 +28,7 @@ use crate::upstream::{
     InternalApiResponse, InternalImageRequest, LoginProbeRequest, LoginProbeResponse,
 };
 use crate::AppState;
+use sekai_core::version::VersionInfo;
 
 /// The committed wire bytes of `name` (one line; the trailing newline is
 /// not part of the message).
@@ -259,7 +259,7 @@ fn registry_publish_notice_bytes() {
     previous.files[1].sha256 = "0".repeat(64);
     previous
         .files
-        .push(crate::api::internal::MasterManifestFile {
+        .push(sekai_core::manifest::MasterManifestFile {
             name: "gone.json".to_string(),
             size: 1,
             sha256: "1".repeat(64),
@@ -620,7 +620,7 @@ async fn internal_handlers_never_use_the_region_router() {
 /// A JP game server stand-in: every `/auth` login answers `login` (packed
 /// with the test key), anything else an empty object.
 async fn fake_game(key: &str, iv: &str, login: serde_json::Value) -> String {
-    let cryptor = crate::crypto::SekaiCryptor::from_hex(key, iv).unwrap();
+    let cryptor = sekai_crypto::SekaiCryptor::from_hex(key, iv).unwrap();
     let login = cryptor.pack(&login).unwrap();
     let other = cryptor.pack(&serde_json::json!({})).unwrap();
     let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {

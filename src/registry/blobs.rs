@@ -46,11 +46,11 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::state::{is_hex_digest, RegistryState};
-use crate::api::internal::{file_sha256, MasterManifest, MasterManifestFile};
 use crate::config::{BlobStoreKind, RegistryConfig};
 use crate::db::entity::registry_blob;
 use crate::error::AppError;
-use crate::updater::master::is_safe_path_component;
+use sekai_core::fs::is_safe_path_component;
+use sekai_core::manifest::{file_sha256, MasterManifest, MasterManifestFile};
 
 /// `registry_blobs.encoding` of every stored blob.
 pub const ENCODING_ZSTD: &str = "zstd";
@@ -162,7 +162,7 @@ impl Blob {
         match self.body {
             BlobBody::File(file) => Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
                 tokio::fs::File::from_std(file),
-                crate::utils::FILE_STREAM_CHUNK,
+                sekai_core::fs::FILE_STREAM_CHUNK,
             )),
             BlobBody::Zstd { data, permit } => match zstd_reader(data) {
                 Ok(decoder) => Body::from_stream(decode_stream(decoder, permit)),
@@ -1083,7 +1083,7 @@ mod tests {
             asset_hash: "asset".to_string(),
             cdn_version: 1,
             generated_at: "2026-12-17T00:00:00Z".to_string(),
-            content_hash: crate::api::internal::manifest_content_hash(&files),
+            content_hash: sekai_core::manifest::manifest_content_hash(&files),
             git_commit: None,
             files,
         };

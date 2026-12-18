@@ -291,7 +291,7 @@ async fn harness_compares_bytes_and_content_hash() {
     std::fs::create_dir_all(case_dir.join("payloads")).unwrap();
     std::fs::write(
         case_dir.join("payloads/split-0.bin"),
-        crate::crypto::SekaiCryptor::from_hex(KEY, IV)
+        sekai_crypto::SekaiCryptor::from_hex(KEY, IV)
             .unwrap()
             .pack(&serde_json::json!({"cards": [{"id": 1, "name": "a"}], "musics": []}))
             .unwrap(),

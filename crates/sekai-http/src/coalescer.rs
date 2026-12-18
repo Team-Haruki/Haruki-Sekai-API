@@ -1,0 +1,189 @@
+//! In-process single-flight: concurrent callers with the same key share one
+//! in-flight execution and its outcome.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A shared in-flight call: holds the leader's outcome once it resolves;
+/// followers await and clone it cheaply. With a `Result` outcome errors are
+/// stored too, so a burst attached to a failing upstream produces exactly one
+/// upstream attempt, not one per follower.
+pub type CoalescedCell<V> = Arc<tokio::sync::OnceCell<V>>;
+
+/// In-process single-flight for read-endpoint responses. Concurrent requests for
+/// the same cache key share one in-flight upstream call (and its result) instead
+/// of each hitting the game server, capping per-key upstream/account usage at ~1
+/// per cache window regardless of concurrency.
+pub struct RequestCoalescer<V> {
+    pub inflight: parking_lot::Mutex<HashMap<String, CoalescedCell<V>>>,
+}
+
+impl<V> Default for RequestCoalescer<V> {
+    fn default() -> Self {
+        Self {
+            inflight: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+struct InflightGuard<'a, V> {
+    coalescer: &'a RequestCoalescer<V>,
+    key: &'a str,
+    cell: CoalescedCell<V>,
+}
+
+impl<V> Drop for InflightGuard<'_, V> {
+    fn drop(&mut self) {
+        let mut inflight = self.coalescer.inflight.lock();
+        let should_remove = inflight
+            .get(self.key)
+            .is_some_and(|cell| Arc::ptr_eq(cell, &self.cell));
+        if should_remove {
+            inflight.remove(self.key);
+        }
+    }
+}
+
+impl<V: Clone> RequestCoalescer<V> {
+    /// Run `fetch` under single-flight for `key`: concurrent callers with the same
+    /// key share one in-flight execution and clone its outcome — including a
+    /// failure, so a struggling upstream sees one attempt per window rather than
+    /// one retry per queued follower. Returns `(result, was_leader)` — the leader
+    /// is the caller that actually ran `fetch`.
+    pub async fn coalesce<F, Fut>(&self, key: &str, fetch: F) -> (V, bool)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = V>,
+    {
+        let (cell, is_leader) = {
+            let mut inflight = self.inflight.lock();
+            match inflight.get(key) {
+                Some(cell) => (cell.clone(), false),
+                None => {
+                    let cell: CoalescedCell<V> = Arc::new(tokio::sync::OnceCell::new());
+                    inflight.insert(key.to_string(), cell.clone());
+                    (cell, true)
+                }
+            }
+        };
+        // Keep cleanup tied to the leader future's lifetime. If that request is
+        // cancelled while fetching, Drop still removes the abandoned slot so a
+        // follower cannot populate an OnceCell that remains cached forever.
+        let _guard = is_leader.then(|| InflightGuard {
+            coalescer: self,
+            key,
+            cell: cell.clone(),
+        });
+        let outcome = cell.get_or_init(|| async { fetch().await }).await.clone();
+        (outcome, is_leader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RequestCoalescer;
+
+    type Outcome = Result<(u16, Arc<str>), String>;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // A burst of concurrent callers for the same key must run `fetch` exactly once
+    // (single-flight), all receive the shared result, exactly one is the leader,
+    // and the in-flight slot is cleaned up afterwards.
+    #[tokio::test]
+    async fn coalesces_concurrent_callers_to_one_fetch() {
+        let coalescer = Arc::new(RequestCoalescer::<Outcome>::default());
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let c = coalescer.clone();
+            let calls = calls.clone();
+            handles.push(tokio::spawn(async move {
+                c.coalesce("k", || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Hold the in-flight window open so the whole burst attaches.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok((200u16, Arc::from("{\"ok\":true}")))
+                })
+                .await
+            }));
+        }
+        let results = futures::future::join_all(handles).await;
+        let mut leaders = 0;
+        for r in results {
+            let (outcome, is_leader) = r.expect("task panicked");
+            let (status, json) = outcome.expect("fetch failed");
+            assert_eq!(status, 200);
+            assert_eq!(&*json, "{\"ok\":true}");
+            if is_leader {
+                leaders += 1;
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "fetch must run once");
+        assert_eq!(leaders, 1, "exactly one leader");
+        assert!(
+            coalescer.inflight.lock().is_empty(),
+            "in-flight slot cleaned up"
+        );
+    }
+
+    // A second call after the first window completes runs `fetch` again (the slot
+    // is not a permanent cache — TTL caching is the Redis layer's job).
+    #[tokio::test]
+    async fn re_fetches_after_window_completes() {
+        let coalescer = RequestCoalescer::<Outcome>::default();
+        let calls = Arc::new(AtomicU32::new(0));
+        for _ in 0..3 {
+            let calls = calls.clone();
+            let (outcome, leader) = coalescer
+                .coalesce("k", || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok((200u16, Arc::from("x")))
+                })
+                .await;
+            assert!(outcome.is_ok());
+            assert!(leader);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_does_not_leave_a_permanent_result() {
+        let coalescer = Arc::new(RequestCoalescer::<Outcome>::default());
+        let fetch_started = Arc::new(tokio::sync::Notify::new());
+        let release_fetch = Arc::new(tokio::sync::Notify::new());
+
+        let leader = {
+            let coalescer = coalescer.clone();
+            let fetch_started = fetch_started.clone();
+            let release_fetch = release_fetch.clone();
+            tokio::spawn(async move {
+                coalescer
+                    .coalesce("k", || async move {
+                        fetch_started.notify_one();
+                        release_fetch.notified().await;
+                        Ok((200, Arc::from("stale")))
+                    })
+                    .await
+            })
+        };
+
+        fetch_started.notified().await;
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        assert!(coalescer.inflight.lock().is_empty());
+
+        let (first, is_leader) = coalescer
+            .coalesce("k", || async { Ok((200, Arc::from("fresh-1"))) })
+            .await;
+        assert!(is_leader);
+        assert_eq!(&*first.unwrap().1, "fresh-1");
+
+        let (second, is_leader) = coalescer
+            .coalesce("k", || async { Ok((200, Arc::from("fresh-2"))) })
+            .await;
+        assert!(is_leader);
+        assert_eq!(&*second.unwrap().1, "fresh-2");
+    }
+}

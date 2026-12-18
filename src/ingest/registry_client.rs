@@ -9,8 +9,8 @@ use anyhow::{anyhow, Context, Result};
 use axum::body::Bytes;
 use sha2::Digest as _;
 
-use crate::api::internal::MasterManifest;
 use crate::config::ServerRegion;
+use sekai_core::manifest::MasterManifest;
 
 /// Attempts for a request answered 5xx or not at all (503 is what the
 /// registry's pg store answers while its database is unreachable).
@@ -106,7 +106,7 @@ impl RegistryClient {
         }
         let mut manifest: MasterManifest = resp.json().await.context("parsing current")?;
         if manifest.content_hash.is_empty() {
-            manifest.content_hash = crate::api::internal::manifest_content_hash(&manifest.files);
+            manifest.content_hash = sekai_core::manifest::manifest_content_hash(&manifest.files);
         }
         Ok(Some(manifest))
     }

@@ -36,13 +36,7 @@ async fn main() -> anyhow::Result<()> {
         .with_concurrency(master_db_config.ingest_concurrency);
 
     // Traverse and ingest all regions
-    for region in [
-        haruki_sekai_api::config::ServerRegion::Jp,
-        haruki_sekai_api::config::ServerRegion::En,
-        haruki_sekai_api::config::ServerRegion::Tw,
-        haruki_sekai_api::config::ServerRegion::Kr,
-        haruki_sekai_api::config::ServerRegion::Cn,
-    ] {
+    for region in sekai_core::ServerRegion::ALL {
         let Some(server) = config.servers.get(&region) else {
             continue;
         };

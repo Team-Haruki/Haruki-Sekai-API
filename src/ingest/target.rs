@@ -19,7 +19,7 @@ use crate::ingest_engine::{
     build_batch, collect_json_keys, insert_batch, map_target_columns, table_transform_tag, Batch,
     MasterSchema,
 };
-use crate::updater::prune::BUILTIN_PROTECTED_TABLES;
+use sekai_core::tables::BUILTIN_PROTECTED_TABLES;
 
 /// Bumped whenever value conversion, key normalization or the write SQL
 /// changes, so every target re-ingests every table once (mapping hash). A

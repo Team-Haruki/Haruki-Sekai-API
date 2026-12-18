@@ -43,12 +43,12 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::api::internal::MasterManifest;
-use crate::client::helper::write_file_atomic;
-use crate::client::helper::AppInfo;
 use crate::config::ServerRegion;
 use crate::db::entity::{registry_publish_history, registry_state};
 use crate::error::AppError;
+use sekai_core::fs::write_file_atomic;
+use sekai_core::manifest::MasterManifest;
+use sekai_core::version::AppInfo;
 
 /// One publish, as recorded in the history log.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,19 +87,11 @@ pub fn content_hash(manifest: &MasterManifest) -> String {
     if !manifest.content_hash.is_empty() {
         return manifest.content_hash.clone();
     }
-    crate::api::internal::manifest_content_hash(&manifest.files)
+    sekai_core::manifest::manifest_content_hash(&manifest.files)
 }
 
 /// Immutable manifest snapshots kept per region (newest publishes).
 const MANIFEST_SNAPSHOTS_KEPT: usize = 20;
-
-const ALL_REGIONS: [ServerRegion; 5] = [
-    ServerRegion::Jp,
-    ServerRegion::En,
-    ServerRegion::Tw,
-    ServerRegion::Kr,
-    ServerRegion::Cn,
-];
 
 /// `registry_state.kind` values.
 const KIND_MANIFEST: &str = "manifest";
@@ -257,7 +249,7 @@ impl RegistryState {
     /// lists, over all regions: the blobs garbage collection must keep.
     pub async fn referenced_digests(&self) -> Result<HashSet<String>, AppError> {
         let mut digests = HashSet::new();
-        for region in ALL_REGIONS {
+        for region in ServerRegion::ALL {
             let current = self.current(region).await?;
             for manifest in current
                 .into_iter()
@@ -613,7 +605,7 @@ impl RegistryState {
             return Ok(());
         };
         let mut loaded = HashMap::new();
-        for region in ALL_REGIONS {
+        for region in ServerRegion::ALL {
             for kind in [KIND_MANIFEST, KIND_APP, KIND_METAS] {
                 let value: Option<serde_json::Value> =
                     db_get(db, region, kind, NAME_CURRENT).await?;
@@ -665,7 +657,7 @@ impl RegistryState {
         let files = RegistryState::new(self.dir.clone());
         let txn = db.begin().await?;
         let mut imported = 0usize;
-        for region in ALL_REGIONS {
+        for region in ServerRegion::ALL {
             let singles = [
                 (KIND_MANIFEST, files.current_path(region)),
                 (KIND_APP, files.app_path(region)),
@@ -847,7 +839,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::internal::MasterManifestFile;
+    use sekai_core::manifest::MasterManifestFile;
 
     fn manifest(data_version: &str, files: &[(&str, &str)]) -> MasterManifest {
         MasterManifest {

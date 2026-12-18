@@ -11,11 +11,11 @@ use tracing::{error, info, warn};
 use super::blobs::{BlobStore, FsBlobStore, StoreMode, StoreStats};
 use super::metas::MusicMetasManager;
 use super::state::RegistryState;
-use crate::api::internal::{build_master_manifest, MasterManifest};
-use crate::client::helper::AppInfo;
 use crate::config::{Config, ServerRegion};
 use crate::error::AppError;
 use crate::updater::sync::MasterSyncer;
+use sekai_core::manifest::{build_master_manifest, MasterManifest};
+use sekai_core::version::AppInfo;
 
 /// The subscriber notice for a publish. `server` and `dataVersion` are what
 /// every receiver has always read; `contentHash`, `gitCommit` and the file
@@ -161,16 +161,10 @@ impl Registry {
             metas,
             http,
             publish_locks,
-            app_locks: [
-                ServerRegion::Jp,
-                ServerRegion::En,
-                ServerRegion::Tw,
-                ServerRegion::Kr,
-                ServerRegion::Cn,
-            ]
-            .into_iter()
-            .map(|region| (region, tokio::sync::Mutex::new(())))
-            .collect(),
+            app_locks: ServerRegion::ALL
+                .into_iter()
+                .map(|region| (region, tokio::sync::Mutex::new(())))
+                .collect(),
             stale_override_warned: parking_lot::Mutex::new(HashMap::new()),
             publish_pending: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -241,7 +235,7 @@ impl Registry {
         // file (and with it the git mirror) takes it as is, a downgrade
         // included, which the forward-only owner adoption would not.
         if let Some(syncer) = self.syncers.get(&region) {
-            let app = crate::updater::master::AppIdentity {
+            let app = sekai_core::version::AppIdentity {
                 app_version: effective.app_version.clone(),
                 app_hash: effective.app_hash.clone(),
             };
@@ -330,7 +324,7 @@ impl Registry {
 
     /// `app_version` through the region's `pin_app_version_patch_to_zero`.
     fn effective_app_version(&self, region: ServerRegion, app_version: &str) -> String {
-        crate::client::helper::effective_app_version(
+        sekai_core::version::effective_app_version(
             crate::config::pins_app_version_patch_to_zero(&self.config.servers, region),
             app_version,
         )
@@ -408,7 +402,7 @@ impl Registry {
             )));
         }
         let data = tokio::fs::read(&version_path).await?;
-        let version: crate::client::helper::VersionInfo = sonic_rs::from_slice(&data)
+        let version: sekai_core::version::VersionInfo = sonic_rs::from_slice(&data)
             .map_err(|e| AppError::ParseError(format!("version file: {e}")))?;
         Ok(AppInfo {
             app_version: self.effective_app_version(region, &version.app_version),
@@ -419,7 +413,7 @@ impl Registry {
     /// An override keeps winning after the owner has moved past it (a later
     /// app-identity push): say so, once per synced version, so it is cleared.
     fn warn_if_override_is_older(&self, region: ServerRegion, stored: &AppInfo, synced: &AppInfo) {
-        let older = crate::client::helper::cmp_version(&stored.app_version, &synced.app_version)
+        let older = sekai_core::version::cmp_version(&stored.app_version, &synced.app_version)
             .map(|o| o == std::cmp::Ordering::Less)
             .unwrap_or(false);
         let mut warned = self.stale_override_warned.lock();
@@ -752,7 +746,7 @@ impl Registry {
             return None;
         }
         let data = tokio::fs::read(&version_path).await.ok()?;
-        let on_disk: crate::client::helper::VersionInfo = sonic_rs::from_slice(&data).ok()?;
+        let on_disk: sekai_core::version::VersionInfo = sonic_rs::from_slice(&data).ok()?;
         let current = match self.state.current(region).await {
             Ok(Some(current)) => current,
             // Nothing published yet: `publish_missing` covers that at startup.
@@ -1048,7 +1042,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::internal::MasterManifestFile;
+    use sekai_core::manifest::MasterManifestFile;
 
     fn manifest(files: &[(&str, &str)]) -> MasterManifest {
         MasterManifest {

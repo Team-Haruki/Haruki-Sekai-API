@@ -1,0 +1,24 @@
+[package]
+name = "sekai-core"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Shared domain types of Haruki Sekai API: regions, versions, master manifests, fs helpers"
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sonic-rs.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+serde_yaml.workspace = true

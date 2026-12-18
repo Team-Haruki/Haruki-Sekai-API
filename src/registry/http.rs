@@ -59,11 +59,11 @@ use serde::Deserialize;
 use tracing::{error, info, warn};
 
 use super::Registry;
-use crate::api::internal::{build_master_tar, file_sha256, MasterUpdatedNotice};
-use crate::client::helper::AppInfo;
 use crate::config::{BlobStoreKind, ServerRegion};
 use crate::error::AppError;
-use crate::updater::master::is_safe_path_component;
+use sekai_core::fs::is_safe_path_component;
+use sekai_core::manifest::{build_master_tar, file_sha256, MasterUpdatedNotice};
+use sekai_core::version::AppInfo;
 
 type Shared = Arc<Registry>;
 
@@ -250,10 +250,12 @@ async fn immutable_file(path: &std::path::Path, digest: &str, content_type: &str
     };
     match tokio::fs::File::open(path).await {
         Ok(file) => {
-            let mut response = axum::body::Body::from_stream(
-                tokio_util::io::ReaderStream::with_capacity(file, crate::utils::FILE_STREAM_CHUNK),
-            )
-            .into_response();
+            let mut response =
+                axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+                    file,
+                    sekai_core::fs::FILE_STREAM_CHUNK,
+                ))
+                .into_response();
             let headers = response.headers_mut();
             let set = |headers: &mut HeaderMap, name: &'static str, value: String| {
                 if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
@@ -322,7 +324,7 @@ async fn current(
 /// `current`'s ETag: its file set, versions and app identity, not the
 /// timestamp of the publish that last refreshed it. An app-identity change
 /// alone (consumers poll `current` for the appVersion) must not answer 304.
-fn current_etag(manifest: &crate::api::internal::MasterManifest) -> String {
+fn current_etag(manifest: &sekai_core::manifest::MasterManifest) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
     for field in [
@@ -668,7 +670,7 @@ async fn file(
         let meta = meta.clone();
         match tokio::task::spawn_blocking(move || file_sha256(&path, &meta)).await {
             Ok(Ok(d)) => d,
-            Ok(Err(e)) => return e.into_response(),
+            Ok(Err(e)) => return AppError::from(e).into_response(),
             Err(e) => return AppError::Internal(format!("digest task: {e}")).into_response(),
         }
     };
@@ -687,8 +689,10 @@ async fn file(
     }
     match tokio::fs::File::open(&path).await {
         Ok(file) => {
-            let stream =
-                tokio_util::io::ReaderStream::with_capacity(file, crate::utils::FILE_STREAM_CHUNK);
+            let stream = tokio_util::io::ReaderStream::with_capacity(
+                file,
+                sekai_core::fs::FILE_STREAM_CHUNK,
+            );
             let mut response = axum::body::Body::from_stream(stream).into_response();
             for (name, value) in response_headers {
                 if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
@@ -788,7 +792,7 @@ async fn bundle(State(registry): State<Shared>, Path(region): Path<String>) -> R
     })
     .await;
     let built = match built {
-        Ok(r) => r,
+        Ok(r) => r.map_err(AppError::from),
         Err(e) => Err(AppError::Internal(format!("bundle task: {e}"))),
     };
     if let Err(e) = built {
@@ -804,7 +808,7 @@ async fn bundle(State(registry): State<Shared>, Path(region): Path<String>) -> R
                 [("content-type", "application/x-tar")],
                 axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
                     file,
-                    crate::utils::FILE_STREAM_CHUNK,
+                    sekai_core::fs::FILE_STREAM_CHUNK,
                 )),
             )
                 .into_response()
@@ -903,7 +907,7 @@ impl std::io::Write for ChannelWriter {
 
 fn write_bundle(
     blobs: &super::blobs::BlobSet,
-    manifest: &crate::api::internal::MasterManifest,
+    manifest: &sekai_core::manifest::MasterManifest,
     writer: ChannelWriter,
 ) -> Result<(), AppError> {
     use std::io::Write as _;
@@ -926,7 +930,7 @@ fn write_bundle(
         builder.append_data(&mut entry, &file.name, reader)?;
     }
     if !manifest.data_version.is_empty() {
-        let version = crate::client::helper::VersionInfo {
+        let version = sekai_core::version::VersionInfo {
             app_version: manifest.app_version.clone(),
             app_hash: manifest.app_hash.clone(),
             data_version: manifest.data_version.clone(),
@@ -939,7 +943,7 @@ fn write_bundle(
         let mut entry = header(data.len() as u64);
         builder.append_data(
             &mut entry,
-            crate::updater::sync::BUNDLE_VERSION_ENTRY,
+            sekai_core::manifest::BUNDLE_VERSION_ENTRY,
             data.as_slice(),
         )?;
     }
@@ -1330,7 +1334,7 @@ mod tests {
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).unwrap();
                 if name == BUNDLE_VERSION_ENTRY {
-                    let version: crate::client::helper::VersionInfo =
+                    let version: sekai_core::version::VersionInfo =
                         serde_json::from_slice(&data).unwrap();
                     data = serde_json::to_vec(&version).unwrap();
                 }
@@ -2449,7 +2453,7 @@ mod tests {
         fn store_manifest<'a>(
             &'a self,
             master_dir: &'a std::path::Path,
-            manifest: &'a crate::api::internal::MasterManifest,
+            manifest: &'a sekai_core::manifest::MasterManifest,
             mode: crate::registry::blobs::StoreMode,
         ) -> futures::future::BoxFuture<'a, Result<crate::registry::blobs::StoreStats, AppError>>
         {
@@ -2816,7 +2820,7 @@ mod tests {
         };
         let local_app_version = || {
             let data = std::fs::read(root.join("version.json")).unwrap();
-            let version: crate::client::helper::VersionInfo = sonic_rs::from_slice(&data).unwrap();
+            let version: sekai_core::version::VersionInfo = sonic_rs::from_slice(&data).unwrap();
             version.app_version
         };
 
@@ -3307,7 +3311,7 @@ mod tests {
     /// revalidate on it, so the app identity must move it.
     #[test]
     fn current_etag_formula_is_fixed() {
-        let manifest: crate::api::internal::MasterManifest = serde_json::from_str(
+        let manifest: sekai_core::manifest::MasterManifest = serde_json::from_str(
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/testdata/wire/master_manifest.json"

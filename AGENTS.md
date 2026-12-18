@@ -6,16 +6,46 @@ Haruki Sekai API is a Rust service that proxies encrypted API calls to regional 
 
 ## Repository Structure
 
+A Cargo workspace: the root package `haruki-sekai-api` (the `haruki_sekai_api` lib and every
+binary) plus leaf crates under `crates/` (see "Workspace" under Key Concepts). A plain
+`cargo build` / `cargo test` / `cargo clippy` at the root covers every member
+(`default-members`).
+
 ```
+Cargo.toml                 – [workspace] (members, shared [workspace.package] and
+                             [workspace.dependencies], release profile) + the app package
+crates/
+  sekai-core/              – Domain types every role shares; no client, HTTP or DB deps:
+    region.rs              – ServerRegion and ServerRegion::ALL (the one all-regions list)
+    version.rs             – VersionInfo (version file), AppInfo, AppIdentity,
+                             compare_version / cmp_version, effective_app_version
+    manifest.rs            – MasterManifest(+File), manifest_content_hash (contentHash
+                             formula), file_sha256 + digest cache, build_master_manifest,
+                             build_master_tar, BUNDLE_VERSION_ENTRY, MasterUpdatedNotice
+    fs.rs                  – write_file_atomic, is_safe_path_component, FILE_STREAM_CHUNK
+    tables.rs              – BUILTIN_PROTECTED_TABLES
+    error.rs               – CoreError (maps onto AppError), ErrorKind (/internal kind strings)
+  sekai-crypto/            – SekaiCryptor (AES-128-CBC + MessagePack), DecryptReader,
+                             msgpack -> ordered JSON; its Error maps onto AppError
+  sekai-http/              – Shared by every listening binary:
+    server.rs              – HTTP/1 accept loop: TCP keepalive, header-read (idle)
+                             timeout, graceful shutdown; `shutdown_signal` (Ctrl-C or SIGTERM)
+    logging.rs             – Tracing setup, custom console formatter; events inside a span
+                             inherit its region/user and fields
+    telemetry.rs           – Prometheus recorder install, token-gated GET /metrics router
+    bootstrap.rs           – Config path (CONFIG_PATH) and YAML loading
+    coalescer.rs           – RequestCoalescer<V> (single-flight)
+    swr.rs                 – Stale-while-revalidate cache entry format (`<ms>|<json>`)
+    tests/                 – http_server.rs (idle close, long streamed responses, graceful
+                             shutdown), shutdown_signal.rs (SIGTERM, own process)
 src/
   main.rs                  – App bootstrap (config, server, graceful shutdown)
-  logging.rs               – Tracing setup, custom console formatter (main-only module);
-                             events inside a span inherit its region/user and fields
-  lib.rs                   – Public modules, AppState struct, RequestCoalescer (single-flight)
+  lib.rs                   – Public modules, AppState struct, RequestCoalescer alias
   config.rs                – YAML config structs with serde defaults
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
   image_cache.rs           – Single-flight (+ 60 s memory for content-hashed paths) for the public image routes
   utils.rs                 – retry_async(), CachedResource<T>
+  crypto.rs                – Re-exports `sekai-crypto` at the old `crypto::` paths
   ingest_engine.rs         – Bulk JSON→DB ingestion using schema_info.json (the in-sync path);
                              `MasterSchema` (table map, file→table resolution) shared with ingest/
   ingest/                  – Registry-driven multi-target ingest (`master_ingest` binary):
@@ -26,11 +56,9 @@ src/
                              mapping hash, staged upsert/delete of a file, raw rows
     registry_client.rs     – current / blob fetch with retries and streamed SHA-256 check
     http.rs                – /health, publish webhook, allow-shrink
-  server.rs                – Shared HTTP/1 accept loop of every listening binary: TCP
-                             keepalive, header-read (idle) timeout, graceful shutdown;
-                             `shutdown_signal` (Ctrl-C or SIGTERM) for every binary
-  telemetry.rs             – Prometheus metrics: recorder install, token-gated GET /metrics
-                             router, every metric name and its emit helper (docs/metrics.md)
+  telemetry.rs             – Prometheus metrics: every metric name and its emit helper
+                             (docs/metrics.md), `install` (buckets + build info) over
+                             `sekai_http::telemetry`
   test_support.rs          – Test-only helpers shared across modules (fake Redis, fake peer
                              node, bare AppState)
   relay.rs                 – Egress relay (`egress_relay` binary): token-gated CONNECT
@@ -48,7 +76,8 @@ src/
     internal.rs            – Node-to-node /internal/* API (sekai-api relay, login probe,
                              game byte stream, master version/bundle, update webhook,
                              app-identity push, egress status/switch, account
-                             push); gated by backend.internal_token
+                             push); gated by backend.internal_token. The manifest and
+                             bundle helpers it serves live in `sekai_core::manifest`
     wire_tests.rs          – Golden tests of the /internal wire contract against
                              src/testdata/wire/ (DTOs, envelopes, handler responses)
   client/
@@ -57,13 +86,12 @@ src/
                              standby probe, login gate, failback
     account.rs             – CP and Nuverse account types, SekaiAccount trait
     session.rs             – AccountSession with per-account API locking
-    helper.rs              – CookieHelper, VersionHelper, version comparison
+    helper.rs              – CookieHelper, VersionHelper, response body streaming; re-exports
+                             the version types and AppError wrappers of the version comparison
     token_utils.rs         – JWT / Nuverse token user ID extraction
     nuverse_schema.rs      – Schema-bundle-driven array→dict restoration for Nuverse servers
     housing.rs             – MySekai housing thumbnail URL normalisation shared by the
                              housing competition API and thumbnail image routes
-  crypto/
-    sekai_cryptor.rs       – AES-128-CBC encryption with MessagePack serialization
   db.rs                    – init_db, init_master_db, init_registry_state_db,
                              init_registry_blob_table, init_redis; the shared PostgreSQL
                              statement-cache bound
@@ -116,7 +144,8 @@ src/
     bench_stages.rs        – Offline per-stage CPU / allocation profile of the proxy
                              path on a captured response body (no accounts needed)
 tools/
-  ent_generator/           – Rust tool that reads src/models/ and generates:
+  ent_generator/           – Its own Cargo project (empty [workspace] table, own lock file,
+                             not a workspace member): Rust tool that reads src/models/ and generates:
                              - schema_info_generated.json (table→column mapping)
                              - ent_schemas/generated/*.go (EntGo schemas with table name annotations)
   nuverse_schema_generator/ – C# (Mono.Cecil) tool that reads Assembly-CSharp.dll from an
@@ -138,9 +167,8 @@ Data/structures/           – Committed Nuverse schema assets (nuverse_schema_b
 src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
                              kind table (kind, message, HTTP status, failover class)
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
-tests/http_server.rs       – Integration test of the shared server loop (idle close,
-                             long streamed responses, graceful shutdown)
-tests/shutdown_signal.rs   – SIGTERM ends `server::serve` gracefully (own process)
+tests/module_boundaries.rs – Fails when src/registry or src/ingest imports crate::api or
+                             crate::client
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
                              dump (see docs/mysekai-followups.md); tested by CI (Python tools)
 schema_info.json           – Authoritative DB schema used by ingest engine
@@ -148,6 +176,31 @@ haruki-sekai-configs.example.yaml – Configuration template
 ```
 
 ## Key Concepts
+
+### Workspace (`crates/`)
+The root package keeps its name, lib name and binary names; the crates hold code every role
+shares. Rules:
+
+- Dependencies point one way: the app depends on `sekai-core`, `sekai-crypto` and
+  `sekai-http`; those never depend on the app or on each other except through `sekai-core`.
+  Keep them free of the game client, the HTTP routes and the database layer
+- `src/registry/` and `src/ingest/` take shared types from `sekai-core`, never from
+  `crate::api` or `crate::client` (`tests/module_boundaries.rs` enforces it). Use
+  `ServerRegion::ALL` wherever something must cover every region (registry GC, state import):
+  a hand-written list that misses a region lets GC delete that region's blobs
+- Moved items stay reachable at their old paths through `pub use` (external users build
+  against the lib); fallible helpers keep their `AppError` signatures there as thin wrappers
+- A crate's error type converts into the `AppError` variant the code produced before the move,
+  with the same message, and its `Display` text equals that `AppError`'s text
+  (`CoreError`, `sekai_crypto::Error`; tests in `src/error.rs`). Never let a move change an
+  error kind, message or HTTP status
+- Logging: `sekai_http::logging::init` gives every workspace crate (`WORKSPACE_TARGETS`)
+  `backend.log_level` and other targets `warn`; a module moved into a crate keeps its console
+  component name. Add a new crate to `WORKSPACE_TARGETS`
+- `env!("CARGO_PKG_VERSION")` in a crate is that crate's version (0.0.0); anything that
+  reports the app version (`haruki_sekai_build_info`, startup banners) stays in the app package
+- A new crate goes into `members`/`default-members` in the root `Cargo.toml`, is copied by the
+  Dockerfile (`COPY crates ./crates`, already covering `crates/`) and gets `publish = false`
 
 ### Server Regions & Protocols
 - **CP servers** (Jp, En): Use cookies, JWT credentials, `PUT` login, direct AES-encrypted responses
@@ -255,7 +308,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - `/health` also lists an enabled region whose client failed to initialise (0 sessions)
 
 ### Metrics (`telemetry.rs`, `docs/metrics.md`)
-- `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` once at
+- `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` (over
+  `sekai_http::telemetry::install`) once at
   startup and serve `GET /metrics`, gated like `/internal`: bearer `backend.internal_token`
   (registry: else `registry.token`; ingest: else `ingest.webhook_token`), 404 when no token,
   401 on a wrong one. Never add an unauthenticated metrics path
@@ -465,16 +519,17 @@ See `docs/failover.md` for the three roles and their config. Rules:
   connection, `db::STATEMENT_CACHE_CAPACITY`; never 0, which leaks named statements). sqlx's
   default of 100 grew an ingest backend to 520 MB. `db::tests` checks each pool `db` opens
   (PostgreSQL-gated)
-- Serve through `server::serve`, never `axum::serve`: it enables TCP keepalive on accepted
+- Serve through `sekai_http::server::serve`, never `axum::serve`: it enables TCP keepalive on accepted
   sockets and an HTTP/1 header-read timeout (also the idle timeout between requests), so
   half-open connections cannot pile up until the process runs out of file descriptors.
   Never add a total-request timeout: the registry and the API stream long responses.
-  Every listening binary (API, registry, ingest, relay) passes `server::shutdown_signal()`:
+  Every listening binary (API, registry, ingest, relay) passes `sekai_http::server::shutdown_signal()`:
   `docker stop` sends SIGTERM, and a binary that only waits for Ctrl-C is SIGKILLed 10 s later
 - sonic-rs for fast JSON, serde_json when key order matters
 
 ### Error Handling
-- Define errors as `AppError` variants in `src/error.rs`
+- Define errors as `AppError` variants in `src/error.rs`; a workspace crate has its own error
+  type that maps onto `AppError` (see "Workspace")
 - Implement `From<ExternalError>` for automatic `?` conversion
 - `AppError` implements `IntoResponse` with JSON error body: `{"result":"failed","status":N,"message":"..."}`
 - Use `anyhow::Result` only in `main()` and CLI binaries, not in library code
@@ -498,14 +553,16 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - Use `tracing::{info, warn, error, debug}` — never `println!` in library code
 - The console formatter prints the fields of enclosing spans after the event's own (an
   event's `region`/`user_id` wins over a span's); a line outside any span is unchanged
-  (`logging::tests` pins its bytes)
+  (`sekai_http::logging::tests` pins its bytes)
 - Region-specific messages: prefix with `"{} message", region.as_str().to_uppercase()`
 - Log levels: `error` for unrecoverable failures, `warn` for handled failures, `info` for state changes, `debug` for diagnostics
 
 ## Testing
 
 - Most tests live in `#[cfg(test)] mod tests` blocks within source files; the ingest role's
-  tests are in `src/ingest/tests.rs` and `tests/ingest_memory.rs` is an integration test
+  tests are in `src/ingest/tests.rs` and `tests/ingest_memory.rs` is an integration test.
+  Each crate under `crates/` carries its own tests (`cargo test -p sekai-http`); a plain
+  `cargo test` at the root runs every member
 - Async tests use `#[tokio::test]`
 - Tests requiring external services (DB, Redis, game servers) are marked `#[ignore]`.
   PostgreSQL ones read `HARUKI_TEST_INGEST_DSN` / `HARUKI_TEST_REGISTRY_DSN`
@@ -560,9 +617,12 @@ HARUKI_TEST_INGEST_DSN=... HARUKI_TEST_REGISTRY_DSN=... \
   cargo test --lib -- --ignored --test-threads=1 ingest::tests postgres
 HARUKI_TEST_INGEST_DSN=... cargo test --test ingest_memory -- --ignored
 
-# Lint and format
-cargo clippy
-cargo fmt
+# One workspace crate only
+cargo test -p sekai-core
+
+# Lint and format (every workspace member)
+cargo clippy --workspace --all-targets
+cargo fmt --all
 
 # Per-stage CPU / allocation profile of the game-API proxy path on a captured
 # response body (JSON fixture): AES decrypt, msgpack decode, Nuverse restore,
@@ -581,7 +641,8 @@ The Dockerfile is a cargo-chef multi-stage build (`rust:1.99-alpine` → `alpine
 image contains `haruki-sekai-api` (the default command), `master_registry`, `master_ingest`,
 `egress_relay`, `run_ingest`, `schema_info.json` and `Data/structures`, and exposes 9999 (API,
 `backend.port`), 9998 (`registry.port`) and 9997 (`ingest.listen`, which defaults to
-`127.0.0.1:9997`). `git` is installed because `GitHelper` shells out to it.
+`127.0.0.1:9997`). `git` is installed because `GitHelper` shells out to it. The build context and
+both build stages copy `Cargo.toml`, `Cargo.lock`, `src/` and `crates/` (`.dockerignore` lists them).
 
 The runtime stage pins exact Alpine package versions (`ca-certificates`, `tzdata`, `git`, `gnupg`,
 `openssh-keygen`). Alpine drops superseded package versions from its index, which happens to `tzdata` several
@@ -658,12 +719,14 @@ All commit subjects must follow:
 
 Allowed types:
 
-| Type      | Usage                                                 |
-|-----------|-------------------------------------------------------|
-| `[Feat]`  | New feature or capability                             |
-| `[Fix]`   | Bug fix                                               |
-| `[Chore]` | Maintenance, refactoring, dependency or build changes |
-| `[Docs]`  | Documentation-only changes                            |
+| Type         | Usage                                    |
+|--------------|------------------------------------------|
+| `[Feat]`     | New feature or capability                |
+| `[Fix]`      | Bug fix                                  |
+| `[Refactor]` | Restructuring without a behaviour change |
+| `[Test]`     | Tests only                               |
+| `[Chore]`    | Maintenance, dependency or build changes |
+| `[Docs]`     | Documentation-only changes               |
 
 Rules:
 
@@ -695,7 +758,7 @@ CI and releases reuse the shared workflows in
 - `CI OK` is the only required status check; it fails when any CI job fails or is cancelled.
 - Docker (inside `ci.yml`): PRs build only, and only when Docker inputs change. On `main` the image job does not wait for the tests: it runs in parallel and pushes the immutable `ghcr.io/team-haruki/haruki-sekai-api:sha-<full sha>` and `:sha-<7 chars>` as soon as the build finishes; the `Docker tags` job (template `docker-retag.yml`, after `CI OK`) then moves `:main` to that digest without rebuilding. `:main` therefore only follows commits whose `CI OK` passed and lags the `:sha-*` tags until then; deploy `:sha-<7 chars>` when the image is needed earlier.
 - `release.yml` (`Release`) runs on `v*` tags and manual dispatch. A manual dispatch is a dry run: it builds the archives and publishes nothing.
-- Release flow: bump `version` in `Cargo.toml` in a PR → merge → wait for `CI OK` on main → push tag `v<version>` → the gate checks tag == `v` + Cargo version and waits for `CI OK` on the tagged commit → linux-x64 / macos-arm64 / windows-x64 archives are built on the tag (asset names `haruki-sekai-api-<label>.tar.gz|zip`, plus `SHA256SUMS-<tag>.txt`) → the main `:sha-<sha>` image is re-tagged as `:X.Y.Z`, `:X.Y`, `:latest` without a rebuild → the GitHub Release is published with auto-generated notes, which are then rewritten to the release notes standard (see [Release notes](#release-notes)). Never rewrite the version from the tag.
+- Release flow: bump `version` in `Cargo.toml` in a PR → merge → wait for `CI OK` on main → push tag `v<version>` → the gate checks tag == `v` + Cargo version and waits for `CI OK` on the tagged commit → linux-x64 / macos-arm64 / windows-x64 archives are built on the tag (asset names `haruki-sekai-api-<label>.tar.gz|zip`, plus `SHA256SUMS-<tag>.txt`; each holds the five role binaries the image ships, `schema_info.json` and `Data/structures`) → the main `:sha-<sha>` image is re-tagged as `:X.Y.Z`, `:X.Y`, `:latest` without a rebuild → the GitHub Release is published with auto-generated notes, which are then rewritten to the release notes standard (see [Release notes](#release-notes)). Never rewrite the version from the tag.
 - Caches: Rust caches and the Docker registry cache (`:buildcache`) are written only from `main`; PRs and tags only read them. Release builds are cold builds on the tag.
 - Concurrency: PR runs are grouped per PR and cancel older runs; every other event gets its own group per commit, so main runs are never cancelled.
 

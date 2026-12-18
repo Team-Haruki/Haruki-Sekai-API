@@ -1,0 +1,21 @@
+[package]
+name = "sekai-crypto"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "AES-128-CBC + MessagePack codec of the Project Sekai game API"
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+cbc.workspace = true
+cipher.workspace = true
+hex.workspace = true
+indexmap.workspace = true
+rmp-serde.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

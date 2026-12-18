@@ -10,16 +10,13 @@ use tracing::info;
 use haruki_sekai_api::config::Config;
 use haruki_sekai_api::relay::{self, Relay};
 
-#[path = "../logging.rs"]
-mod logging;
-
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::load()?;
-    logging::init(&config.backend.log_level);
+    sekai_http::logging::init(&config.backend.log_level);
     info!(
         "Haruki Egress Relay v{} starting",
         env!("CARGO_PKG_VERSION")
@@ -35,6 +32,6 @@ async fn main() -> anyhow::Result<()> {
         addr,
         relay_config.allow_hosts.len()
     );
-    relay::serve(listener, relay, haruki_sekai_api::server::shutdown_signal()).await;
+    relay::serve(listener, relay, sekai_http::server::shutdown_signal()).await;
     Ok(())
 }

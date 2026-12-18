@@ -6,6 +6,8 @@
 !schema_info.json
 !src/
 !src/**
+!crates/
+!crates/**
 !Data/
 !Data/structures/
 !Data/structures/**

@@ -21,8 +21,8 @@ use serde_json::Value as JsonValue;
 use tracing::warn;
 
 use crate::client::nuverse_schema::{compact_derived_rows, NuverseSchemaStore};
-use crate::crypto::msgpack_value_to_json;
 use crate::error::AppError;
+use sekai_crypto::msgpack_value_to_json;
 
 /// Receiver for the tables of one payload, in payload order.
 pub trait MasterSink {
@@ -176,7 +176,7 @@ fn read_whole_table<R: Read>(
         }
     }
     let value = rmpv::decode::read_value(rd).map_err(|e| err(&e))?;
-    msgpack_value_to_json(&value)
+    Ok(msgpack_value_to_json(&value)?)
 }
 
 /// Sink that turns walked tables into `<master_dir>/<table>.json` files.
@@ -459,7 +459,7 @@ pub fn write_master_table(master_dir: &Path, key: &str, value: &JsonValue) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::read_fill;
+    use sekai_crypto::read_fill;
     use serde_json::json;
 
     fn temp_dir() -> std::path::PathBuf {
@@ -974,7 +974,7 @@ mod tests {
         }
         std::fs::remove_file(&plain_path).unwrap();
 
-        let cryptor = crate::crypto::SekaiCryptor::from_hex(
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(
             "00112233445566778899aabbccddeeff",
             "ffeeddccbbaa99887766554433221100",
         )

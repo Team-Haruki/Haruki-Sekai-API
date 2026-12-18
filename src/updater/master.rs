@@ -148,19 +148,8 @@ struct AssetUpdaterPayload {
     app_version: String,
 }
 
-/// The appVersion/appHash a login actually used, as reported by the account
-/// node. Empty fields mean "unknown, keep what is on disk".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AppIdentity {
-    pub app_version: String,
-    pub app_hash: String,
-}
-
-impl AppIdentity {
-    pub fn is_known(&self) -> bool {
-        !self.app_version.trim().is_empty() || !self.app_hash.trim().is_empty()
-    }
-}
+/// Defined in `sekai-core` (shared with the registry).
+pub use sekai_core::version::AppIdentity;
 
 /// Overwrite the appVersion/appHash fields of the version file at `path`
 /// with `app` (non-empty fields only; appVersion through
@@ -205,7 +194,7 @@ pub(crate) async fn persist_app_identity(
     }
     let json =
         sonic_rs::to_string_pretty(&existing).map_err(|e| AppError::ParseError(e.to_string()))?;
-    crate::client::helper::write_file_atomic(Path::new(path), json.as_bytes()).await?;
+    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
     Ok(true)
 }
 
@@ -1167,7 +1156,7 @@ treating difference as an update",
         {
             self.client.cryptor.clone()
         } else {
-            crate::crypto::SekaiCryptor::from_hex(
+            sekai_crypto::SekaiCryptor::from_hex(
                 &config.master_aes_key_hex,
                 &config.master_aes_iv_hex,
             )?
@@ -1540,13 +1529,13 @@ pub(crate) async fn persist_version_file(
     let merged_version = merge_version_state(region, pin_patch_to_zero, &mut existing, version);
     let json = sonic_rs::to_string_pretty(&existing)
         .map_err(|e| crate::error::AppError::ParseError(e.to_string()))?;
-    crate::client::helper::write_file_atomic(Path::new(path), json.as_bytes()).await?;
+    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
     // The versioned snapshot filename embeds a server-supplied string; refuse
     // anything that could escape the version directory.
     if is_safe_path_component(&merged_version.data_version) {
         let dir = Path::new(path).parent().unwrap_or(Path::new("."));
         let versioned_path = dir.join(format!("{}.json", merged_version.data_version));
-        crate::client::helper::write_file_atomic(&versioned_path, json.as_bytes()).await?;
+        sekai_core::fs::write_file_atomic(&versioned_path, json.as_bytes()).await?;
     } else {
         warn!(
             "{} Skipping versioned snapshot: dataVersion {:?} is not a safe filename",
@@ -1669,16 +1658,8 @@ fn merge_version_state(
     }
 }
 
-/// True if `s` can be safely embedded in a filename within the intended
-/// directory: non-empty, no path separators, and not a dot-relative component.
-pub(crate) fn is_safe_path_component(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && !s.contains('/')
-        && !s.contains('\\')
-        && !s.contains('\0')
-}
+/// Defined in `sekai-core` (shared with the registry).
+pub(crate) use sekai_core::fs::is_safe_path_component;
 
 #[cfg(test)]
 #[path = "master_fixture_tests.rs"]
@@ -1963,7 +1944,7 @@ mod tests {
 
         let master_dir = root.join("master");
         std::fs::create_dir_all(&master_dir).unwrap();
-        let cryptor = crate::crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
         let cipher = root.join("payload.bin");
         std::fs::write(
             &cipher,
@@ -2471,7 +2452,7 @@ mod tests {
         let cipher = root.join("payload.bin");
         std::fs::write(
             &cipher,
-            crate::crypto::SekaiCryptor::from_hex(KEY, IV)
+            sekai_crypto::SekaiCryptor::from_hex(KEY, IV)
                 .unwrap()
                 .pack(&serde_json::json!({"cards": [{"id": 1}]}))
                 .unwrap(),
@@ -2511,7 +2492,7 @@ mod tests {
         let client = Arc::get_mut(&mut updater.client).unwrap();
         client.config.master_aes_key_hex = IV.to_string();
         client.config.master_aes_iv_hex = KEY.to_string();
-        let master_cipher = crate::crypto::SekaiCryptor::from_hex(IV, KEY).unwrap();
+        let master_cipher = sekai_crypto::SekaiCryptor::from_hex(IV, KEY).unwrap();
         let body = master_cipher
             .pack(&serde_json::json!({"cards": [{"id": 640}]}))
             .unwrap();
@@ -2543,7 +2524,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_and_restores_nuverse_master() {
-        let cryptor = crate::crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
         let body = cryptor
             .pack(&serde_json::json!({"cards": [{"id": 1}]}))
             .unwrap();
@@ -2590,7 +2571,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_cp_splits_locally_and_through_remote_source() {
-        let cryptor = crate::crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
         let encrypted = cryptor
             .pack(&serde_json::json!({"events": [{"id": 1}]}))
             .unwrap();
@@ -2675,7 +2656,7 @@ mod tests {
 
     #[tokio::test]
     async fn prunes_stale_files_only_after_a_complete_dump() {
-        let cryptor = crate::crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
         let bodies: std::collections::HashMap<String, Vec<u8>> = [
             (
                 "a".to_string(),
@@ -2838,7 +2819,7 @@ mod tests {
             // The same version with another hash is the account node's.
             ("6.0.2", "6.0.2", "remote-app-hash"),
         ] {
-            let cryptor = crate::crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+            let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
             let probe = LoginProbeResponse {
                 ok: true,
                 kind: None,

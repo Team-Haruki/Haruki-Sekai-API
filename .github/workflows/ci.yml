@@ -89,6 +89,7 @@ jobs:
         .dockerignore
         Cargo.*
         src/**
+        crates/**
         schema_info.json
         Data/structures/**
 

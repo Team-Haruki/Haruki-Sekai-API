@@ -1,0 +1,38 @@
+[package]
+name = "sekai-http"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Shared HTTP server loop, bootstrap, metrics and caching helpers of Haruki Sekai API"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+# Own HTTP/1 accept loop (`server.rs`): axum::serve exposes neither TCP
+# keepalive on accepted sockets nor hyper's header-read timeout.
+hyper.workspace = true
+hyper-util.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+reqwest.workspace = true
+tower.workspace = true
+# Keepalive getters for the `server` unit test (not available on Windows).
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Raises SIGTERM in the shutdown_signal integration test.
+libc = "0.2"

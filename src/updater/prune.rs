@@ -24,39 +24,8 @@ use tracing::{info, warn};
 use crate::config::{ServerConfig, ServerRegion};
 use crate::error::AppError;
 
-/// Tables consumers cannot work without; never pruned whatever the dump says.
-/// deck-service's required keys (`deck-service/src/registry.rs`), which include
-/// the event tracker's `events` and `worldBlooms`, plus Haruki-Cloud's card and
-/// gacha lookups.
-pub const BUILTIN_PROTECTED_TABLES: &[&str] = &[
-    "areaItemLevels",
-    "areaItems",
-    "areas",
-    "cardEpisodes",
-    "cards",
-    "cardRarities",
-    "characterRanks",
-    "eventCards",
-    "eventDeckBonuses",
-    "eventExchangeSummaries",
-    "events",
-    "eventItems",
-    "eventRarityBonusRates",
-    "gameCharacters",
-    "gameCharacterUnits",
-    "honors",
-    "masterLessons",
-    "musicDifficulties",
-    "musics",
-    "musicVocals",
-    "shopItems",
-    "skills",
-    "worldBloomDifferentAttributeBonuses",
-    "worldBlooms",
-    "worldBloomSupportDeckBonuses",
-    "cardSupplies",
-    "gachas",
-];
+/// Tables never pruned whatever the dump says (defined in `sekai-core`).
+pub use sekai_core::tables::BUILTIN_PROTECTED_TABLES;
 
 /// How stale files are pruned for one region.
 #[derive(Debug, Clone, PartialEq)]
