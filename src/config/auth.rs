@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use jsonwebtoken::Algorithm;
 
-use super::{Config, ConfigProblem};
+use super::{Config, ConfigProblem, MAX_AUTH_LEEWAY_SECS};
 
 /// The placeholder `auth.hydra.region_scope_template` must contain.
 pub const REGION_SCOPE_PLACEHOLDER: &str = "{region}";
@@ -28,12 +28,15 @@ pub struct AuthSettings {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SimpleJwtSettings {
     pub signing_key: String,
+    /// Clock-skew allowance of the `exp` check (`auth.simple_jwt.leeway_secs`).
+    pub leeway: Duration,
 }
 
 impl std::fmt::Debug for SimpleJwtSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimpleJwtSettings")
             .field("signing_key", &"<redacted>")
+            .field("leeway", &self.leeway)
             .finish()
     }
 }
@@ -54,6 +57,35 @@ pub struct HydraSettings {
     pub jwks_refresh_interval: Duration,
     pub jwks_min_refresh_interval: Duration,
     pub jwks_timeout: Duration,
+    /// Clock-skew allowance of the `exp` and `nbf` checks
+    /// (`auth.hydra.leeway_secs`).
+    pub leeway: Duration,
+    /// Opaque tokens through the introspection endpoint
+    /// (`auth.hydra.introspection`); `None`: only JWT access tokens.
+    pub introspection: Option<IntrospectionSettings>,
+}
+
+/// `auth.hydra.introspection`, resolved.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IntrospectionSettings {
+    pub url: String,
+    /// Bearer of the endpoint; empty: none.
+    pub token: String,
+    pub timeout: Duration,
+    pub cache_ttl: Duration,
+    pub cache_max_entries: usize,
+}
+
+impl std::fmt::Debug for IntrospectionSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntrospectionSettings")
+            .field("url", &self.url)
+            .field("token", &(!self.token.is_empty()).then_some("<redacted>"))
+            .field("timeout", &self.timeout)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("cache_max_entries", &self.cache_max_entries)
+            .finish()
+    }
 }
 
 impl AuthSettings {
@@ -79,8 +111,13 @@ impl AuthSettings {
         };
         let hydra = match &self.hydra {
             Some(hydra) => format!(
-                "on (Authorization: Bearer; issuer {}, keys from {})",
-                hydra.issuer, hydra.jwks_url
+                "on (Authorization: Bearer; issuer {}, keys from {}{})",
+                hydra.issuer,
+                hydra.jwks_url,
+                match &hydra.introspection {
+                    Some(introspection) => format!(", opaque tokens via {}", introspection.url),
+                    None => String::new(),
+                }
             ),
             None => "off".to_string(),
         };
@@ -102,10 +139,12 @@ impl Config {
             })
         };
         let key = &self.backend.sekai_user_jwt_signing_key;
+        let simple_leeway = Duration::from_secs(self.auth.simple_jwt.leeway_secs);
         let simple_jwt = match self.auth.simple_jwt.enabled {
             // As before the setting: both the users database and the key.
             None => (self.database.enabled && !key.is_empty()).then(|| SimpleJwtSettings {
                 signing_key: key.clone(),
+                leeway: simple_leeway,
             }),
             Some(false) => None,
             Some(true) => {
@@ -130,9 +169,17 @@ impl Config {
                 }
                 Some(SimpleJwtSettings {
                     signing_key: key.clone(),
+                    leeway: simple_leeway,
                 })
             }
         };
+        if simple_jwt.is_some() {
+            check_leeway(
+                "auth.simple_jwt.leeway_secs",
+                self.auth.simple_jwt.leeway_secs,
+                &mut problem,
+            );
+        }
         let hydra = self
             .auth
             .hydra
@@ -236,6 +283,11 @@ impl Config {
                 problem(path, "must be at least 1".to_string());
             }
         }
+        check_leeway("auth.hydra.leeway_secs", hydra.leeway_secs, problem);
+        let introspection = hydra
+            .introspection
+            .enabled
+            .then(|| introspection_settings(&hydra.introspection, problem));
         let cache = hydra.jwks_cache_path.trim();
         HydraSettings {
             issuer,
@@ -249,7 +301,57 @@ impl Config {
             jwks_refresh_interval: Duration::from_secs(hydra.jwks_refresh_secs),
             jwks_min_refresh_interval: Duration::from_secs(hydra.jwks_min_refresh_secs),
             jwks_timeout: Duration::from_secs(hydra.jwks_timeout_secs),
+            leeway: Duration::from_secs(hydra.leeway_secs),
+            introspection,
         }
+    }
+}
+
+fn introspection_settings(
+    config: &crate::config::HydraIntrospectionConfig,
+    problem: &mut impl FnMut(&str, String),
+) -> IntrospectionSettings {
+    let url = config.url.trim().to_string();
+    if url.is_empty() {
+        problem(
+            "auth.hydra.introspection.url",
+            "is empty while auth.hydra.introspection.enabled is true".to_string(),
+        );
+    } else if !is_http_url(&url) {
+        problem(
+            "auth.hydra.introspection.url",
+            format!("'{url}' is not an http(s) URL"),
+        );
+    }
+    if config.timeout_secs == 0 {
+        problem(
+            "auth.hydra.introspection.timeout_secs",
+            "must be at least 1".to_string(),
+        );
+    }
+    if config.cache_max_entries == 0 && config.cache_secs > 0 {
+        problem(
+            "auth.hydra.introspection.cache_max_entries",
+            "is 0 while cache_secs is not: set cache_secs: 0 to cache nothing".to_string(),
+        );
+    }
+    IntrospectionSettings {
+        url,
+        token: config.token.clone(),
+        timeout: Duration::from_secs(config.timeout_secs),
+        cache_ttl: Duration::from_secs(config.cache_secs),
+        cache_max_entries: config.cache_max_entries,
+    }
+}
+
+/// A scheme's `leeway_secs` above [`MAX_AUTH_LEEWAY_SECS`] is a problem
+/// (0 is allowed: no allowance).
+fn check_leeway(path: &str, value: u64, problem: &mut impl FnMut(&str, String)) {
+    if value > MAX_AUTH_LEEWAY_SECS {
+        problem(
+            path,
+            format!("{value} is more than {MAX_AUTH_LEEWAY_SECS} s: an expired token would be accepted that long"),
+        );
     }
 }
 
@@ -371,6 +473,106 @@ mod tests {
             ),
             ["database.dsn"]
         );
+    }
+
+    // Each scheme has its own leeway: 60 s when absent (what the decoder
+    // always used), up to an hour, 0 allowed.
+    #[test]
+    fn each_scheme_takes_its_own_leeway() {
+        let defaults = config(&format!("{KEY}{USERS_DB}{HYDRA}"))
+            .auth_settings()
+            .unwrap();
+        assert_eq!(defaults.simple_jwt.unwrap().leeway, Duration::from_secs(60));
+        assert_eq!(defaults.hydra.unwrap().leeway, Duration::from_secs(60));
+
+        let set = config(&format!(
+            "{KEY}{USERS_DB}{HYDRA}    leeway_secs: 0\n  simple_jwt:\n    leeway_secs: 3600\n"
+        ))
+        .auth_settings()
+        .unwrap();
+        assert_eq!(set.simple_jwt.unwrap().leeway, Duration::from_secs(3600));
+        assert_eq!(set.hydra.unwrap().leeway, Duration::ZERO);
+
+        let too_long = config(&format!(
+            "{KEY}{USERS_DB}{HYDRA}    leeway_secs: 3601\n  simple_jwt:\n    leeway_secs: 86400\n"
+        ))
+        .auth_settings()
+        .unwrap_err();
+        assert_eq!(
+            paths(too_long),
+            ["auth.simple_jwt.leeway_secs", "auth.hydra.leeway_secs"]
+        );
+        // A scheme that is off does not check its leeway.
+        assert!(
+            config("backend: {}\nauth: {simple_jwt: {leeway_secs: 86400}}\n")
+                .auth_settings()
+                .unwrap()
+                .is_open()
+        );
+    }
+
+    // Introspection is off by default; on, it needs a usable endpoint.
+    #[test]
+    fn hydra_introspection_is_opt_in_and_checked() {
+        let off = config(&format!("backend: {{}}\n{HYDRA}"))
+            .auth_settings()
+            .unwrap();
+        assert_eq!(off.hydra.unwrap().introspection, None);
+
+        let on = config(&format!(
+            "backend: {{}}\n{HYDRA}    introspection:\n      enabled: true\n      \
+             url: http://hydra-admin:4445/admin/oauth2/introspect\n      token: t0ken\n"
+        ))
+        .auth_settings()
+        .unwrap();
+        assert!(on
+            .describe()
+            .contains("opaque tokens via http://hydra-admin:4445/"));
+        let introspection = on.hydra.unwrap().introspection.unwrap();
+        assert_eq!(
+            introspection.url,
+            "http://hydra-admin:4445/admin/oauth2/introspect"
+        );
+        assert_eq!(introspection.timeout, Duration::from_secs(5));
+        assert_eq!(introspection.cache_ttl, Duration::from_secs(60));
+        assert_eq!(introspection.cache_max_entries, 10_000);
+        let debug = format!("{introspection:?}");
+        assert!(!debug.contains("t0ken") && debug.contains("<redacted>"));
+
+        for (block, path) in [
+            ("enabled: true", "auth.hydra.introspection.url"),
+            (
+                "{enabled: true, url: 'ftp://x'}",
+                "auth.hydra.introspection.url",
+            ),
+            (
+                "{enabled: true, url: 'http://x', timeout_secs: 0}",
+                "auth.hydra.introspection.timeout_secs",
+            ),
+            (
+                "{enabled: true, url: 'http://x', cache_max_entries: 0}",
+                "auth.hydra.introspection.cache_max_entries",
+            ),
+        ] {
+            let block = if block.starts_with('{') {
+                block.to_string()
+            } else {
+                format!("{{{block}}}")
+            };
+            let problems = config(&format!(
+                "backend: {{}}\n{HYDRA}    introspection: {block}\n"
+            ))
+            .auth_settings()
+            .unwrap_err();
+            assert_eq!(paths(problems), [path], "{block}");
+        }
+        // No cache at all is fine.
+        assert!(config(&format!(
+            "backend: {{}}\n{HYDRA}    introspection: {{enabled: true, url: 'http://x', \
+             cache_secs: 0, cache_max_entries: 0}}\n"
+        ))
+        .auth_settings()
+        .is_ok());
     }
 
     #[test]

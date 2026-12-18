@@ -92,6 +92,7 @@ auth:
   #   # false: off. Left out: derived as described above. The token's exp is
   #   # checked only when it has one.
   #   enabled: true
+  #   leeway_secs: 60 # clock-skew allowance of exp, 0 to 3600
   hydra:
     # JWT access tokens of the portal's Ory Hydra, checked locally against its
     # signing keys (JWKS); no call to the portal per request.
@@ -113,6 +114,16 @@ auth:
     jwks_refresh_secs: 300 # scheduled key fetch
     jwks_min_refresh_secs: 30 # least time between fetches an unknown key id triggers (scheduled fetches do not count)
     jwks_timeout_secs: 5 # bound of one key fetch
+    # leeway_secs: 60 # clock-skew allowance of exp and nbf, 0 to 3600
+    # Opaque (non-JWT) access tokens, checked by the issuer's introspection
+    # endpoint (docs/auth.md, "Opaque tokens"). Off: only JWT access tokens.
+    # introspection:
+    #   enabled: true
+    #   url: "" # Hydra admin .../admin/oauth2/introspect (never internet-facing)
+    #   token: "" # bearer for the endpoint, if it needs one (or token_env / token_file)
+    #   timeout_secs: 5
+    #   cache_secs: 60 # answers are reused this long; a revoked token passes that long
+    #   cache_max_entries: 10000
 
 database:
   enabled: true # the users database of simple JWT (auth); false: simple JWT stays off (open mode unless auth.hydra is on)

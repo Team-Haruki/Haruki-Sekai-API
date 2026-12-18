@@ -54,7 +54,7 @@ breaks, e.g. a Docker or Kubernetes secret). Rules:
   | Binary | Does not read |
   |---|---|
   | `haruki-sekai-api` | `registry`, `ingest`, `egress_relay` |
-  | `master_registry` | `backend.sekai_user_jwt_signing_key`, `database`, `redis`, `asset_updater_servers`, `ingest`, `egress_relay`; per region the AES keys, `upstreams`, `egress`, `account_sync`, `master_remote_source` |
+  | `master_registry` | `backend.sekai_user_jwt_signing_key`, `auth`, `database`, `redis`, `asset_updater_servers`, `ingest`, `egress_relay`; per region the AES keys, `upstreams`, `egress`, `account_sync`, `master_remote_source` |
   | `master_ingest` | everything but `ingest`, `backend.internal_token`, `backend.internal_tokens.metrics` and `master_database.dsn` |
   | `egress_relay` | everything but `egress_relay` |
 
@@ -70,6 +70,7 @@ The secret fields (`src/config/secrets.rs`, `visit`; a test pins the list):
 | `redis` | `password` |
 | `git` | `password`, `proxy` |
 | `backend` | `sekai_user_jwt_signing_key`, `internal_token`, `internal_tokens.<capability>` |
+| `auth` | `hydra.introspection.token` |
 | `database`, `master_database` | `dsn` |
 | `asset_updater_servers[]` | `authorization` |
 | `servers.<region>` | `aes_key_hex`, `aes_iv_hex`, `master_aes_key_hex`, `master_aes_iv_hex`, `upstreams[].token`, `egress[].url`, `account_sync.peers[].token`, `master_sync.source_token`, `master_sync.notify[].token`, `master_remote_source.token` |
@@ -131,7 +132,8 @@ Checks per binary:
     way simple JWT stays off: open mode unless `auth.hydra` is on); `master_database.enabled`
     without a `dsn`. A scheme that is enabled in the `auth` section but cannot work (no key or
     users database for `simple_jwt.enabled: true`; no `issuer`, a bad URL, no restriction on the
-    tokens, an unknown algorithm for `hydra`) is not a problem but a startup error, `strict_config`
+    tokens, an unknown algorithm for `hydra`; a `leeway_secs` above 3600 for either) is not a
+    problem but a startup error, `strict_config`
     or not (`Config::auth_settings`, [auth.md](auth.md))
   - roles: a declared `serve` / `master` that disagrees with the settings
   - a standby that also runs the master producer (every run logs in with the pushed accounts)

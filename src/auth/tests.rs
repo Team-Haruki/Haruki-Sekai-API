@@ -133,6 +133,8 @@ fn settings(jwks_url: String) -> HydraSettings {
         jwks_refresh_interval: Duration::from_secs(3600),
         jwks_min_refresh_interval: Duration::ZERO,
         jwks_timeout: Duration::from_secs(2),
+        leeway: Duration::from_secs(60),
+        introspection: None,
     }
 }
 
@@ -236,6 +238,41 @@ async fn registered_claims_are_enforced() {
     }
 }
 
+// `exp` and `nbf` are checked with the configured leeway (default 60 s).
+#[tokio::test]
+async fn time_claims_use_the_configured_leeway() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let key = rsa_a();
+    let just_expired = key.sign(&claims(serde_json::json!({"exp": now() - 30})));
+    let not_yet = key.sign(&claims(serde_json::json!({"nbf": now() + 30})));
+    let long_expired = key.sign(&claims(serde_json::json!({"exp": now() - 90})));
+
+    let default = hydra(settings(issuer.jwks_url())).await;
+    assert!(check(&default, &just_expired, "jp").await.is_ok());
+    assert!(check(&default, &not_yet, "jp").await.is_ok());
+    assert_eq!(
+        id(check(&default, &long_expired, "jp").await),
+        refused(StatusCode::UNAUTHORIZED, "Invalid token: ExpiredSignature")
+    );
+
+    let mut strict = settings(issuer.jwks_url());
+    strict.leeway = Duration::ZERO;
+    let strict = hydra(strict).await;
+    assert_eq!(
+        id(check(&strict, &just_expired, "jp").await),
+        refused(StatusCode::UNAUTHORIZED, "Invalid token: ExpiredSignature")
+    );
+    assert_eq!(
+        id(check(&strict, &not_yet, "jp").await),
+        refused(StatusCode::UNAUTHORIZED, "Invalid token: ImmatureSignature")
+    );
+
+    let mut lenient = settings(issuer.jwks_url());
+    lenient.leeway = Duration::from_secs(120);
+    let lenient = hydra(lenient).await;
+    assert!(check(&lenient, &long_expired, "jp").await.is_ok());
+}
+
 #[tokio::test]
 async fn forged_and_malformed_tokens_are_refused() {
     let issuer = issuer_with(&[rsa_a(), ec_a()]).await;
@@ -318,7 +355,7 @@ async fn required_and_region_scopes() {
     unscoped.required_scopes = vec!["sekai".to_string()];
     let hydra_any = hydra(unscoped).await;
     let plain = token(serde_json::json!(["sekai"]));
-    for region in ["jp", "en", "tw", "kr", "cn"] {
+    for region in crate::config::ServerRegion::ALL.map(|region| region.as_str()) {
         assert!(check(&hydra_any, &plain, region).await.is_ok(), "{region}");
     }
     assert_eq!(
@@ -1040,10 +1077,331 @@ async fn from_settings_builds_the_configured_schemes() {
     assert!(Auth::from_settings(&settings, None, &Default::default())
         .await
         .is_err());
+    // The simple JWT leeway reaches the authenticator: with none, a token
+    // expired 30 s ago is refused before the users database is asked
+    // (which, empty, would answer `User not found`).
+    let expired = encode(
+        &Header::default(),
+        &serde_json::json!({"uid": "user", "credential": "credential", "exp": now() - 30}),
+        &EncodingKey::from_secret(SIMPLE_KEY.as_bytes()),
+    )
+    .unwrap();
+    for (leeway, expected) in [
+        ("", "User not found"),
+        ("leeway_secs: 0", "Invalid token: ExpiredSignature"),
+    ] {
+        let config: crate::config::Config = serde_yaml::from_str(&format!(
+            "backend: {{sekai_user_jwt_signing_key: {SIMPLE_KEY}}}\n\
+             database: {{enabled: true, dsn: 'sqlite::memory:'}}\n\
+             auth: {{simple_jwt: {{enabled: true, {leeway}}}}}\n"
+        ))
+        .unwrap();
+        let settings = config.auth_settings().unwrap();
+        let auth = Auth::from_settings(&settings, Some(&db), &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            authorize(&auth, Some(&expired), None).await,
+            Err((StatusCode::UNAUTHORIZED, expected.to_string())),
+            "{leeway}"
+        );
+    }
     let open = crate::config::Config::auth_settings(&serde_yaml::from_str("backend: {}").unwrap())
         .unwrap();
     assert!(Auth::from_settings(&open, None, &Default::default())
         .await
         .unwrap()
         .is_open());
+}
+
+// --- Opaque tokens (introspection) -----------------------------------------
+
+/// The recorded requests of [`FakeIntrospection`]: form token, `authorization`.
+type IntrospectionRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// A stand-in introspection endpoint: answers per token (`{"active": false}`
+/// for an unknown one) with a settable status, recording each request's
+/// form token and `authorization` header.
+struct FakeIntrospection {
+    url: String,
+    answers: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    status: Arc<Mutex<u16>>,
+    requests: IntrospectionRequests,
+}
+
+impl FakeIntrospection {
+    async fn new() -> Self {
+        let answers = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let status = Arc::new(Mutex::new(200));
+        let requests = IntrospectionRequests::default();
+        let app = axum::Router::new().route(
+            "/admin/oauth2/introspect",
+            axum::routing::post({
+                let (answers, status, requests) =
+                    (answers.clone(), status.clone(), requests.clone());
+                move |headers: HeaderMap, body: String| {
+                    let (answers, status, requests) =
+                        (answers.clone(), status.clone(), requests.clone());
+                    async move {
+                        assert_eq!(
+                            headers.get("content-type").unwrap(),
+                            "application/x-www-form-urlencoded"
+                        );
+                        let token = reqwest::Url::parse(&format!("form:?{body}"))
+                            .unwrap()
+                            .query_pairs()
+                            .find(|(key, _)| key == "token")
+                            .map(|(_, value)| value.into_owned())
+                            .unwrap_or_default();
+                        let bearer = headers
+                            .get("authorization")
+                            .map(|value| value.to_str().unwrap().to_string());
+                        requests.lock().push((token.clone(), bearer));
+                        let answer = answers
+                            .lock()
+                            .get(&token)
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({"active": false}));
+                        (
+                            StatusCode::from_u16(*status.lock()).unwrap(),
+                            [("content-type", "application/json")],
+                            answer.to_string(),
+                        )
+                    }
+                }
+            }),
+        );
+        let url = crate::test_support::serve(app).await;
+        Self {
+            url: format!("{url}/admin/oauth2/introspect"),
+            answers,
+            status,
+            requests,
+        }
+    }
+
+    fn answer(&self, token: &str, answer: serde_json::Value) {
+        self.answers.lock().insert(token.to_string(), answer);
+    }
+
+    fn asked(&self) -> usize {
+        self.requests.lock().len()
+    }
+}
+
+/// What Hydra answers about an active access token of `bot-client`;
+/// `changes` sets (or, with `null`, removes) fields.
+fn introspected(changes: serde_json::Value) -> serde_json::Value {
+    let mut answer = serde_json::json!({
+        "active": true,
+        "sub": "portal-user",
+        "client_id": "bot-client",
+        "scope": "openid sekai sekai:jp",
+        "exp": now() + 600,
+        "iat": now(),
+        "iss": ISSUER,
+        "aud": [AUDIENCE],
+        "token_type": "Bearer",
+        "token_use": "access_token",
+    });
+    for (key, value) in changes.as_object().unwrap() {
+        if value.is_null() {
+            answer.as_object_mut().unwrap().remove(key);
+        } else {
+            answer[key] = value.clone();
+        }
+    }
+    answer
+}
+
+fn introspecting(jwks_url: String, endpoint: &str, cache: Duration) -> HydraSettings {
+    let mut settings = settings(jwks_url);
+    settings.required_scopes = vec!["sekai".to_string()];
+    settings.region_scope_template = Some("sekai:{region}".to_string());
+    settings.introspection = Some(crate::config::IntrospectionSettings {
+        url: endpoint.to_string(),
+        token: "admin-secret".to_string(),
+        timeout: Duration::from_secs(2),
+        cache_ttl: cache,
+        cache_max_entries: 2,
+    });
+    settings
+}
+
+// An opaque token is accepted only as an active access token of the issuer
+// that passes every check a JWT's claims go through; JWTs never reach the
+// endpoint.
+#[tokio::test]
+async fn opaque_tokens_are_checked_through_introspection() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let endpoint = FakeIntrospection::new().await;
+    let hydra = hydra(introspecting(
+        issuer.jwks_url(),
+        &endpoint.url,
+        Duration::ZERO,
+    ))
+    .await;
+    let opaque = "ory_at_abc.def+/=";
+    endpoint.answer(opaque, introspected(serde_json::json!({})));
+    assert_eq!(
+        id(check(&hydra, opaque, "jp").await).unwrap(),
+        "portal-user"
+    );
+    assert_eq!(
+        endpoint.requests.lock()[0],
+        (opaque.to_string(), Some("Bearer admin-secret".to_string())),
+        "the form carries the token, the endpoint gets its bearer"
+    );
+
+    let unauthorized = |message: &str| refused(StatusCode::UNAUTHORIZED, message);
+    let cases = [
+        (
+            serde_json::json!({"active": false}),
+            unauthorized("Invalid token: token is not active"),
+        ),
+        (
+            serde_json::json!({"token_use": "refresh_token"}),
+            unauthorized("Invalid token: not an access token"),
+        ),
+        (
+            serde_json::json!({"iss": "https://other.example/"}),
+            unauthorized("Invalid token: InvalidIssuer"),
+        ),
+        (
+            serde_json::json!({"exp": null}),
+            unauthorized("Invalid token: Missing required claim: exp"),
+        ),
+        (
+            serde_json::json!({"exp": now() - 3600}),
+            unauthorized("Invalid token: ExpiredSignature"),
+        ),
+        (
+            serde_json::json!({"nbf": now() + 3600}),
+            unauthorized("Invalid token: ImmatureSignature"),
+        ),
+        (
+            serde_json::json!({"aud": ["other-api"]}),
+            unauthorized("Invalid token: InvalidAudience"),
+        ),
+        (
+            serde_json::json!({"aud": null}),
+            unauthorized("Invalid token: Missing required claim: aud"),
+        ),
+        (
+            serde_json::json!({"client_id": null}),
+            unauthorized("Invalid token: no client_id (not an access token)"),
+        ),
+        (
+            serde_json::json!({"scope": "openid sekai:jp"}),
+            refused(StatusCode::FORBIDDEN, "Insufficient scope"),
+        ),
+        (
+            serde_json::json!({"scope": "sekai sekai:en"}),
+            refused(StatusCode::FORBIDDEN, "Not authorized for this server"),
+        ),
+        // Absent `iss` and `token_use` (another RFC 7662 server) and a
+        // single-string `aud` pass; without `sub` the client is the caller.
+        (
+            serde_json::json!({"iss": null, "token_use": null, "aud": AUDIENCE, "sub": null}),
+            Ok("bot-client".to_string()),
+        ),
+    ];
+    for (changes, expected) in cases {
+        endpoint.answer(opaque, introspected(changes.clone()));
+        assert_eq!(id(check(&hydra, opaque, "jp").await), expected, "{changes}");
+    }
+    // An unknown token is inactive.
+    assert_eq!(
+        id(check(&hydra, "unknown-opaque", "jp").await),
+        unauthorized("Invalid token: token is not active")
+    );
+
+    // A JWT is validated locally, never introspected.
+    let asked = endpoint.asked();
+    let jwt = rsa_a().sign(&claims(serde_json::json!({"scp": ["sekai", "sekai:jp"]})));
+    assert!(check(&hydra, &jwt, "jp").await.is_ok());
+    let forged = rsa_b().sign(&claims(serde_json::json!({})));
+    assert!(check(&hydra, &forged, "jp").await.is_err());
+    assert_eq!(endpoint.asked(), asked);
+
+    // The endpoint failing is a 503 (fail closed), never cached.
+    *endpoint.status.lock() = 500;
+    endpoint.answer(opaque, introspected(serde_json::json!({})));
+    let unavailable = refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Token introspection unavailable",
+    );
+    assert_eq!(id(check(&hydra, opaque, "jp").await), unavailable);
+    *endpoint.status.lock() = 200;
+    endpoint.answer(opaque, serde_json::json!("not an object"));
+    assert_eq!(id(check(&hydra, opaque, "jp").await), unavailable);
+    endpoint.answer(opaque, introspected(serde_json::json!({})));
+    assert!(check(&hydra, opaque, "jp").await.is_ok());
+
+    let mut dead = introspecting(issuer.jwks_url(), &dead_url(), Duration::ZERO);
+    dead.introspection.as_mut().unwrap().token.clear();
+    let dead = HydraAuthenticator::new(dead).unwrap();
+    assert_eq!(id(check(&dead, opaque, "jp").await), unavailable);
+}
+
+// Without introspection an opaque token is refused as before, unasked.
+#[tokio::test]
+async fn opaque_tokens_are_refused_without_introspection() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let hydra = hydra(settings(issuer.jwks_url())).await;
+    let refusal = id(check(&hydra, "ory_at_abc.def", "jp").await).unwrap_err();
+    assert_eq!(refusal.0, StatusCode::UNAUTHORIZED);
+    assert!(refusal.1.starts_with("Invalid token: "), "{}", refusal.1);
+}
+
+// Answers are cached under the token's digest for `cache_secs`, an active
+// one never past its `exp`, and the cache never outgrows its bound.
+#[tokio::test]
+async fn introspection_answers_are_cached_within_bounds() {
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let endpoint = FakeIntrospection::new().await;
+    let settings = introspecting(issuer.jwks_url(), &endpoint.url, Duration::from_secs(60));
+    let hydra = hydra(settings).await;
+    let introspector = hydra.introspector().unwrap();
+
+    endpoint.answer("a", introspected(serde_json::json!({})));
+    for _ in 0..3 {
+        assert!(check(&hydra, "a", "jp").await.is_ok());
+    }
+    assert_eq!(endpoint.asked(), 1, "an active answer is reused");
+    // Revoked at the issuer: still accepted while cached.
+    endpoint.answer("a", serde_json::json!({"active": false}));
+    assert!(check(&hydra, "a", "jp").await.is_ok());
+    assert_eq!(endpoint.asked(), 1);
+
+    // An inactive answer is cached too (a refused token does not ask again).
+    for _ in 0..2 {
+        assert!(check(&hydra, "b", "jp").await.is_err());
+    }
+    assert_eq!(endpoint.asked(), 2);
+    assert_eq!(introspector.cached_answers(), 2);
+
+    // Full (two entries) of live answers: the cache starts over.
+    assert!(check(&hydra, "c", "jp").await.is_err());
+    assert_eq!(introspector.cached_answers(), 1);
+    assert!(
+        check(&hydra, "a", "jp").await.is_err(),
+        "the revocation shows"
+    );
+    assert_eq!(endpoint.asked(), 4);
+
+    // An active token about to expire is cached no longer than it lives;
+    // one already past its exp (within the leeway) is not cached at all.
+    endpoint.answer("d", introspected(serde_json::json!({"exp": now() + 1})));
+    assert!(check(&hydra, "d", "jp").await.is_ok());
+    endpoint.answer("e", introspected(serde_json::json!({"exp": now() - 10})));
+    assert!(check(&hydra, "e", "jp").await.is_ok());
+    assert!(check(&hydra, "e", "jp").await.is_ok());
+    assert_eq!(endpoint.asked(), 7, "an expired answer is asked again");
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    endpoint.answer("d", serde_json::json!({"active": false}));
+    assert!(
+        check(&hydra, "d", "jp").await.is_err(),
+        "expired from the cache"
+    );
 }

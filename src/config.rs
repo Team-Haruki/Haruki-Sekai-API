@@ -15,7 +15,9 @@ mod roles;
 mod secrets;
 mod validate;
 
-pub use auth::{AuthSettings, HydraSettings, SimpleJwtSettings, REGION_SCOPE_PLACEHOLDER};
+pub use auth::{
+    AuthSettings, HydraSettings, IntrospectionSettings, SimpleJwtSettings, REGION_SCOPE_PLACEHOLDER,
+};
 pub use deprecations::{Deprecated, DEPRECATIONS_DOC};
 pub use load::ConfigFile;
 pub use roles::{MasterRole, RegionRoles, ServeRole};
@@ -156,13 +158,37 @@ pub struct AuthConfig {
 /// `auth.simple_jwt`: the `x-haruki-sekai-token` JWT (HS256, signed with
 /// `backend.sekai_user_jwt_signing_key`), granted per server by the users
 /// database (`database`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SimpleJwtConfig {
     /// `true`: on, and a missing signing key or users database stops the
     /// start. `false`: off. Absent: on exactly when `database.enabled` and
     /// the signing key are both set (the behaviour before this setting).
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Clock-skew allowance of the `exp` check, in seconds (at most
+    /// [`MAX_AUTH_LEEWAY_SECS`]).
+    #[serde(default = "default_auth_leeway_secs")]
+    pub leeway_secs: u64,
+}
+
+impl Default for SimpleJwtConfig {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            leeway_secs: default_auth_leeway_secs(),
+        }
+    }
+}
+
+/// The default clock-skew allowance of a token's time claims (`exp`,
+/// `nbf`), per scheme: what the decoder always used.
+pub const DEFAULT_AUTH_LEEWAY_SECS: u64 = 60;
+/// The largest `leeway_secs` a scheme accepts: past it a time claim would
+/// barely limit a token.
+pub const MAX_AUTH_LEEWAY_SECS: u64 = 3600;
+
+fn default_auth_leeway_secs() -> u64 {
+    DEFAULT_AUTH_LEEWAY_SECS
 }
 
 /// `auth.hydra`: JWT access tokens of an Ory Hydra (or any OAuth2 server
@@ -218,6 +244,64 @@ pub struct HydraConfig {
     /// Bound of one key fetch, in seconds.
     #[serde(default = "default_hydra_jwks_timeout_secs")]
     pub jwks_timeout_secs: u64,
+    /// Clock-skew allowance of the `exp` and `nbf` checks, in seconds (at
+    /// most [`MAX_AUTH_LEEWAY_SECS`]).
+    #[serde(default = "default_auth_leeway_secs")]
+    pub leeway_secs: u64,
+    /// Opaque (non-JWT) access tokens, checked by the issuer's token
+    /// introspection endpoint (RFC 7662). Off by default.
+    #[serde(default)]
+    pub introspection: HydraIntrospectionConfig,
+}
+
+/// `auth.hydra.introspection`: a Bearer token that is not a JWT is asked
+/// about at `url` (Hydra's admin `/admin/oauth2/introspect`) and the answer
+/// checked like a JWT's claims; answers are cached briefly.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HydraIntrospectionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The introspection endpoint (POST, form `token=...`). Required.
+    #[serde(default)]
+    pub url: String,
+    /// Bearer token sent to the endpoint, when it sits behind one (secret:
+    /// `token_env` / `token_file`). Empty: none.
+    #[serde(default)]
+    pub token: String,
+    /// Bound of one introspection call, in seconds.
+    #[serde(default = "default_introspection_timeout_secs")]
+    pub timeout_secs: u64,
+    /// How long an answer is reused, in seconds (an active token's never
+    /// past its `exp`). 0: every request asks. A revoked token keeps
+    /// passing for up to this long.
+    #[serde(default = "default_introspection_cache_secs")]
+    pub cache_secs: u64,
+    /// Most answers kept at once.
+    #[serde(default = "default_introspection_cache_entries")]
+    pub cache_max_entries: usize,
+}
+
+impl Default for HydraIntrospectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            token: String::new(),
+            timeout_secs: default_introspection_timeout_secs(),
+            cache_secs: default_introspection_cache_secs(),
+            cache_max_entries: default_introspection_cache_entries(),
+        }
+    }
+}
+
+fn default_introspection_timeout_secs() -> u64 {
+    5
+}
+fn default_introspection_cache_secs() -> u64 {
+    60
+}
+fn default_introspection_cache_entries() -> usize {
+    10_000
 }
 
 impl Default for HydraConfig {
@@ -235,6 +319,8 @@ impl Default for HydraConfig {
             jwks_refresh_secs: default_hydra_jwks_refresh_secs(),
             jwks_min_refresh_secs: default_hydra_jwks_min_refresh_secs(),
             jwks_timeout_secs: default_hydra_jwks_timeout_secs(),
+            leeway_secs: default_auth_leeway_secs(),
+            introspection: HydraIntrospectionConfig::default(),
         }
     }
 }

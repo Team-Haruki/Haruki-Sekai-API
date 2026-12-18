@@ -87,6 +87,10 @@ pub(super) fn visit(config: &mut Config, f: &mut dyn FnMut(String, Slot<'_>)) {
         f(format!("backend.internal_tokens.{name}"), Slot::Text(slot));
     }
 
+    f(
+        "auth.hydra.introspection.token".into(),
+        Slot::Text(&mut config.auth.hydra.introspection.token),
+    );
     f("database.dsn".into(), Slot::Text(&mut config.database.dsn));
     f(
         "master_database.dsn".into(),
@@ -213,7 +217,9 @@ pub(super) fn reads(program: Program, path: &str) -> bool {
     match program {
         Program::Api => !matches!(section, "registry" | "ingest" | "egress_relay"),
         Program::Registry => match section {
-            "database" | "redis" | "asset_updater_servers" | "ingest" | "egress_relay" => false,
+            "auth" | "database" | "redis" | "asset_updater_servers" | "ingest" | "egress_relay" => {
+                false
+            }
             "backend" => path != "backend.sekai_user_jwt_signing_key",
             // `servers.<region>.<field>`: the registry pulls and publishes;
             // it never calls a game server, a peer or a relay.
@@ -733,6 +739,7 @@ servers:
                 "backend.internal_tokens.master_notify",
                 "backend.internal_tokens.egress_admin",
                 "backend.internal_tokens.metrics",
+                "auth.hydra.introspection.token",
                 "database.dsn",
                 "master_database.dsn",
                 "asset_updater_servers.0.authorization",
