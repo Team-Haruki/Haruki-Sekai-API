@@ -292,7 +292,8 @@ CREATE TEMP TABLE schemagen_indexes (
 
 const DDL_PLAN: &str = r#"
 UPDATE schemagen_tables
-    SET existed = to_regclass(format('%I.%I', current_schema(), tbl)) IS NOT NULL;
+    SET existed = to_regclass(format('%I.%I', current_schema(), tbl)) IS NOT NULL
+    WHERE existed IS NULL;
 
 -- Whether rows of a table repeat a key (NULLs never conflict in a unique index).
 CREATE OR REPLACE FUNCTION pg_temp.schemagen_has_duplicates(tbl text, cols text[])

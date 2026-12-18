@@ -1339,7 +1339,8 @@ INSERT INTO schemagen_indexes VALUES
     ('worldbloomsupportdeckunitevent_67fb30683ec440d216593165ce343c71', 'worldbloomsupportdeckuniteventlimitedbonuses', true, ARRAY['game_id', 'server_region']);
 
 UPDATE schemagen_tables
-    SET existed = to_regclass(format('%I.%I', current_schema(), tbl)) IS NOT NULL;
+    SET existed = to_regclass(format('%I.%I', current_schema(), tbl)) IS NOT NULL
+    WHERE existed IS NULL;
 
 -- Whether rows of a table repeat a key (NULLs never conflict in a unique index).
 CREATE OR REPLACE FUNCTION pg_temp.schemagen_has_duplicates(tbl text, cols text[])
