@@ -83,22 +83,76 @@ For targets with `create_tables: false` (the production master database): the
 ingest never creates tables there, and a `schema_info.json` table missing from
 the database fails the region's run. The file creates every table in the shape
 Ent's migration gives it (so a later Ent auto-migrate changes nothing), adds the
-columns a table created earlier lacks, and creates the missing indexes by Ent
-name. It never drops, renames or retypes anything. Columns and indexes are
-looked up in the catalog first, so on an up-to-date database it alters nothing
-and locks no table; `lock_timeout` is 10 s, so a lock that cannot be granted
-fails the run instead of queueing Cloud's readers behind it (just re-run).
+columns a table created earlier lacks, creates the missing indexes by Ent name,
+and drops the unique indexes the schema no longer declares. It never drops,
+renames or retypes a table or a column. Every identifier is quoted, so a column
+named after a keyword (`select`, `order`) works.
+
+It is a psql script (`\gexec`, `\if`; psql 10 or later). It first loads the
+schema into temporary tables, looks everything up in the catalog and prints the
+plan: one row per change, by step (none on an up-to-date database, which it
+then leaves untouched without locking any master table). With `dry_run` on it
+stops there. `dry_run` is a boolean (`on`/`off`, `1`/`0`, `true`/`false`; off
+when not set); any other value stops the script before it does anything.
 
 ```sh
-psql "$DSN" -v ON_ERROR_STOP=1 -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql
+psql "$DSN" -X -v dry_run=on -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql  # plan only
+psql "$DSN" -X -c 'SET ROLE haruki_sekai' -f docs/migrations/master_tables.sql
 ```
 
+Run it outside any transaction (never `-1`/`--single-transaction`: concurrent
+index builds refuse to run in one). Every statement is its own transaction, so
+no lock outlives its statement:
+
+1. `CREATE TABLE IF NOT EXISTS` for every table (no lock on a table that exists).
+2. One `ALTER TABLE … ADD COLUMN` per missing column. It changes only the
+   catalog, but under an `ACCESS EXCLUSIVE` lock: while it waits for that lock
+   (behind a long query on the table), new readers and writers of the table
+   queue behind it. `lock_timeout` (5 s) bounds that wait, then the script
+   stops; re-run it. It does not make the wait free: readers of that table can
+   stall for up to 5 s.
+3. Indexes. On a table that existed before the run, `CREATE INDEX CONCURRENTLY`:
+   it never blocks readers or writers, but it waits for every older transaction
+   of the database (an ingest run's included), so this step runs without a
+   `lock_timeout`. On a table step 1 created, a plain `CREATE INDEX` (empty
+   table). An index a failed or cancelled concurrent build left invalid is
+   dropped and built again; one that another session is still building
+   (`pg_stat_progress_create_index`) is left alone. A unique index whose key
+   repeats in the table's rows is not built: a `WARNING` names it (the key in
+   `overrides.yaml` does not hold for the data) and the run goes on. The rows
+   are checked only once every key column exists: when step 2 has yet to add
+   one, the plan says `after step 2 adds its columns` and step 3 checks after
+   step 2.
+4. `DROP INDEX CONCURRENTLY` of every unique index on a master table whose name
+   is exactly the Ent name of its own columns (the same rule as the generated
+   names, MD5 shortening included; the script checks the generated names follow
+   it), that backs no constraint and is no longer generated, e.g. the old key
+   after `unique_keys` changed. A superseded key would refuse rows the current
+   key accepts. Every other index (a `create_tables: true` target's
+   `<table>_ingest_key`, indexes created by hand, whatever their prefix) is
+   never dropped.
+
+An interrupted run is safe to repeat. One run at a time per database: a run
+takes a session advisory lock first, and a second run stops at once with an
+error while it is held (a dry run takes no lock).
+
+**A new unique index changes the ingest key.** `master_ingest` upserts a table
+on its schema key only when a valid unique index with exactly those columns
+exists, and deletes and inserts it otherwise; the key is part of the mapping
+hash. So when step 3 creates the key's index on a table that has rows and no
+valid unique index on the same columns yet (the plan says `a new ingest key`), the next ingest run rewrites that table once, every
+region, on that target. That is one table's rows, not a full rewrite, but on a
+database where many keys were missing it adds up: read the plan first
+(`dry_run`) and apply it outside peak hours. The ingest ignores an index that is
+not valid yet (a concurrent build in progress), so it keeps deleting and
+inserting until the build is done.
+
 Apply it before deploying a `master_ingest` whose `schema_info.json` adds tables
-or columns. The dated files next to it are the hand-written history (a tool
-test checks they agree with the generated DDL). `create_tables: true` targets
-keep creating their own tables (`ingest::target::typed_table_ddl`: `bigserial`,
-`text`, index `<table>_ingest_key`), unchanged so existing targets keep their
-mapping hashes.
+or columns or changes a key. The dated files next to it are the hand-written
+history (a tool test checks they agree with the generated DDL).
+`create_tables: true` targets keep creating their own tables
+(`ingest::target::typed_table_ddl`: `bigserial`, `text`, index
+`<table>_ingest_key`), unchanged so existing targets keep their mapping hashes.
 
 ## Engine version and mapping hash
 
@@ -111,6 +165,7 @@ the key, `raw`, the table's transform tag and `ENGINE_VERSION`. So:
 | --- | --- |
 | a table's `schema_info.json` entry (a column added, a key changed) | that table, every region, every target |
 | a target's columns or types for a table (DDL applied) | that table on that target |
+| the key's unique index appearing on a target (DDL applied, see above) | that table on that target |
 | a table transform (`ingest_engine::table_transform_tag`) | that table, every region, every target |
 | `ENGINE_VERSION` | **every table of every region on every target** |
 
@@ -147,13 +202,17 @@ A bump is a full rewrite and must be scheduled with the owner:
 ## Adding a model, a column or a table
 
 1. Add or change `src/models/<table>.rs` (`pub type X = Vec<XElement>;`, the
-   struct) and `pub mod` in `src/models.rs`; for a new table add its master
-   file stem to `file_stems` (and keys/indexes under `tables` if the default
-   is wrong for the real data).
-2. Run the generator and commit the model, the overrides and every generated
-   file together.
-3. Rollout order: apply `docs/migrations/master_tables.sql` to every
-   `create_tables: false` target; update Haruki-Cloud's copy of the Ent schemas
+   struct) and `pub mod` in `src/models.rs`. Every file there must define a
+   table: the generator refuses one it cannot read as a model.
+2. For a new table, add its master file stem to `file_stems` (and keys/indexes
+   under `tables` if the default is wrong for the real data). The stem must be
+   listed in `src/testdata/master_file_stems.json` (`files`: stem -> the regions
+   that have it, from the registry's published master repositories); a stem new
+   to the game is added there too, with its regions.
+3. Run the generator and commit the model, the overrides, the stem list and
+   every generated file together.
+4. Rollout order: apply `docs/migrations/master_tables.sql` to every
+   `create_tables: false` target (dry run first); update Haruki-Cloud's copy of the Ent schemas
    (below); deploy `master_ingest`. The changed tables are rewritten once
    (mapping hash), the others are not touched.
 

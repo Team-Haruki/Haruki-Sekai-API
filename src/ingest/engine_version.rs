@@ -58,8 +58,14 @@ mod tests {
 
     #[test]
     fn engine_version_is_derived_from_the_last_revision() {
-        // Today's value: deriving it must not rewrite anything.
-        assert_eq!(ENGINE_VERSION, "1");
+        let last = ENGINE_REVISIONS.last().expect("at least one revision");
+        assert_eq!(ENGINE_VERSION, last.version);
+        // Released entries never change: the first is the value every
+        // target was ingested with before the version was derived.
+        assert_eq!(
+            (ENGINE_REVISIONS[0].version, ENGINE_REVISIONS[0].since),
+            ("1", "6.25.0")
+        );
         for (i, revision) in ENGINE_REVISIONS.iter().enumerate() {
             assert_eq!(revision.version, (i + 1).to_string(), "{revision:?}");
             assert!(!revision.probes.is_empty(), "{revision:?}");
