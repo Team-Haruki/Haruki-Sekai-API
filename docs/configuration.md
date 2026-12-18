@@ -35,8 +35,11 @@ Every secret field `X` may be given inline (`X: "..."`), as `X_env: "VAR"` (the 
 environment variable `VAR`) or as `X_file: "/path"` (the file's content without trailing line
 breaks, e.g. a Docker or Kubernetes secret). Rules:
 
-- Set only one of `X`, `X_env` and `X_file`. An empty inline value (`X: ""`, as in the template)
-  counts as unset, so it can stay next to `X_env`.
+- Set only one of `X_env` and `X_file`; both is a load error. A non-empty inline `X` wins over
+  them: 6.x never read `X_env` / `X_file`, so a 6.x file that has an inline value and a
+  leftover `X_file` keeps meaning what it did. The unused keys are logged as
+  `Config key ... is ignored`. An empty inline value (`X: ""`, as in the template) counts as
+  unset, so it can stay next to `X_env`.
 - An unset or empty environment variable, and an unreadable or empty file, stop the start of a
   binary that reads the setting, with an error naming the setting, the variable or the file,
   never the value. A missing secret must not silently become an empty token: for several
