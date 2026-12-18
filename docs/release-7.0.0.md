@@ -295,7 +295,8 @@
   - schema bundle 版本
   - 开放模式警告
 - 配置会读取 `X_env` / `X_file`。以前它们被当作未知键忽略，现在会解析；解析失败时，
-  读取该字段的程序拒绝启动。
+  读取该字段的程序拒绝启动。内联的 `X` 不为空时仍以内联值为准，所以同时写了两者的旧配置
+  含义不变（多余的键记为 ignored）。
 - 以下键可以不写，改用 `_env` / `_file` 或 `token_file`，但值为空时仍会拒绝启动：
   - `egress_relay.token`
   - `ingest.targets[].dsn`
@@ -764,7 +765,9 @@ This is the same list as section 3 of the Chinese text.
   `Deprecated: ...`, `Login budget off`, a capability summary, the schema bundle version
   and the open-mode warning.
 - `X_env` / `X_file` keys are now read. They used to be ignored as unknown keys; a value
-  that cannot be resolved now stops the program that reads that setting.
+  that cannot be resolved now stops the program that reads that setting. A non-empty
+  inline `X` still wins, so a file that has both keeps its 6.x meaning (the leftover key is
+  logged as ignored).
 - `egress_relay.token`, `ingest.targets[].dsn` and `account_provider.token_env` may be
   omitted in favour of `_env` / `_file` or `token_file`; an empty value still stops the
   program.

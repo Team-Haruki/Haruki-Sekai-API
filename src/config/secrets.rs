@@ -7,11 +7,14 @@
 //! The typed config is parsed as before; this pass then looks up the `_env` /
 //! `_file` keys next to each secret field in the same YAML document and
 //! writes the value into the field. It refuses (a load error naming the path,
-//! never the value) a field given more than once, an unset or empty
-//! environment variable, and an unreadable or empty file: a missing secret
-//! must not turn into an empty token, which for several fields means "off".
-//! An empty inline value counts as unset, so a template's `token: ""` can
-//! stay next to a `token_env`.
+//! never the value) a field given as both `_env` and `_file`, an unset or
+//! empty environment variable, and an unreadable or empty file: a missing
+//! secret must not turn into an empty token, which for several fields means
+//! "off". A non-empty inline value wins over `_env` / `_file` (6.x ignored
+//! those keys, so a file that has both keeps its meaning) and the
+//! indirection keys are reported as ignored keys; an empty inline value
+//! counts as unset, so a template's `token: ""` can stay next to a
+//! `token_env`.
 //!
 //! The binaries share one file, so a binary only refuses the indirections of
 //! settings it reads ([`reads`]): one it cannot resolve in a section it never
@@ -297,16 +300,21 @@ pub(super) fn resolve(
         if env.is_none() && file.is_none() {
             return;
         }
+        // An inline value wins: 6.x never read `X_env` / `X_file`, so a file
+        // that has both keeps meaning what it did. The indirection keys stay
+        // unknown keys, which the startup check reports as ignored.
+        if slot.inline_is_set() {
+            return;
+        }
         if env.is_some() {
             resolved.used.push(format!("{path}_env"));
         }
         if file.is_some() {
             resolved.used.push(format!("{path}_file"));
         }
-        let given = [slot.inline_is_set(), env.is_some(), file.is_some()];
-        let value = if given.iter().filter(|set| **set).count() > 1 {
+        let value = if env.is_some() && file.is_some() {
             Err(format!(
-                "{path}: set only one of {field}, {field}_env and {field}_file"
+                "{path}: set only one of {field}_env and {field}_file"
             ))
         } else if let Some(env) = env {
             from_env(&path, env, sources)
@@ -633,8 +641,8 @@ egress_relay: {listen: "10.0.0.1:9996", token_env: RELAY, allow_hosts: [h]}
         let error = load_with(
             r#"
 backend:
-  internal_token: inline-secret
   internal_token_env: TOKEN
+  internal_token_file: /token
   sekai_user_jwt_signing_key_env: UNSET
 registry:
   token_env: EMPTY
@@ -648,7 +656,7 @@ redis: {password_env: 42}
         .unwrap_err()
         .to_string();
         for expected in [
-            "backend.internal_token: set only one of internal_token, internal_token_env and internal_token_file",
+            "backend.internal_token: set only one of internal_token_env and internal_token_file",
             "backend.sekai_user_jwt_signing_key_env: environment variable UNSET is not set",
             "registry.token_env: environment variable EMPTY is empty",
             "registry.state_dsn_file: cannot read /missing",
@@ -658,7 +666,47 @@ redis: {password_env: 42}
             assert!(error.contains(expected), "{expected}\n{error}");
         }
         assert!(error.starts_with("Failed to resolve config secrets: "));
-        assert!(!error.contains("inline-secret") && !error.contains("env-secret"));
+        assert!(!error.contains("env-secret"));
+    }
+
+    /// A 6.x file that has an inline secret and a leftover `_file` / `_env`
+    /// next to it (6.x ignored both) keeps its meaning: the inline value is
+    /// used, nothing is read, and the indirection keys are reported as
+    /// ignored keys instead of stopping the program.
+    #[test]
+    fn an_inline_secret_wins_over_leftover_indirections() {
+        let file = load_with(
+            r#"
+backend:
+  internal_token: inline-token
+  internal_token_env: UNSET
+servers:
+  jp:
+    aes_key_hex: 00112233445566778899aabbccddeeff
+    aes_key_hex_file: /missing/key
+    aes_iv_hex: ffeeddccbbaa99887766554433221100
+    aes_iv_hex_file: /missing/iv
+"#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(file.config.backend.internal_token, "inline-token");
+        let jp = &file.config.servers[&ServerRegion::Jp];
+        assert_eq!(jp.aes_key_hex, "00112233445566778899aabbccddeeff");
+        assert_eq!(jp.aes_iv_hex, "ffeeddccbbaa99887766554433221100");
+        assert!(file.unresolved_secrets.is_empty());
+        for key in [
+            "backend.internal_token_env",
+            "servers.jp.aes_key_hex_file",
+            "servers.jp.aes_iv_hex_file",
+        ] {
+            assert!(
+                file.unknown_keys.iter().any(|k| k == key),
+                "{key}: {:?}",
+                file.unknown_keys
+            );
+        }
     }
 
     /// The secret fields `X_env` / `X_file` apply to (docs/configuration.md
@@ -785,7 +833,7 @@ registry: {token_env: REGISTRY_TOKEN}
         // keys are still not unknown.
         let file = load_for(
             Some(Program::Relay),
-            "backend: {internal_token: x, internal_token_env: T}\negress_relay: {listen: '10.0.0.1:9996', token_env: R, allow_hosts: [h]}\n",
+            "backend: {internal_token_env: T, internal_token_file: /t}\negress_relay: {listen: '10.0.0.1:9996', token_env: R, allow_hosts: [h]}\n",
             &[("R", "relay")],
             &[],
         )
@@ -793,7 +841,7 @@ registry: {token_env: REGISTRY_TOKEN}
         assert!(file.unknown_keys.is_empty(), "{:?}", file.unknown_keys);
         assert_eq!(file.unresolved_secrets.len(), 1);
         assert!(file.unresolved_secrets[0].contains("set only one of"));
-        assert_eq!(file.config.backend.internal_token, "x");
+        assert_eq!(file.config.backend.internal_token, "");
     }
 
     #[test]
