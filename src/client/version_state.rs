@@ -18,23 +18,31 @@
 //! - Re-applying the file moves the data/asset headers only when the file's
 //!   values changed since they were last applied: recoveries re-read the file
 //!   on every 426, the file lags a data update by minutes, and a re-read must
-//!   never take back versions a login supplied
+//!   never take back versions a login supplied. Nor does a changed file move
+//!   a header to an older version than it holds (a file written by a lagging
+//!   process): only a login, or the first load, does that
+//! - A peer's identity adopted with a published version
+//!   ([`VersionEvent::PublishedAdopting`]) goes into the same write and the
+//!   same apply as the version: the new app identity is never live with the
+//!   old data/asset versions
 //! - appVersion goes through the region's `pin_app_version_patch_to_zero`
 //!   wherever it is stored or sent
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tracing::info;
 
 use super::egress::EgressPool;
-use super::version_file::{adopt_peer_app_identity, persist_app_identity, persist_version_file};
+use super::version_file::{
+    adopt_peer_app_identity, persist_app_identity, persist_version_file, PeerIdentity,
+};
 use crate::config::{ServerConfig, ServerRegion};
 use crate::error::AppError;
-use sekai_core::version::{effective_app_version, AppIdentity, VersionInfo};
+use sekai_core::version::{cmp_version, effective_app_version, AppIdentity, VersionInfo};
 
 pub const APP_VERSION_HEADER: &str = "X-App-Version";
 pub const APP_HASH_HEADER: &str = "X-App-Hash";
@@ -127,6 +135,17 @@ pub enum VersionEvent {
     /// on-disk app identity wins unless empty) with a `<dataVersion>.json`
     /// snapshot next to it, then the merged state is applied.
     Published(VersionInfo),
+    /// [`Self::Published`] with a peer's app identity (a syncer's owner, a
+    /// remote-account producer's account node) adopted forward only, as
+    /// [`Self::OwnerAdopt`] would, into the same write and the same apply:
+    /// the new app identity (and the login-gate reset it brings) goes live
+    /// together with the version it was produced with, or not at all. A
+    /// missing file adopts any known identity.
+    PublishedAdopting {
+        version: VersionInfo,
+        identity: AppIdentity,
+        source: &'static str,
+    },
 }
 
 /// What [`VersionState::apply`] did.
@@ -223,6 +242,43 @@ impl VersionState {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Whether appVersion is pinned to `major.minor.0`
+    /// (`pin_app_version_patch_to_zero`).
+    pub fn pins_patch_to_zero(&self) -> bool {
+        self.pin_patch_to_zero
+    }
+
+    /// Whether this state is the one `config` describes for `region`: the
+    /// same region, version file and patch pin.
+    pub fn describes(&self, region: ServerRegion, config: &ServerConfig) -> bool {
+        self.region == region
+            && self.path == config.version_path
+            && self.pin_patch_to_zero == config.pin_app_version_patch_to_zero
+    }
+
+    /// The state of `config`'s version file for `region`, shared by every
+    /// caller that has no state of its own to use: one live instance per
+    /// region and version file in the process, so such callers serialize
+    /// their writes on one lock and see one applied state. The service
+    /// passes its states explicitly (`AppState::version_states`); this is
+    /// the fallback for a region missing there. A state is dropped once no
+    /// one holds it.
+    pub fn shared(region: ServerRegion, config: &ServerConfig) -> Arc<Self> {
+        type Registry = Mutex<HashMap<(ServerRegion, String), Weak<VersionState>>>;
+        static SHARED: OnceLock<Registry> = OnceLock::new();
+        let mut shared = SHARED.get_or_init(Default::default).lock();
+        shared.retain(|_, state| state.strong_count() > 0);
+        let key = (region, config.version_path.clone());
+        if let Some(state) = shared.get(&key).and_then(Weak::upgrade) {
+            if state.pin_patch_to_zero == config.pin_app_version_patch_to_zero {
+                return state;
+            }
+        }
+        let state = Arc::new(Self::for_server(region, config));
+        shared.insert(key, Arc::downgrade(&state));
+        state
     }
 
     /// Reset `gate` whenever the applied app identity changes: whatever the
@@ -339,16 +395,17 @@ impl VersionState {
                 let _guard = self.lock.lock().await;
                 Ok(self.apply_locked(version))
             }
-            VersionEvent::Published(version) => {
-                let _guard = self.lock.lock().await;
-                let merged =
-                    persist_version_file(self.region, self.pin_patch_to_zero, &self.path, &version)
-                        .await
-                        .map_err(VersionError::Persist)?;
-                Ok(Applied {
-                    file_changed: true,
-                    ..self.apply_locked(merged)
-                })
+            VersionEvent::Published(version) => self.publish(&version, None).await,
+            VersionEvent::PublishedAdopting {
+                version,
+                identity,
+                source,
+            } => {
+                let peer = PeerIdentity {
+                    identity: &identity,
+                    source,
+                };
+                self.publish(&version, Some(peer)).await
             }
             VersionEvent::Pushed(identity) => {
                 let _guard = self.lock.lock().await;
@@ -374,6 +431,29 @@ impl VersionState {
                 self.reapply_locked(true).await
             }
         }
+    }
+
+    /// Merge `version` (and adopt `peer`'s identity) into the file in one
+    /// write, then apply the result once.
+    async fn publish(
+        &self,
+        version: &VersionInfo,
+        peer: Option<PeerIdentity<'_>>,
+    ) -> Result<Applied, VersionError> {
+        let _guard = self.lock.lock().await;
+        let merged = persist_version_file(
+            self.region,
+            self.pin_patch_to_zero,
+            &self.path,
+            version,
+            peer,
+        )
+        .await
+        .map_err(VersionError::Persist)?;
+        Ok(Applied {
+            file_changed: true,
+            ..self.apply_locked(merged)
+        })
     }
 
     /// Put login-supplied data/asset versions into the headers (non-empty
@@ -456,7 +536,9 @@ impl VersionState {
     /// the header is not set yet: a login may have supplied newer ones than
     /// a file the master pipeline has not caught up on, and re-applying an
     /// unchanged file would take them back (restarting the 426/relogin cycle
-    /// for every call in flight).
+    /// for every call in flight). For the same reason a changed file never
+    /// moves a header to a version older than the one it holds
+    /// ([`header_follows`]).
     fn apply_locked(&self, mut version: VersionInfo) -> Applied {
         self.normalize_app_version(&mut version);
         let previous = std::mem::replace(&mut *self.applied.lock(), version.clone());
@@ -477,7 +559,7 @@ impl VersionState {
                 (&mut headers.data_version, &version.data_version),
                 (&mut headers.asset_version, &version.asset_version),
             ] {
-                if data_changed || slot.is_none() {
+                if slot.is_none() || (data_changed && header_follows(slot.as_deref(), value)) {
                     *slot = Some(value.clone());
                 }
             }
@@ -488,6 +570,16 @@ impl VersionState {
             identity_changed,
             version,
         }
+    }
+}
+
+/// Whether a data/asset header holding `current` takes the file's `value`:
+/// unless `current` is a newer version (`x.y.z[.w]` order). Values that do
+/// not both parse are taken, as before the order was checked.
+fn header_follows(current: Option<&str>, value: &str) -> bool {
+    match current {
+        Some(current) => !matches!(cmp_version(current, value), Ok(std::cmp::Ordering::Greater)),
+        None => true,
     }
 }
 
@@ -739,6 +831,250 @@ mod tests {
         assert_eq!(state.current().app_version, "6.7.0");
         assert_eq!(sent(&state)[0].as_deref(), Some("6.7.0"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn published(data: &str, asset: &str, cdn: i32) -> VersionInfo {
+        VersionInfo {
+            app_version: String::new(),
+            app_hash: String::new(),
+            data_version: data.to_string(),
+            asset_version: asset.to_string(),
+            asset_hash: String::new(),
+            cdn_version: cdn,
+        }
+    }
+
+    // #202: a peer's identity adopted with a published version goes live in
+    // the same write and apply as the version, or not at all.
+    #[tokio::test]
+    async fn an_adoption_goes_live_with_its_version_or_not_at_all() {
+        let (state, root) = temp_state(ServerRegion::Tw);
+        state.load().await.unwrap();
+        let gate = Arc::new(EgressPool::single(ServerRegion::Tw, reqwest::Client::new()));
+        assert!(state.attach_gate(gate));
+        let mut headers = state.subscribe();
+        headers.mark_unchanged();
+
+        // A write that fails changes nothing: neither the file nor the
+        // headers (the old adopt-then-publish left the new app identity live
+        // with the old data version here).
+        let before = std::fs::read(state.path()).unwrap();
+        // A version path that cannot be read or replaced (a directory).
+        std::fs::remove_file(state.path()).unwrap();
+        std::fs::create_dir_all(Path::new(state.path()).join("blocker")).unwrap();
+        let error = state
+            .apply(VersionEvent::PublishedAdopting {
+                version: published("2.0.0.1", "2.0.0.2", 6),
+                identity: identity("6.6.0", "owner-hash"),
+                source: "owner",
+            })
+            .await;
+        assert!(matches!(error, Err(VersionError::Persist(_))));
+        std::fs::remove_dir_all(state.path()).unwrap();
+        std::fs::write(state.path(), &before).unwrap();
+        assert!(!Path::new(state.path())
+            .with_file_name("2.0.0.1.json")
+            .exists());
+        assert_eq!(sent(&state), some(["6.5.0", "h1", "d1", "a1"]));
+        assert!(!headers.has_changed().unwrap());
+
+        // The same publication succeeds: one write, one change of all four.
+        let applied = state
+            .apply(VersionEvent::PublishedAdopting {
+                version: published("2.0.0.1", "2.0.0.2", 6),
+                identity: identity("6.6.0", "owner-hash"),
+                source: "owner",
+            })
+            .await
+            .unwrap();
+        assert!(applied.file_changed && applied.identity_changed);
+        assert_eq!(
+            sent(&state),
+            some(["6.6.0", "owner-hash", "2.0.0.1", "2.0.0.2"])
+        );
+        let snapshot: VersionInfo = sonic_rs::from_slice(
+            &std::fs::read(Path::new(state.path()).with_file_name("2.0.0.1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.app_version, "6.6.0",
+            "the snapshot has the identity"
+        );
+        assert_eq!(snapshot.cdn_version, 6);
+
+        // Forward only: an older peer identity is not adopted, the version
+        // still is.
+        let applied = state
+            .apply(VersionEvent::PublishedAdopting {
+                version: published("2.0.0.3", "2.0.0.2", 7),
+                identity: identity("6.5.9", "stale"),
+                source: "owner",
+            })
+            .await
+            .unwrap();
+        assert!(applied.file_changed && !applied.identity_changed);
+        assert_eq!(
+            sent(&state),
+            some(["6.6.0", "owner-hash", "2.0.0.3", "2.0.0.2"])
+        );
+        assert_eq!(on_disk(&state).cdn_version, 7);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The snapshot is written before the version file: a snapshot that
+    // cannot be written leaves the version file, the headers and the applied
+    // state as they were (a `Persist` error means nothing was written), and
+    // the retry publishes both.
+    #[tokio::test]
+    async fn a_failed_snapshot_publishes_nothing() {
+        let (state, root) = temp_state(ServerRegion::Tw);
+        state.load().await.unwrap();
+        let before = std::fs::read(state.path()).unwrap();
+        let snapshot = root.join("2.0.0.5.json");
+        std::fs::create_dir_all(snapshot.join("blocker")).unwrap();
+        let event = || VersionEvent::PublishedAdopting {
+            version: published("2.0.0.5", "2.0.0.6", 6),
+            identity: identity("6.6.0", "owner-hash"),
+            source: "owner",
+        };
+        let error = state.apply(event()).await;
+        assert!(matches!(error, Err(VersionError::Persist(_))));
+        assert_eq!(std::fs::read(state.path()).unwrap(), before);
+        assert_eq!(sent(&state), some(["6.5.0", "h1", "d1", "a1"]));
+        assert_eq!(state.current().data_version, "d1");
+
+        std::fs::remove_dir_all(&snapshot).unwrap();
+        state.apply(event()).await.unwrap();
+        assert_eq!(
+            sent(&state),
+            some(["6.6.0", "owner-hash", "2.0.0.5", "2.0.0.6"])
+        );
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            std::fs::read(state.path()).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_adoption_into_a_missing_or_corrupt_file_takes_the_peer_identity() {
+        let root =
+            std::env::temp_dir().join(format!("haruki_version_state_{}", uuid::Uuid::new_v4()));
+        let path = root.join("version.json");
+        let state = VersionState::new(ServerRegion::Kr, &path.to_string_lossy(), false);
+        let mut version = published("2.0.0.1", "2.0.0.2", 3);
+        version.app_version = "6.0.0".to_string();
+        let event = || VersionEvent::PublishedAdopting {
+            version: version.clone(),
+            identity: identity("6.1.0", "peer"),
+            source: "account node",
+        };
+        state.apply(event()).await.unwrap();
+        assert_eq!(sent(&state), some(["6.1.0", "peer", "2.0.0.1", "2.0.0.2"]));
+
+        std::fs::write(&path, "not json").unwrap();
+        state.apply(event()).await.unwrap();
+        let file = on_disk(&state);
+        assert_eq!(
+            (file.app_version.as_str(), file.data_version.as_str()),
+            ("6.1.0", "2.0.0.1")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // #202: a changed file never moves a data/asset header to an older
+    // version than it holds (a file a lagging process wrote); a login, or a
+    // newer file, still moves it.
+    #[tokio::test]
+    async fn a_file_never_moves_a_header_to_an_older_version() {
+        let (state, root) = temp_state(ServerRegion::Cn);
+        let write = |data: &str, asset: &str| {
+            std::fs::write(
+                state.path(),
+                format!(
+                    r#"{{"appVersion":"6.5.0","appHash":"h1","dataVersion":"{data}","assetVersion":"{asset}"}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("2.0.0.10", "2.0.0.20");
+        state.load().await.unwrap();
+        state
+            .apply(VersionEvent::LoginSupplied(DataVersions {
+                data_version: "2.0.0.12".to_string(),
+                asset_version: "2.0.0.22".to_string(),
+            }))
+            .await
+            .unwrap();
+
+        // A lagging writer: newer than last applied, older than sent.
+        write("2.0.0.11", "2.0.0.21");
+        let applied = state.reread().await.unwrap();
+        assert_eq!(applied.version.data_version, "2.0.0.11", "applied = file");
+        assert_eq!(sent(&state), some(["6.5.0", "h1", "2.0.0.12", "2.0.0.22"]));
+        state
+            .apply(VersionEvent::FileReread(VersionInfo {
+                data_version: "2.0.0.9".to_string(),
+                ..on_disk(&state)
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sent(&state)[2].as_deref(), Some("2.0.0.12"));
+
+        // A newer file moves the headers on; the same version is taken too.
+        write("2.0.0.13", "2.0.0.22");
+        state.reread().await.unwrap();
+        assert_eq!(sent(&state), some(["6.5.0", "h1", "2.0.0.13", "2.0.0.22"]));
+
+        // A login moves a header back (the game is the authority).
+        state
+            .apply(VersionEvent::LoginSupplied(DataVersions {
+                data_version: "2.0.0.5".to_string(),
+                asset_version: String::new(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sent(&state)[2].as_deref(), Some("2.0.0.5"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn header_follows_unless_it_holds_a_newer_version() {
+        assert!(header_follows(None, "1.0"));
+        assert!(header_follows(Some("1.0.0.1"), "1.0.0.2"));
+        assert!(header_follows(Some("1.0.0.2"), "1.0.0.2"));
+        assert!(!header_follows(Some("1.0.0.3"), "1.0.0.2"));
+        assert!(header_follows(Some("x"), "1.0"), "unparseable: follow");
+        assert!(header_follows(Some("1.0"), ""), "unparseable: follow");
+    }
+
+    // #202: the fallback for a region without an explicit state is one
+    // instance per region and version file, not a new one per call.
+    #[test]
+    fn the_shared_fallback_is_one_instance_per_region_and_file() {
+        let mut config: ServerConfig = serde_yaml::from_str("{}").unwrap();
+        config.version_path = format!("/unused/{}.json", uuid::Uuid::new_v4());
+        let first = VersionState::shared(ServerRegion::Jp, &config);
+        assert!(Arc::ptr_eq(
+            &first,
+            &VersionState::shared(ServerRegion::Jp, &config)
+        ));
+        assert!(first.describes(ServerRegion::Jp, &config));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &VersionState::shared(ServerRegion::En, &config)
+        ));
+        let mut pinned = config.clone();
+        pinned.pin_app_version_patch_to_zero = true;
+        let other = VersionState::shared(ServerRegion::Jp, &pinned);
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(other.pins_patch_to_zero());
+        // Dropped once nobody holds it.
+        let weak = Arc::downgrade(&other);
+        drop(other);
+        assert!(weak.upgrade().is_none());
+        let again = VersionState::shared(ServerRegion::Jp, &pinned);
+        assert!(again.pins_patch_to_zero());
     }
 
     #[test]

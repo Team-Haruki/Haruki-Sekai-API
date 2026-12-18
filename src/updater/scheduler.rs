@@ -322,7 +322,7 @@ fn version_state(
     states
         .get(&region)
         .cloned()
-        .unwrap_or_else(|| Arc::new(VersionState::for_server(region, server)))
+        .unwrap_or_else(|| VersionState::shared(region, server))
 }
 
 #[cfg(test)]

@@ -546,17 +546,23 @@ Nothing else writes the file or the identity headers. Rules:
   - `Pushed(AppIdentity)`: `POST /internal/app-identity`, the registry's `PUT /v1/app`
     (`MasterSyncer::store_app_identity`). Unconditional, a downgrade included; the only way
     an appVersion goes back. The file must exist
-  - `OwnerAdopt { identity, source }`: a remote-account producer taking its account node's
-    identity, a syncer taking its owner's. Forward only (`version_file::adopt_decision`)
+  - `OwnerAdopt { identity, source }`: a syncer taking its owner's identity while the master
+    data is unchanged. Forward only (`version_file::adopt_decision`)
   - `LoginSupplied(DataVersions)`: a login / the Nuverse login metadata (426 recoveries, the
     producer's version check, the provider path). Headers only: never the file, the applied
     state or the app identity (a game server's appVersion is never adopted)
   - `FileReread(VersionInfo)` (`reread()`, `SekaiClient::refresh_version`): 426 recoveries,
     and a file another process wrote (the standby's external version writer). The app
     identity follows the file; the data/asset headers only when the file's values differ
-    from the ones last applied
+    from the ones last applied, and never to a version older than the header holds (a file a
+    lagging process wrote; `header_follows`, the same for every event that applies the file).
+    Only a login or the first load moves a data/asset header back
   - `Published(VersionInfo)`: the producer's and the syncer's new master version, merged into
     the file (on-disk app identity wins unless empty) with a `<dataVersion>.json` snapshot
+  - `PublishedAdopting { version, identity, source }`: `Published` with a peer's identity (a
+    syncer's owner, a remote-account producer's account node) adopted forward only in the same
+    write and the same apply, so a new app identity (and its gate reset) never goes live with
+    the old data/asset versions. Never adopt and publish as two events
 - `apply` returns `Applied { file_changed, identity_changed, version }`; a failure is
   `VersionError::Persist` (nothing written) or `VersionError::Apply` (written, not read back:
   a caller with a client surfaces it, `/internal/app-identity` as "header refresh failed")
@@ -564,8 +570,12 @@ Nothing else writes the file or the identity headers. Rules:
   configured headers and the JP cookie (a configured identity header moves into the state at
   construction and is replaced by the first apply). Read them with `identity_headers()` /
   `wire_header(name)`, the applied state with `version()`
-- A state belongs to one client (`SekaiClient::with_version_state`; a second attach fails).
-  A `RegionContext` built without a client (the remote-account producer) attaches nothing.
+- A state belongs to one client (`SekaiClient::with_version_state`; a second attach fails)
+  and to one region: `RegionContext::new` refuses a state of another region, version file or
+  patch pin (`VersionState::describes`). A `RegionContext` built without a client (the
+  remote-account producer) attaches nothing. Code without an explicit state for a region
+  (`AppState::version_state`, the scheduler's and `build_syncers`' fallbacks) takes
+  `VersionState::shared`: one live instance per region and version file, never a new one per call.
   Never hold its lock outside `VersionState`
 - File formats are unchanged; `VersionHelper` is a standalone reader kept for library users
 
@@ -863,13 +873,14 @@ See `docs/failover.md` for the three roles and their config. Rules:
 ### Master Data Pipeline
 1. `MasterUpdater` checks game server for new data version
 2. Downloads and decrypts master data (CP: split API; Nuverse: CDN + structure file)
-3. Saves JSON files directly into the region's `servers.<region>.master_dir`
+3. Saves JSON files directly into the region's `servers.<region>.master_dir`; a table whose
+   bytes did not change is left untouched (mtime included), as the syncer's unpack does
 4. Hands them to the publish pipeline (`updater/publish.rs`, `MasterPublisher`), which the
    syncer runs too after unpacking an owner's bundle. Stages, in this order: compact JP
    exports (syncer only) → prune → in-sync ingest (`IngestionEngine`, optional; maps JSON
    filenames → tables with `schema_info.json`) → version (forward-only peer identity
-   adoption, then `VersionEvent::Published`) → git (optional) → notify (`master_sync.notify`,
-   producer, new master data only)
+   adoption in the same write as the version: `VersionEvent::PublishedAdopting`) → git
+   (optional) → notify (`master_sync.notify`, producer, new master data only)
 
 - Publish rules: fix a stage once, in `publish.rs`, never in the producer or the syncer. The
   file stages run only when the run wrote files (`Publication::produced`, a complete dump or
@@ -877,8 +888,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   run (its `PublishStage` names it in the logs, `/health` and metrics); ingest, git and notify
   never fail one: a failed ingest is retried at the same version on the next trigger, a git
   outcome is recorded (`GitPushState`). Git pushes after a published version; the syncer's
-  git stage (`git_reconcile`) also pushes after an export change and while a push is pending
-  (none succeeded in this process), the producer's only with a version (as before)
+  git stage (`git_reconcile`, on for both) also pushes while a push is pending (none succeeded
+  in this process: once after a start, then after a failure, at the same version) and, on the
+  syncer, after an export change. After a failed push such a reconcile waits out a backoff
+  (1 min doubling to 30 min, reset by a successful push); a new version or export change is
+  pushed at once
 - On an asset version change the updater calls every `asset_updater_servers` entry whose
   `regions` list is empty or contains the region, in the background
   (`master/asset_updater.rs`): the download and publish never wait for it (a busy updater
@@ -927,8 +941,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - After a complete dump (every split decoded) or a complete bundle unpack, `*.json` files the
   dump did not produce are deleted before ingest and git push (`updater/prune.rs`); a failed or
   partial run never prunes. The producer deletes only after two consecutive complete dumps of
-  different versions miss a table (the pending set records the dump's version, data version and
-  cdnVersion; a re-dump of the same version, such as an ingest retry or a save that failed, is not
+  different versions miss a table (the pending set records the dump's version:
+  `<dataVersion>/<cdnVersion>` for CP, `/<cdnVersion>` for a CDN (Nuverse) package, whose identity
+  is its cdnVersion alone; a re-dump of the same version, such as an ingest retry or a save that failed, is not
   a second dump; a set without a version, written by an older release, counts as another
   version's); both sides honour `BUILTIN_PROTECTED_TABLES` + `prune_protect`, `prune_min_ratio` and
   `prune_max_files`. Keep the protect list in sync with consumers' required tables. Ingest leaves

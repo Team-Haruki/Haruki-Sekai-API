@@ -25,11 +25,38 @@ pub(crate) async fn persist_app_identity(
 ) -> Result<bool, AppError> {
     // A partial identity must never replace a missing or unreadable version
     // file with a two-field stub: refuse and leave the file untouched.
+    let mut existing = read_version_map(path).await?;
+    if !set_app_identity(pin_patch_to_zero, &mut existing, app) {
+        return Ok(false);
+    }
+    if let Some(parent) = Path::new(path).parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let json =
+        sonic_rs::to_string_pretty(&existing).map_err(|e| AppError::ParseError(e.to_string()))?;
+    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
+    Ok(true)
+}
+
+/// The version file at `path` as a JSON object (a missing or unreadable file
+/// is an error).
+async fn read_version_map(
+    path: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, AppError> {
     let data = tokio::fs::read(path)
         .await
         .map_err(|e| AppError::IoError(format!("version file {path}: {e}")))?;
-    let mut existing: serde_json::Map<String, serde_json::Value> = sonic_rs::from_slice(&data)
-        .map_err(|e| AppError::ParseError(format!("version file {path}: {e}")))?;
+    sonic_rs::from_slice(&data)
+        .map_err(|e| AppError::ParseError(format!("version file {path}: {e}")))
+}
+
+/// Put `app`'s non-empty fields into a version-file object (appVersion
+/// through the patch pin). Returns whether a value changed.
+fn set_app_identity(
+    pin_patch_to_zero: bool,
+    existing: &mut serde_json::Map<String, serde_json::Value>,
+    app: &AppIdentity,
+) -> bool {
     let mut changed = false;
     if !app.app_version.trim().is_empty() {
         let version = effective_app_version(pin_patch_to_zero, &app.app_version);
@@ -47,16 +74,7 @@ pub(crate) async fn persist_app_identity(
         );
         changed = true;
     }
-    if !changed {
-        return Ok(false);
-    }
-    if let Some(parent) = Path::new(path).parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let json =
-        sonic_rs::to_string_pretty(&existing).map_err(|e| AppError::ParseError(e.to_string()))?;
-    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
-    Ok(true)
+    changed
 }
 
 /// Whether another node's app identity may replace this node's.
@@ -107,6 +125,14 @@ pub(crate) fn adopt_decision(local: &AppIdentity, incoming: &AppIdentity) -> Ado
     }
 }
 
+/// A peer's app identity to adopt (forward only) into the version file:
+/// `source` names the peer in the log (`"owner"`, `"account node"`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerIdentity<'a> {
+    pub identity: &'a AppIdentity,
+    pub source: &'a str,
+}
+
 /// Adopt a peer's app identity (`source` names it in the log: the account
 /// node, the owner) into the version file at `path` when [`adopt_decision`]
 /// allows it. Returns whether the file changed. `VersionState` calls it under
@@ -119,11 +145,30 @@ pub(crate) async fn adopt_peer_app_identity(
     incoming: &AppIdentity,
     source: &str,
 ) -> Result<bool, AppError> {
-    let data = tokio::fs::read(path)
-        .await
-        .map_err(|e| AppError::IoError(format!("version file {path}: {e}")))?;
-    let local: serde_json::Map<String, serde_json::Value> = sonic_rs::from_slice(&data)
-        .map_err(|e| AppError::ParseError(format!("version file {path}: {e}")))?;
+    let mut existing = read_version_map(path).await?;
+    let peer = PeerIdentity {
+        identity: incoming,
+        source,
+    };
+    if !adopt_into(region, pin_patch_to_zero, &mut existing, peer) {
+        return Ok(false);
+    }
+    let json =
+        sonic_rs::to_string_pretty(&existing).map_err(|e| AppError::ParseError(e.to_string()))?;
+    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
+    Ok(true)
+}
+
+/// Apply [`adopt_decision`] to a version-file object: an adoption writes the
+/// peer's identity into `local` (logged), anything else leaves it as it is
+/// (an older or incomparable identity is logged). Returns whether `local`
+/// changed. A missing file is an empty object: anything known is adopted.
+fn adopt_into(
+    region: ServerRegion,
+    pin_patch_to_zero: bool,
+    local: &mut serde_json::Map<String, serde_json::Value>,
+    peer: PeerIdentity<'_>,
+) -> bool {
     let field = |key: &str| {
         local
             .get(key)
@@ -131,64 +176,73 @@ pub(crate) async fn adopt_peer_app_identity(
             .unwrap_or_default()
             .to_string()
     };
-    let local = AppIdentity {
+    let current = AppIdentity {
         app_version: effective_app_version(pin_patch_to_zero, &field("appVersion")),
         app_hash: field("appHash"),
     };
     let incoming = AppIdentity {
-        app_version: effective_app_version(pin_patch_to_zero, incoming.app_version.trim()),
-        app_hash: incoming.app_hash.trim().to_string(),
+        app_version: effective_app_version(pin_patch_to_zero, peer.identity.app_version.trim()),
+        app_hash: peer.identity.app_hash.trim().to_string(),
     };
+    let source = peer.source;
     let short = |hash: &str| hash.chars().take(16).collect::<String>();
     let region_name = region.as_str().to_uppercase();
-    match adopt_decision(&local, &incoming) {
+    match adopt_decision(&current, &incoming) {
         AdoptDecision::Adopt => {
-            let changed = persist_app_identity(pin_patch_to_zero, path, &incoming).await?;
+            let changed = set_app_identity(pin_patch_to_zero, local, &incoming);
             if changed {
                 info!(
                     "{} Adopting {} app identity: appVersion {} -> {}, appHash {} -> {}",
                     region_name,
                     source,
-                    local.app_version,
+                    current.app_version,
                     incoming.app_version,
-                    short(&local.app_hash),
+                    short(&current.app_hash),
                     short(&incoming.app_hash)
                 );
             }
-            Ok(changed)
+            changed
         }
-        AdoptDecision::Unchanged => Ok(false),
+        AdoptDecision::Unchanged => false,
         AdoptDecision::Older => {
             warn!(
                 "{} Keeping appVersion {}: {} reports the older {} (never downgraded by a peer)",
-                region_name, local.app_version, source, incoming.app_version
+                region_name, current.app_version, source, incoming.app_version
             );
-            Ok(false)
+            false
         }
         AdoptDecision::Incomparable => {
             warn!(
                 "{} Keeping app identity {} ({}): {} reports {:?} ({}), not comparable",
                 region_name,
-                local.app_version,
-                short(&local.app_hash),
+                current.app_version,
+                short(&current.app_hash),
                 source,
                 incoming.app_version,
                 short(&incoming.app_hash)
             );
-            Ok(false)
+            false
         }
     }
 }
 
 /// Merge `version` into the on-disk version file at `path` and write it
-/// atomically, plus a `<dataVersion>.json` snapshot next to it. `VersionState`
+/// atomically, plus a `<dataVersion>.json` snapshot next to it (written
+/// first: an error leaves the version file as it was, so `VersionState`
+/// reports `Persist` truthfully and nothing is half published). `VersionState`
 /// calls it under the region's version lock (`VersionEvent::Published`: the
 /// master updater's own download, the master syncer's pulled bundle).
+///
+/// With `peer`, the peer's app identity is first adopted into the on-disk
+/// state (forward only, [`adopt_decision`]), in the same single write: the
+/// file never holds the new app identity with the old data/asset versions
+/// (`VersionEvent::PublishedAdopting`).
 pub(crate) async fn persist_version_file(
     region: ServerRegion,
     pin_patch_to_zero: bool,
     path: &str,
     version: &VersionInfo,
+    peer: Option<PeerIdentity<'_>>,
 ) -> Result<VersionInfo, crate::error::AppError> {
     if let Some(parent) = Path::new(path).parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -199,10 +253,12 @@ pub(crate) async fn persist_version_file(
     } else {
         serde_json::Map::new()
     };
+    if let Some(peer) = peer {
+        adopt_into(region, pin_patch_to_zero, &mut existing, peer);
+    }
     let merged_version = merge_version_state(region, pin_patch_to_zero, &mut existing, version);
     let json = sonic_rs::to_string_pretty(&existing)
         .map_err(|e| crate::error::AppError::ParseError(e.to_string()))?;
-    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
     // The versioned snapshot filename embeds a server-supplied string; refuse
     // anything that could escape the version directory.
     if is_safe_path_component(&merged_version.data_version) {
@@ -216,6 +272,7 @@ pub(crate) async fn persist_version_file(
             merged_version.data_version
         );
     }
+    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
     Ok(merged_version)
 }
 

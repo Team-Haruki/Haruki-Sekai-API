@@ -163,17 +163,10 @@ impl MasterSyncer {
             self.follow_owner_app_identity(&remote)
                 .await
                 .map_err(|e| ("identity", e))?;
-            // The version is saved before pushing. After a crash the commit may
-            // still be local, even though the in-memory failure state was lost.
-            // Reconcile once after every start, then retry failures on each tick
-            // (the git stage pushes while pending, or after an export change).
-            if self.git_push_pending() {
-                info!(
-                    "{} Reconciling git mirror at the current version...",
-                    self.region.as_str().to_uppercase()
-                );
-            }
-            // No new files: only the export backfill and git run.
+            // No new files: only the export backfill and git run. The git
+            // stage reconciles once after every start, then retries failures
+            // after a backoff (it pushes while pending, or after an export
+            // change).
             let mut publication = Publication {
                 current_data_version: local.data_version,
                 ..Publication::default()
@@ -214,19 +207,19 @@ impl MasterSyncer {
             produced: Some(produced),
             version: Some(VersionUpdate {
                 // The owner's appVersion/appHash (what its accounts logged in
-                // with) replace this node's before the merge, which otherwise
-                // lets on-disk values win; forward only, like every peer
-                // adoption.
+                // with) replace this node's in the same write as the version
+                // (the merge otherwise lets on-disk values win); forward
+                // only, like every peer adoption. A served region's headers
+                // take both at once (`VersionEvent::PublishedAdopting`).
                 adopt: Some(AdoptIdentity {
                     identity: AppIdentity {
                         app_version: version.app_version.clone(),
                         app_hash: version.app_hash.clone(),
                     },
                     source: "owner",
-                    require_file: true,
                 }),
                 // Like the producer: serving requests get the synced
-                // data/asset headers too (`VersionEvent::Published`).
+                // data/asset headers too.
                 version,
             }),
             current_data_version: local.data_version,
@@ -590,7 +583,8 @@ impl MasterSyncer {
 /// `master_sync.source_url`. `version_states` must be the same instances
 /// handed to the scheduler and `AppState` (a served region's is its
 /// client's), so version-file writers stay serialized and a served region's
-/// headers follow the sync; a region missing there gets its own.
+/// headers follow the sync; a region missing there gets the region's shared
+/// one ([`VersionState::shared`]).
 ///
 /// The syncer never takes a client: whether the region is served here is its
 /// version state's ([`VersionState::has_client`]). The registry builds its
@@ -637,7 +631,7 @@ pub fn build_syncers(
         let version_state = version_states
             .get(region)
             .cloned()
-            .unwrap_or_else(|| Arc::new(VersionState::for_server(*region, server_config)));
+            .unwrap_or_else(|| VersionState::shared(*region, server_config));
         syncers.insert(
             *region,
             Arc::new(MasterSyncer::new(
@@ -1184,6 +1178,11 @@ mod tests {
         assert!(!restarted.sync_once().await.unwrap());
         assert!(!restarted.git_state().unwrap().ok, "offline is not healthy");
         std::fs::rename(&offline, &remote).unwrap();
+        // The failed reconcile backs off: the next tick does not push yet.
+        assert!(!restarted.sync_once().await.unwrap());
+        assert!(!restarted.git_state().unwrap().ok);
+        assert_eq!(restarted.publisher.git_failures(), 1);
+        restarted.publisher.expire_git_backoff();
         assert!(!restarted.sync_once().await.unwrap());
         assert!(restarted.git_state().unwrap().ok);
         assert!(!restarted.git_push_pending());
