@@ -230,12 +230,17 @@ async fn reserved_address_refuses_until_it_listens() -> anyhow::Result<()> {
     let reserved = server::reserve("127.0.0.1:0".parse()?)?;
     let addr = reserved.local_addr()?;
     assert_ne!(addr.port(), 0);
-    let early = TcpStream::connect(addr).await;
-    assert_eq!(
-        early.err().map(|e| e.kind()),
-        Some(std::io::ErrorKind::ConnectionRefused),
-        "nothing accepts before listen"
-    );
+    // Linux refuses a bound, non-listening port; macOS drops the SYN, so the
+    // connect never completes. Either way nothing accepts before listen.
+    let early = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await;
+    match early {
+        Err(_elapsed) => {}
+        Ok(result) => assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::ConnectionRefused),
+            "nothing accepts before listen"
+        ),
+    }
 
     let listener = reserved.listen()?;
     assert_eq!(listener.local_addr()?, addr);
