@@ -7,6 +7,7 @@ pub mod error;
 pub mod fs;
 pub mod manifest;
 pub mod region;
+pub mod secret;
 pub mod tables;
 pub mod version;
 

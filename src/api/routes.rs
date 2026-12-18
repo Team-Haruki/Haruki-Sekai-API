@@ -5,7 +5,7 @@ use std::time::Instant;
 use axum::{
     extract::State,
     middleware,
-    routing::{get, post},
+    routing::{get, post, put, MethodRouter},
     Json, Router,
 };
 use serde::Serialize;
@@ -14,6 +14,7 @@ use tower_http::compression::{CompressionLayer, DefaultPredicate};
 use tower_http::trace::TraceLayer;
 
 use crate::AppState as MainAppState;
+use sekai_internal::{paths, Capability};
 
 use super::apis;
 use super::image;
@@ -139,8 +140,36 @@ fn compression_predicate() -> impl Predicate {
     DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream"))
 }
 
+/// The handler of one [`paths::ENDPOINTS`] entry. `None` only for
+/// `/metrics`, which `create_router` serves through `telemetry`; any other
+/// entry without a handler is a bug (and panics when the router is built).
+fn internal_handler(method: &str, path: &str) -> Option<MethodRouter<Arc<MainAppState>>> {
+    let handler = match (method, path) {
+        ("POST", paths::SEKAI_API) => post(internal::post_sekai_api),
+        ("POST", paths::SEKAI_IMAGE) => post(internal::post_sekai_image),
+        ("POST", paths::LOGIN_PROBE) => post(internal::post_login_probe),
+        ("POST", paths::GAME_STREAM) => post(internal::post_game_stream),
+        ("POST", paths::ACCOUNTS) => post(internal::post_accounts),
+        ("POST", paths::APP_IDENTITY) => post(internal::post_app_identity),
+        ("GET", paths::MASTER_VERSION) => get(internal::get_master_version),
+        ("GET", paths::MASTER_BUNDLE) => get(internal::get_master_bundle),
+        ("GET", paths::MASTER_MANIFEST) => get(internal::get_master_manifest),
+        ("POST", paths::MASTER_UPDATED) => post(internal::post_master_updated),
+        ("GET", paths::EGRESS) => get(internal::get_egress),
+        ("PUT", paths::EGRESS) => put(internal::put_egress),
+        ("GET", paths::METRICS) => return None,
+        _ => panic!("{method} {path} is in sekai_internal::paths::ENDPOINTS but has no handler"),
+    };
+    Some(handler)
+}
+
+/// The router of the public listener (`backend.host`/`backend.port`). It
+/// carries `/internal/*` and `/metrics` too unless `backend.internal_listen`
+/// is set, in which case those are only on [`create_internal_router`] and
+/// answer 404 here.
 pub fn create_router(state: Arc<MainAppState>) -> Router {
     START_TIME.get_or_init(Instant::now);
+    let separate_internal = state.config.backend.internal_listen().is_some();
 
     let public_routes = Router::new()
         .route("/health", get(health_check))
@@ -208,59 +237,86 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
             auth_middleware,
         ));
 
-    // Node-to-node endpoints; guarded inside the handlers by
-    // backend.internal_token (404 when unconfigured), not by user auth.
-    let internal_routes = Router::new()
-        .route("/internal/sekai-api", post(internal::post_sekai_api))
-        .route("/internal/sekai-image", post(internal::post_sekai_image))
-        .route("/internal/login-probe", post(internal::post_login_probe))
-        .route("/internal/game-stream", post(internal::post_game_stream))
-        .route("/internal/app-identity", post(internal::post_app_identity))
-        .route("/internal/accounts", post(internal::post_accounts))
-        .route(
-            "/internal/egress",
-            get(internal::get_egress).put(internal::put_egress),
-        )
-        .route(
-            "/internal/master/{server}/version",
-            get(internal::get_master_version),
-        )
-        .route(
-            "/internal/master/{server}/bundle",
-            get(internal::get_master_bundle),
-        )
-        .route(
-            "/internal/master/{server}/manifest",
-            get(internal::get_master_manifest),
-        )
-        .route(
-            "/internal/master-updated",
-            post(internal::post_master_updated),
-        );
-
-    // Prometheus scrape endpoint, gated by backend.internal_token like the
-    // internal routes (404 when unset).
-    let metrics_refresh: crate::telemetry::Refresh = {
-        let state = state.clone();
-        Arc::new(move || refresh_metrics(&state))
-    };
-    let metrics_routes = crate::telemetry::router(
-        state.config.backend.internal_token.clone(),
-        Some(metrics_refresh),
-    );
-
-    Router::new()
+    let mut routes = Router::new()
         .merge(public_routes)
-        .merge(authed_image_routes)
-        .merge(internal_routes)
-        .nest("/api", api_routes)
+        .merge(authed_image_routes);
+    if !separate_internal {
+        routes = routes.merge(internal_routes(&state));
+    }
+    let app = with_layers(routes.nest("/api", api_routes), state.clone());
+    if separate_internal {
+        app
+    } else {
+        app.merge(metrics_routes(&state))
+    }
+}
+
+/// The router of the internal listener (`backend.internal_listen`):
+/// `/internal/*` and `/metrics` only, with the same layers and token checks
+/// they have on the public listener when it is not set. `None` when it is
+/// not set.
+pub fn create_internal_router(state: Arc<MainAppState>) -> Option<Router> {
+    START_TIME.get_or_init(Instant::now);
+    state.config.backend.internal_listen()?;
+    let app = with_layers(internal_routes(&state), state.clone());
+    Some(app.merge(metrics_routes(&state)))
+}
+
+/// Compression and tracing, then the state.
+fn with_layers(routes: Router<Arc<MainAppState>>, state: Arc<MainAppState>) -> Router {
+    routes
         // Compress responses when the client sends Accept-Encoding — both end
         // users and peer nodes forwarding over WAN links benefit; the default
         // predicate already skips small and incompressible (image) bodies.
         .layer(CompressionLayer::new().compress_when(compression_predicate()))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
-        .merge(metrics_routes)
+}
+
+/// Node-to-node endpoints, built from `sekai_internal::paths::ENDPOINTS`:
+/// one group per capability, each behind that capability's check. The check
+/// is a route layer, so it runs before a handler extracts its body; a
+/// capability without a token answers 404, like an unknown route.
+/// `/metrics` is [`metrics_routes`].
+fn internal_routes(state: &MainAppState) -> Router<Arc<MainAppState>> {
+    let internal_auth = Arc::new(state.config.backend.internal_auth());
+    let mut internal_routes = Router::new();
+    for capability in Capability::ALL {
+        let mut group = Router::new();
+        let mut routed = false;
+        for (method, path, _) in paths::ENDPOINTS.iter().filter(|(_, _, c)| *c == capability) {
+            if let Some(handler) = internal_handler(method, path) {
+                group = group.route(path, handler);
+                routed = true;
+            }
+        }
+        if routed {
+            internal_routes = internal_routes.merge(group.route_layer(
+                sekai_internal::RequireCapability::new(internal_auth.clone(), capability),
+            ));
+        }
+    }
+    internal_routes
+}
+
+/// Prometheus scrape endpoint, gated like the internal routes: the `metrics`
+/// capability token or the legacy internal token (404 when neither is set).
+fn metrics_routes(state: &Arc<MainAppState>) -> Router {
+    let metrics_refresh: crate::telemetry::Refresh = {
+        let state = state.clone();
+        Arc::new(move || refresh_metrics(&state))
+    };
+    crate::telemetry::router_any(
+        state
+            .config
+            .backend
+            .internal_auth()
+            .accepted(Capability::Metrics)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        Some(metrics_refresh),
+    )
 }
 
 #[cfg(test)]
@@ -453,6 +509,75 @@ mod tests {
         assert_eq!(get_metrics(app.clone(), None).await, 401);
         assert_eq!(get_metrics(app.clone(), Some("Bearer wrong")).await, 401);
         assert_eq!(get_metrics(app, Some("Bearer secret")).await, 200);
+    }
+
+    async fn status_of(app: &Router, method: &str, path: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    fn state_listening(internal_listen: &str) -> Arc<AppState> {
+        Arc::new(crate::test_support::app_state(&format!(
+            "backend: {{internal_token: secret, internal_listen: '{internal_listen}'}}"
+        )))
+    }
+
+    // Unset, everything stays on the one listener as before.
+    #[tokio::test]
+    async fn without_internal_listen_one_router_serves_everything() {
+        let state = state_listening("");
+        assert!(create_internal_router(state.clone()).is_none());
+        let public = create_router(state);
+        assert_eq!(status_of(&public, "GET", "/health").await, 200);
+        assert_eq!(status_of(&public, "GET", paths::EGRESS).await, 200);
+        assert_eq!(status_of(&public, "GET", "/metrics").await, 200);
+    }
+
+    // Set, /internal/* and /metrics exist only on the internal router; the
+    // public one answers them like unknown routes, and the internal one
+    // serves nothing else.
+    #[tokio::test]
+    async fn internal_listen_moves_internal_routes_and_metrics_off_the_public_router() {
+        let state = state_listening("127.0.0.1:0");
+        let public = create_router(state.clone());
+        let internal = create_internal_router(state).expect("internal router");
+        for (method, path) in [
+            ("GET", paths::EGRESS),
+            ("PUT", paths::EGRESS),
+            ("POST", paths::SEKAI_API),
+            ("POST", paths::ACCOUNTS),
+            ("GET", "/internal/master/jp/version"),
+            ("GET", "/metrics"),
+        ] {
+            assert_eq!(
+                status_of(&public, method, path).await,
+                404,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(status_of(&public, "GET", "/health").await, 200);
+
+        assert_eq!(status_of(&internal, "GET", paths::EGRESS).await, 200);
+        assert_eq!(status_of(&internal, "GET", "/metrics").await, 200);
+        assert_eq!(status_of(&internal, "GET", "/health").await, 404);
+        assert_eq!(status_of(&internal, "GET", "/api/jp/system").await, 404);
+        // The token checks come along unchanged.
+        use tower::ServiceExt;
+        let unauthorized = internal
+            .oneshot(
+                axum::http::Request::get(paths::EGRESS)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), 401);
     }
 
     #[tokio::test]

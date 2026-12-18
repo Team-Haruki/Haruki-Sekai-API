@@ -23,10 +23,31 @@ backend:
   log_level: "INFO" # default filter for this crate's logs (console); RUST_LOG wins when set
   sekai_user_jwt_signing_key: ""
   # Shared secret other Haruki nodes must present (Authorization: Bearer ...)
-  # to call this node's /internal/* endpoints. Empty disables them entirely.
+  # to call this node's /internal/* endpoints. Grants every capability (legacy).
+  # With it and internal_tokens empty the endpoints are disabled entirely (404).
   # It also gates GET /metrics (Prometheus, docs/metrics.md) on this server and,
   # when set, on master_registry and master_ingest started with this file.
   internal_token: ""
+  # Optional per-capability tokens; each grants only its endpoints, in addition
+  # to internal_token (docs/internal-protocol.md: endpoint table, rollout order).
+  # A capability with no token here and no internal_token answers 404.
+  # internal_tokens:
+  #   game_relay: ""    # sekai-api, sekai-image, login-probe, game-stream
+  #   account_push: ""  # POST /internal/accounts
+  #   app_identity: ""  # POST /internal/app-identity
+  #   master_read: ""   # GET /internal/master/{server}/version|bundle|manifest
+  #   master_notify: "" # POST /internal/master-updated
+  #   egress_admin: ""  # GET/PUT /internal/egress
+  #   metrics: ""       # GET /metrics (also on master_registry / master_ingest)
+  # Optional second listener for /internal/* and /metrics (ip:port, e.g. a
+  # tailnet address; no host names). When set they are served only there and
+  # the listener above answers 404 for them; every peer URL, Prometheus target
+  # and operator script that reaches them must then use this address
+  # (docs/internal-protocol.md, "Separate internal listener"). Both addresses
+  # are bound before any login: a bad or unavailable one stops the start
+  # without logging in. haruki-sekai-api only (master_registry and
+  # master_ingest ignore it). Empty (default): everything on host:port.
+  # internal_listen: "<private-ip>:9990"
   # Keys of the old Go server (ssl, ssl_cert, ssl_key, main_log_file, access_log,
   # access_log_path, enable_trust_proxy, trusted_proxies, proxy_header, and `driver`
   # under database/master_database) are ignored; existing files that still carry
@@ -47,7 +68,8 @@ registry: # master data manager (`master_registry` binary); ignored by the API s
   host: "0.0.0.0"
   port: 9998
   token: "" # bearer for PUT/POST endpoints and owner webhooks; empty disables them
-  # (also GET /metrics when backend.internal_token is empty)
+  # (an owner's master_sync.notify entry for this registry carries this token, not internal_tokens)
+  # (also GET /metrics when backend.internal_token and backend.internal_tokens.metrics are empty)
   state_dir: "./Data/registry" # manifests, publish history, app-identity overrides
   # Registry state in a database instead of JSON files under state_dir (PostgreSQL in production;
   # tables registry_state + registry_publish_history are created on start). Empty keeps the files.
@@ -68,12 +90,13 @@ registry: # master data manager (`master_registry` binary); ignored by the API s
   subscribers: [] # peers to POST /internal/master-updated after a region is published; the body is
   # {server, dataVersion, contentHash, gitCommit, changedFiles, removedFiles} (receivers re-read current)
   # - url: "http://<peer-node>:9999"
-  #   token: "peer-internal-token"
+  #   token: "" # an API node's internal_tokens.master_notify (or its backend.internal_token);
+  #              # a master_ingest's ingest.webhook_token
   account_nodes: [] # SekaiAPI nodes to push app identity to on PUT /v1/app/{region}; like every
   # other node-to-node URL here, use private-network (VPN) addresses only — the bearer
   # token is sent in clear over that already-encrypted overlay, never over the public internet
   # - url: "http://<account-node>:9999"
-  #   token: "that node's backend.internal_token"
+  #   token: "that node's internal_tokens.app_identity, or its backend.internal_token"
   music_metas: # the registry pulls music_metas*.json for consumers (served under /v1/metas)
     enabled: true
     cron: "0 */30 * * * *"
@@ -86,7 +109,7 @@ ingest: # registry-driven ingest (`master_ingest` binary); absent = role off. Ig
   registry_url: "http://127.0.0.1:9998" # reads only current and blob/{sha256}
   listen: "127.0.0.1:9997" # POST /internal/master-updated, POST /v1/ingest/{target}/{region}/allow-shrink, GET /health
   webhook_token: "" # bearer on both POSTs (= the registry's subscribers[].token); empty = webhook off (404)
-  # (also GET /metrics when backend.internal_token is empty)
+  # (also GET /metrics when backend.internal_token and backend.internal_tokens.metrics are empty)
   reconcile_cron: "0 */5 * * * *" # fallback reconcile of every region; "" disables the timer
   parse_concurrency: 2 # regions reconciled at once (memory knob: a few ~1 MiB row batches per target per region)
   stage_tables: 25 # a run rewriting more tables than this (or stage_bytes of JSON) commits per table
@@ -107,7 +130,8 @@ ingest: # registry-driven ingest (`master_ingest` binary); absent = role off. Ig
       allow_shrink: [] # - content_hash: "<hex>"  tables: [musics]
 
 # App identity (appVersion/appHash) is no longer polled. Push it to this node
-# with `POST /internal/app-identity` (bearer backend.internal_token, body
+# with `POST /internal/app-identity` (bearer internal_tokens.app_identity or
+# backend.internal_token, body
 # {"server":"jp","appVersion":"...","appHash":"..."}) — the registry's
 # `PUT /v1/app/{region}` does that for every `registry.account_nodes` entry.
 # A push writes unconditionally and, on a change, notifies the region's
@@ -247,7 +271,7 @@ servers:
     # server). A region with upstreams but enabled: false is served remote-only.
     # upstreams:
     #   - url: "http://<remote-node>:9999"
-    #     token: "" # must match that node's backend.internal_token
+    #     token: "" # that node's internal_tokens.game_relay, or its backend.internal_token
     #     priority: -1
     #     name: "near-game-server"
     # local_priority: 0
@@ -292,11 +316,13 @@ servers:
     # account file, and logs an account in only when a request needs it. Give
     # the standby an `upstreams` entry for the master with a priority below
     # local_priority, so it serves from its own copy only when the master
-    # cannot.
+    # cannot. A standby region refuses peers' /internal/sekai-api,
+    # sekai-image, login-probe and game-stream (answered as no_client), so
+    # never list a standby in the master's upstreams or master_remote_source.
     # account_sync:
     #   peers:
     #     - url: "http://<standby-node>:9999"
-    #       token: "" # the standby's backend.internal_token
+    #       token: "" # the standby's internal_tokens.account_push, or its backend.internal_token
     #       name: "standby-a"
     #   receive: false
     #
@@ -308,12 +334,14 @@ servers:
     # webhooked immediately after each master update.
     # master_sync:
     #   source_url: "http://<owner-node>:9999"
-    #   source_token: "" # owner's backend.internal_token
+    #   source_token: "" # owner's internal_tokens.master_read, or its backend.internal_token
     #   poll_cron: "0 */5 * * * *"
     #   compress_bundle: true # false when the owner is on the same host/network
     #   notify:
     #     - url: "http://<peer-node>:9999"
-    #       token: "" # that peer's backend.internal_token
+    #       token: "" # depends on the peer: an API node's internal_tokens.master_notify (or its
+    #                  # backend.internal_token); a master_registry's registry.token; a
+    #                  # master_ingest's ingest.webhook_token
     #
     # Remote-account master production: run this region's master updater on
     # this node (download, unpack, ingest, git push all local) while borrowing
@@ -324,7 +352,7 @@ servers:
     # node that has no local accounts for this region. Empty url disables it.
     # master_remote_source:
     #   url: "http://<account-node>:9999"
-    #   token: "" # that node's backend.internal_token
+    #   token: "" # that node's internal_tokens.game_relay, or its backend.internal_token
     require_cookies: false
     headers:
       Host: ""

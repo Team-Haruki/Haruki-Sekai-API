@@ -704,6 +704,21 @@ async fn internal_success_bodies_are_exact() {
         &std::collections::HashMap::new(),
     );
     let state = Arc::new(state);
+    // A standby region refuses the login probe from peers, so the bytes are
+    // pinned on the same node with JP not marked a standby in the node's
+    // config; the account push needs the standby config. The client is the
+    // same.
+    let serving = {
+        let mut serving = (*state).clone();
+        serving
+            .config
+            .servers
+            .get_mut(&ServerRegion::Jp)
+            .unwrap()
+            .account_sync
+            .receive = false;
+        Arc::new(serving)
+    };
 
     let cases: &[(&str, &str, Option<&str>, &str)] = &[
         // Before any login: no last success, no switch, no gate.
@@ -742,10 +757,238 @@ async fn internal_success_bodies_are_exact() {
         ),
     ];
     for (method, path, body, name) in cases {
-        let (status, content_type, text) = call(&state, method, path, Some(TOKEN), *body).await;
+        let node = if *path == "/internal/accounts" {
+            &state
+        } else {
+            &serving
+        };
+        let (status, content_type, text) = call(node, method, path, Some(TOKEN), *body).await;
         assert_eq!(status, StatusCode::OK, "{method} {path}");
         assert_eq!(content_type.as_deref(), Some("application/json"), "{path}");
         assert_eq!(text, fixture(name), "{method} {path}");
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+// ------------------------------------------------------- capability tokens
+
+// `ROUTES` (which the auth tests walk) is exactly the router's `/internal`
+// endpoints, i.e. `sekai_internal::paths::ENDPOINTS` minus `/metrics`
+// (tested on its own): a new endpoint cannot skip the auth tests.
+#[test]
+fn routes_cover_every_internal_endpoint() {
+    let mut tested: Vec<(String, String)> = ROUTES
+        .iter()
+        .map(|(method, path, _)| {
+            (
+                method.to_string(),
+                path.replace("/master/jp/", "/master/{server}/"),
+            )
+        })
+        .collect();
+    tested.sort();
+    let mut endpoints: Vec<(String, String)> = sekai_internal::paths::ENDPOINTS
+        .iter()
+        .filter(|(_, path, _)| *path != sekai_internal::paths::METRICS)
+        .map(|(method, path, _)| (method.to_string(), path.to_string()))
+        .collect();
+    endpoints.sort();
+    assert_eq!(tested, endpoints);
+}
+
+/// The capability `sekai_internal` assigns to one of [`ROUTES`].
+fn route_capability(method: &str, path: &str) -> sekai_internal::Capability {
+    let template = path.replace("/master/jp/", "/master/{server}/");
+    sekai_internal::paths::capability_of(method, &template)
+        .unwrap_or_else(|| panic!("{method} {path} has no capability"))
+}
+
+fn capability_token(capability: sekai_internal::Capability) -> String {
+    format!("token-{}", capability.as_str())
+}
+
+fn with_capability_tokens(state: &mut AppState) {
+    let tokens = &mut state.config.backend.internal_tokens;
+    tokens.game_relay = capability_token(sekai_internal::Capability::GameRelay);
+    tokens.account_push = capability_token(sekai_internal::Capability::AccountPush);
+    tokens.app_identity = capability_token(sekai_internal::Capability::AppIdentity);
+    tokens.master_read = capability_token(sekai_internal::Capability::MasterRead);
+    tokens.master_notify = capability_token(sekai_internal::Capability::MasterNotify);
+    tokens.egress_admin = capability_token(sekai_internal::Capability::EgressAdmin);
+    tokens.metrics = capability_token(sekai_internal::Capability::Metrics);
+}
+
+// Every route takes its own capability's token, refuses every other
+// capability's token (401), and keeps taking the legacy token while it is
+// configured. Without the legacy token a route whose capability has no token
+// is disabled (404).
+#[tokio::test]
+async fn internal_routes_accept_their_capability_token_only() {
+    let mut both = app_state("backend: {}");
+    both.config.backend.internal_token = TOKEN.to_string();
+    with_capability_tokens(&mut both);
+    let both = Arc::new(both);
+    let mut only_capabilities = app_state("backend: {}");
+    with_capability_tokens(&mut only_capabilities);
+    let only_capabilities = Arc::new(only_capabilities);
+
+    for (method, path, body) in ROUTES {
+        let own = route_capability(method, path);
+        for state in [&both, &only_capabilities] {
+            let (status, _, _) =
+                call(state, method, path, Some(&capability_token(own)), *body).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path} own token");
+            for other in sekai_internal::Capability::ALL {
+                if other == own {
+                    continue;
+                }
+                let (status, _, text) =
+                    call(state, method, path, Some(&capability_token(other)), *body).await;
+                assert_eq!(
+                    (status, text.as_str()),
+                    (StatusCode::UNAUTHORIZED, ""),
+                    "{method} {path} with the {other:?} token"
+                );
+            }
+        }
+        let (status, _, _) = call(&both, method, path, Some(TOKEN), *body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path} legacy token");
+        let (status, _, _) = call(&only_capabilities, method, path, Some(TOKEN), *body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} legacy gone"
+        );
+    }
+
+    // Only one capability configured: the others do not exist.
+    let mut relay_only = app_state("backend: {}");
+    relay_only.config.backend.internal_tokens.game_relay = "relay".to_string();
+    let relay_only = Arc::new(relay_only);
+    for (method, path, body) in ROUTES {
+        let expected = if route_capability(method, path) == sekai_internal::Capability::GameRelay {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let (status, _, _) = call(&relay_only, method, path, Some("relay"), *body).await;
+        assert_eq!(status, expected, "{method} {path}");
+    }
+}
+
+// `/metrics` is the `metrics` capability: its own token or the legacy one.
+#[tokio::test]
+async fn metrics_accepts_its_capability_token_and_the_legacy_token() {
+    let mut state = app_state("backend: {}");
+    state.config.backend.internal_token = TOKEN.to_string();
+    with_capability_tokens(&mut state);
+    let state = Arc::new(state);
+    let metrics = capability_token(sekai_internal::Capability::Metrics);
+    let relay = capability_token(sekai_internal::Capability::GameRelay);
+    for (bearer, expected) in [
+        (Some(metrics.as_str()), StatusCode::OK),
+        (Some(TOKEN), StatusCode::OK),
+        (Some(relay.as_str()), StatusCode::UNAUTHORIZED),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _, _) = call(&state, "GET", "/metrics", bearer, None).await;
+        assert_eq!(status, expected, "{bearer:?}");
+    }
+    let mut capability_only = app_state("backend: {}");
+    capability_only.config.backend.internal_tokens.game_relay = relay.clone();
+    let capability_only = Arc::new(capability_only);
+    let (status, _, _) = call(&capability_only, "GET", "/metrics", Some(&relay), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// Auth runs before the body is parsed: a caller without the token learns
+// nothing from a malformed body (401/404, never the extractor's 4xx), while
+// an authorized caller still gets the extractor's rejection.
+#[tokio::test]
+async fn internal_auth_runs_before_body_extraction() {
+    let open = Arc::new(app_state("backend: {}"));
+    let mut gated = app_state("backend: {}");
+    gated.config.backend.internal_token = TOKEN.to_string();
+    let gated = Arc::new(gated);
+    for (method, path, body) in ROUTES {
+        if body.is_none() {
+            continue;
+        }
+        let malformed = Some("{not json");
+        let (status, _, text) = call(&open, method, path, Some(TOKEN), malformed).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::NOT_FOUND, ""),
+            "{path}"
+        );
+        for bearer in [None, Some("wrong")] {
+            let (status, _, text) = call(&gated, method, path, bearer, malformed).await;
+            assert_eq!(
+                (status, text.as_str()),
+                (StatusCode::UNAUTHORIZED, ""),
+                "{method} {path} {bearer:?}"
+            );
+        }
+        let (status, _, _) = call(&gated, method, path, Some(TOKEN), malformed).await;
+        assert!(status.is_client_error(), "{method} {path}: {status}");
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    // A wrong method is answered after auth too: only an authorized caller
+    // learns that the path exists (405).
+    let (status, _, _) = call(&gated, "GET", "/internal/sekai-api", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(&open, "GET", "/internal/sekai-api", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(&gated, "GET", "/internal/sekai-api", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+// Requests carry the protocol header; requests without it are accepted
+// (every golden test above sends none).
+#[tokio::test]
+async fn client_requests_carry_the_protocol_header() {
+    let seen: Arc<parking_lot::Mutex<Vec<Option<String>>>> = Arc::default();
+    let record = seen.clone();
+    let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let record = record.clone();
+        async move {
+            record.lock().push(
+                headers
+                    .get(sekai_internal::PROTO_HEADER)
+                    .map(|v| v.to_str().unwrap().to_string()),
+            );
+            StatusCode::OK
+        }
+    });
+    let url = crate::test_support::serve(app).await;
+    crate::updater::master::notify_sync_peers(
+        &reqwest::Client::new(),
+        ServerRegion::Jp,
+        &[crate::config::MasterSyncPeer {
+            url,
+            token: String::new(),
+        }],
+        "1",
+    )
+    .await;
+    assert_eq!(*seen.lock(), [Some("1".to_string())]);
+}
+
+// The success bodies the typed client reads are the ones the handlers write
+// (`internal_success_bodies_are_exact` pins those bytes).
+#[test]
+fn success_fixtures_decode_into_the_typed_results() {
+    let accounts: InternalApiResponse =
+        serde_json::from_str(&fixture("internal_accounts_ok.json")).unwrap();
+    let result: sekai_internal::AccountPushResult =
+        serde_json::from_value(accounts.data.unwrap()).unwrap();
+    assert!(result.changed);
+    let identity: InternalApiResponse =
+        serde_json::from_str(&fixture("internal_app_identity_ok.json")).unwrap();
+    let result: sekai_internal::AppIdentityResult =
+        serde_json::from_value(identity.data.unwrap()).unwrap();
+    assert_eq!(result.app_version, "6.5.0");
+    let version =
+        sekai_internal::decode_master_version(fixture("version_info.json").as_bytes()).unwrap();
+    assert_eq!(version.cdn_version, 7);
 }

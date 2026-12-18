@@ -101,7 +101,7 @@ a standby route should page someone. A `routers` map lists every region router's
 in priority order with their breaker state (`closed`, `open`, `half_open`) and
 `consecutiveFailures`; it is informational and never changes `status`.
 
-`GET /metrics` (bearer `backend.internal_token`) has the same picture as time series: login
+`GET /metrics` (bearer `backend.internal_tokens.metrics` or `backend.internal_token`) has the same picture as time series: login
 attempts and failures, relogins by trigger, the gate, the active route, standby/failback
 probes and router fallbacks. See `docs/metrics.md`.
 
@@ -116,14 +116,14 @@ servers:
       peers:
         - name: standby-a
           url: "http://<standby private ip>:9999"
-          token: "<standby's backend.internal_token>"
+          token: "<standby's internal_tokens.account_push, or its backend.internal_token>"
 ```
 
 On the standby:
 
 ```yaml
 backend:
-  internal_token: "<token the master pushes with>"
+  internal_token: "<token the master pushes with>" # or internal_tokens.account_push
 servers:
   cn:
     enabled: true
@@ -134,7 +134,7 @@ servers:
     upstreams:
       - name: master
         url: "http://<master private ip>:9999"
-        token: "<master's backend.internal_token>"
+        token: "<master's internal_tokens.game_relay, or its backend.internal_token>"
         priority: 0
 ```
 
@@ -153,9 +153,26 @@ servers:
 - A call that reaches the standby goes to the master first. Only when the master cannot
   serve it does the standby log an account in and serve the call itself. When the master
   is back, calls go to it again and its sessions log in again on their next use.
+- The standby serves only its own callers. For a region it receives, it refuses peers'
+  `/internal/sekai-api`, `sekai-image`, `login-probe` and `game-stream` with a
+  `no_client` envelope, which a peer's router treats as a target fault and moves past.
+  Account pushes, app identity pushes, master reads and `GET`/`PUT /internal/egress` keep
+  working, so an operator can still move or hold the standby's route while it serves
+  through a primary IP ban. So the master never lists the standby in its
+  `upstreams` or `master_remote_source` (the master warns at startup when it does); see
+  `docs/internal-protocol.md`, "Standby regions".
+- The tokens above can be narrowed to one capability each (`docs/internal-protocol.md`):
+  the master pushes with the standby's `internal_tokens.account_push`, and the standby
+  forwards with the master's `internal_tokens.game_relay`. The legacy `internal_token`
+  keeps working for both until it is removed.
 - The standby needs the region's AES keys, version file and (Nuverse) schema bundle like
   any node that serves the region. App identity pushes must reach it too: add it to the
   registry's `account_nodes`.
 
 Callers reach the standby only if they know its address. Each caller needs the standby's
 URL as a backup that is used when the master's address does not answer.
+
+When the master moves its `/internal` endpoints to a separate listener
+(`backend.internal_listen`), the standby's `upstreams` entry for it must move too, without a
+gap, or the standby logs the accounts in meanwhile: follow "Rollout without a gap" in
+`docs/internal-protocol.md`.

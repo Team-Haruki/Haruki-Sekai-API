@@ -53,14 +53,13 @@ pub struct MasterSyncer {
     region: ServerRegion,
     master_dir: String,
     version_path: String,
-    source_url: String,
-    source_token: String,
+    /// The owner's `/internal` API (`master_sync.source_url`, `source_token`).
+    source: sekai_internal::InternalClient,
     /// Let the owner compress the bundle (see `MasterSyncConfig`).
     compress_bundle: bool,
     /// The region's `pin_app_version_patch_to_zero`, applied to the owner's
     /// app identity when it is adopted.
     pin_app_version_patch_to_zero: bool,
-    http: reqwest::Client,
     master_db: Option<sea_orm::DatabaseConnection>,
     /// Files ingested at once when `master_db` is set.
     ingest_concurrency: usize,
@@ -334,30 +333,27 @@ impl MasterSyncer {
         Ok(())
     }
 
+    /// The owner's version file. Its endpoint answers the bare file on
+    /// success and the error envelope on failure; both are read, so an owner
+    /// that cannot read its version file is reported as such rather than as
+    /// an undecodable version.
     async fn fetch_remote_version(&self) -> Result<VersionInfo, AppError> {
-        let url = format!(
-            "{}/internal/master/{}/version",
-            self.source_url.trim_end_matches('/'),
-            self.region.as_str()
-        );
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.source_token)
-            .send()
+        use sekai_internal::CallError;
+        self.source
+            .master_version(self.region.as_str())
             .await
-            .map_err(|e| AppError::NetworkError(format!("sync source: {}", e)))?;
-        if !resp.status().is_success() {
-            return Err(AppError::NetworkError(format!(
-                "sync source version endpoint returned {}",
-                resp.status()
-            )));
-        }
-        let info: VersionInfo = resp
-            .json()
-            .await
-            .map_err(|e| AppError::ParseError(format!("sync source version: {}", e)))?;
-        Ok(info)
+            .map_err(|e| match e {
+                CallError::Send(e) => AppError::NetworkError(format!("sync source: {}", e)),
+                CallError::Status { status, .. } => AppError::NetworkError(format!(
+                    "sync source version endpoint returned {}",
+                    status
+                )),
+                CallError::Body(e) => AppError::ParseError(format!("sync source version: {}", e)),
+                CallError::Decode(e) => AppError::ParseError(format!("sync source version: {}", e)),
+                e @ CallError::Remote(_) => {
+                    AppError::NetworkError(format!("sync source version endpoint reported {}", e))
+                }
+            })
     }
 
     async fn load_local_version(&self) -> VersionInfo {
@@ -372,27 +368,20 @@ impl MasterSyncer {
     /// updater's per-file atomicity). Returns the bundle's embedded version and
     /// the names of the master files it carried.
     async fn pull_and_unpack(&self) -> Result<UnpackedBundle, AppError> {
-        let url = format!(
-            "{}/internal/master/{}/bundle",
-            self.source_url.trim_end_matches('/'),
-            self.region.as_str()
-        );
-        let mut request = self.http.get(&url).bearer_auth(&self.source_token);
-        if !self.compress_bundle {
-            // An explicit `identity` keeps reqwest from advertising gzip/br/zstd,
-            // so the owner's CompressionLayer sends the tar as it is.
-            request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
-        }
-        let resp = request
-            .send()
+        use sekai_internal::CallError;
+        let resp = self
+            .source
+            .master_bundle(self.region.as_str(), self.compress_bundle)
             .await
-            .map_err(|e| AppError::NetworkError(format!("sync source: {}", e)))?;
-        if !resp.status().is_success() {
-            return Err(AppError::NetworkError(format!(
-                "sync source bundle endpoint returned {}",
-                resp.status()
-            )));
-        }
+            .map_err(|e| match e {
+                CallError::Send(e) => AppError::NetworkError(format!("sync source: {}", e)),
+                CallError::Status { status, .. } => AppError::NetworkError(format!(
+                    "sync source bundle endpoint returned {}",
+                    status
+                )),
+                // An error envelope instead of a tar: never unpacked.
+                e => AppError::NetworkError(format!("sync source bundle endpoint reported {}", e)),
+            })?;
 
         let tmp_tar = std::env::temp_dir().join(format!(
             "haruki-master-pull-{}-{}.tar",
@@ -699,11 +688,13 @@ pub fn build_syncers(
                 region: *region,
                 master_dir: server_config.master_dir.clone(),
                 version_path: server_config.version_path.clone(),
-                source_url: sync.source_url.clone(),
-                source_token: sync.source_token.clone(),
+                source: sekai_internal::InternalClient::new(
+                    http.clone(),
+                    &sync.source_url,
+                    &sync.source_token,
+                ),
                 compress_bundle: sync.compress_bundle,
                 pin_app_version_patch_to_zero: server_config.pin_app_version_patch_to_zero,
-                http: http.clone(),
                 master_db: master_db.clone(),
                 ingest_concurrency: config.master_database.ingest_concurrency,
                 git_helper: git_helper.clone(),
@@ -1522,6 +1513,49 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // The owner answers its error envelope (here: it cannot read its version
+    // file, and has no master directory for the bundle). The syncer reports
+    // the owner's error instead of a "missing field appVersion" decode
+    // failure, and never treats the envelope as a tar.
+    #[tokio::test]
+    async fn owner_error_envelopes_are_reported_not_decoded() {
+        let root = std::env::temp_dir().join(format!("haruki_sync_env_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let owner = axum::Router::new().fallback(|uri: Uri| async move {
+            let message = if uri.path().ends_with("/version") {
+                r#"{"ok":false,"kind":"io","message":"IO error: version file: gone"}"#
+            } else {
+                r#"{"ok":false,"kind":"not_found","message":"Not found: master_dir not configured"}"#
+            };
+            ([("content-type", "application/json")], message)
+        });
+        let url = crate::test_support::serve(owner).await;
+        let mut config: Config = serde_yaml::from_str("backend: {}").unwrap();
+        let mut server_config: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
+        server_config.master_dir = root.join("master").to_string_lossy().into_owned();
+        server_config.version_path = root.join("version.json").to_string_lossy().into_owned();
+        server_config.master_sync.source_url = url;
+        config.servers.insert(ServerRegion::Jp, server_config);
+        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncer = &syncers[&ServerRegion::Jp];
+        match syncer.fetch_remote_version().await {
+            Err(AppError::NetworkError(message)) => assert_eq!(
+                message,
+                "sync source version endpoint reported io: IO error: version file: gone"
+            ),
+            other => panic!("{other:?}"),
+        }
+        match syncer.pull_and_unpack().await {
+            Err(AppError::NetworkError(message)) => assert_eq!(
+                message,
+                "sync source bundle endpoint reported not_found: Not found: master_dir not configured"
+            ),
+            other => panic!("{:?}", other.map(|(v, files)| (v.is_some(), files))),
+        }
+        assert!(!root.join("master").exists(), "nothing unpacked");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn syncer_builder_filters_incomplete_configuration() {
         let root = std::env::temp_dir().join(format!("haruki_sync_build_{}", uuid::Uuid::new_v4()));
@@ -1538,11 +1572,13 @@ mod tests {
             region: ServerRegion::Jp,
             master_dir: root.join("master").to_string_lossy().into_owned(),
             version_path: root.join("missing.json").to_string_lossy().into_owned(),
-            source_url: "http://127.0.0.1:1".to_string(),
-            source_token: String::new(),
+            source: sekai_internal::InternalClient::new(
+                reqwest::Client::new(),
+                "http://127.0.0.1:1",
+                "",
+            ),
             compress_bundle: true,
             pin_app_version_patch_to_zero: false,
-            http: reqwest::Client::new(),
             master_db: None,
             ingest_concurrency: crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
             git_helper: None,

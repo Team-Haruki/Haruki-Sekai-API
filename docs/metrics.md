@@ -16,12 +16,18 @@ bearer **401**. There is no unauthenticated variant.
 
 | Binary | Token |
 |---|---|
-| `haruki-sekai-api` | `backend.internal_token` |
-| `master_registry` | `backend.internal_token`, else `registry.token` |
-| `master_ingest` | `backend.internal_token`, else `ingest.webhook_token` |
+| `haruki-sekai-api` | `backend.internal_tokens.metrics` or `backend.internal_token` |
+| `master_registry` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `registry.token` |
+| `master_ingest` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `ingest.webhook_token` |
 
-No new config key: a node that already has its internal (or admin/webhook) token gets
-`/metrics` on the next start. Scrape it over the private network only, like `/internal`.
+On `haruki-sekai-api`, `/metrics` moves with `/internal/*` to the separate internal listener
+when `backend.internal_listen` is set (the public listener then answers 404 for it): scrape
+that address instead (`docs/internal-protocol.md`, "Separate internal listener").
+
+`backend.internal_tokens.metrics` is the optional `metrics` capability token
+(`docs/internal-protocol.md`): give Prometheus that token instead of the all-capability
+internal token. A node that already has its internal (or admin/webhook) token gets
+`/metrics` without any new key. Scrape it over the private network only, like `/internal`.
 
 ```yaml
 scrape_configs:
@@ -86,6 +92,7 @@ splits), `login_metadata`, `other`.
 | `haruki_sekai_router_fallbacks_total` | counter | `region`, `target` | Calls served by a target other than the top-priority one (it failed over, or its breaker was open). On a standby node whose master is the top target this is the local serving rate |
 | `haruki_sekai_router_breaker_state` | gauge | `region`, `target` | 0 closed, 1 open, 2 half-open (cooldown over, the next call probes it) |
 | `haruki_sekai_router_breaker_opens_total` | counter | `region`, `target` | Breaker (re-)openings |
+| `haruki_sekai_internal_standby_refusals_total` | counter | `region`, `endpoint` | Peer calls a standby region refused (`docs/internal-protocol.md`, "Standby regions"). `endpoint`: `sekai_api`, `sekai_image`, `login_probe`, `game_stream`. Anything above 0 means a peer is configured to send game calls to a standby |
 
 ### API response cache (`haruki-sekai-api`)
 
@@ -152,6 +159,8 @@ rising means the schema bundle is behind the game: regenerate it
 - `rate(haruki_sekai_login_attempts_total[5m])` well above its baseline (a relogin loop is
   what got an egress IP refused on 2026-11-12)
 - `haruki_sekai_router_breaker_state == 1`
+- `increase(haruki_sekai_internal_standby_refusals_total[15m]) > 0` (a peer forwards to a
+  standby)
 - `haruki_sekai_master_last_result{result=~"failed|backoff"} == 1` for several checks, or
   `time() - haruki_sekai_master_last_run_timestamp_seconds` far above the cron interval
 - `increase(haruki_sekai_nuverse_unmapped_array_positions_total[1h]) > 0`

@@ -107,7 +107,7 @@ primary the probe is a real login that rotates the session of an account the
 producer uses (its next call logs in again), so do it **once per capture**:
 
 1. `POST /internal/login-probe` with `{"server":"jp"}` (bearer
-   `backend.internal_token`) returns `suiteMasterSplitPath`. Do it outside a
+   `backend.internal_tokens.game_relay` or `backend.internal_token`) returns `suiteMasterSplitPath`. Do it outside a
    SekaiColo or MySekai window.
 2. For each path, in order, `POST /internal/game-stream` with
    `{"server":"jp","path":"/<path>"}` and save the body (it must be served as

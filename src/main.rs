@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tracing::{error, info, warn};
 
-use haruki_sekai_api::api::create_router;
+use haruki_sekai_api::api::{create_internal_router, create_router};
 use haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore;
 use haruki_sekai_api::client::SekaiClient;
 use haruki_sekai_api::config::{Config, ServerRegion};
@@ -40,6 +40,30 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     info!("Powered by Haruki Dev Team");
+    info!(
+        "{}",
+        haruki_sekai_api::api::internal::auth_summary(&config.backend)
+    );
+    for entry in config.forwarding_to_standby() {
+        warn!(
+            "{} points at a node this node pushes the region's accounts to (account_sync.peers): \
+             a standby refuses game calls from peers, so this entry can only fail",
+            entry
+        );
+    }
+    // Both listen addresses are checked and bound before anything logs in:
+    // a value the node cannot listen on (a typo, a taken port, a tailnet IP
+    // that is not up yet) must fail the start before the login round, or a
+    // restart policy repeats that round on every restart. The sockets only
+    // listen once startup is done, so callers are refused, not queued, in
+    // between (as before).
+    let (public, internal) = match reserve_listeners(&config) {
+        Ok(reserved) => reserved,
+        Err(e) => {
+            error!("{:#}", e);
+            std::process::exit(1);
+        }
+    };
     let state = match init_app_state(config).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -48,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let app = create_router(state.clone());
+    let internal_app = create_internal_router(state.clone());
     let _scheduler = match updater::start_scheduler(
         &state.clients,
         &state.config,
@@ -63,17 +88,48 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
-    let addr: SocketAddr = format!(
-        "{}:{}",
-        state.config.backend.host, state.config.backend.port
-    )
-    .parse()
-    .expect("Invalid address");
-    info!("Starting HTTP server at {}", addr);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    server::serve(listener, app, server::shutdown_signal()).await;
+    info!("Starting HTTP server at {}", public.addr);
+    let listener = public.socket.listen()?;
+    let mut servers = vec![(listener, app)];
+    if let (Some(internal_app), Some(internal)) = (internal_app, internal) {
+        let listener = internal.socket.listen().map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to listen on backend.internal_listen {}: {e}",
+                internal.addr
+            )
+        })?;
+        info!(
+            "Starting internal HTTP server at {} (/internal/* and /metrics are served only here)",
+            listener.local_addr()?
+        );
+        servers.push((listener, internal_app));
+    }
+    server::serve_all(servers, server::shutdown_signal()).await;
     info!("Server shutdown complete");
     Ok(())
+}
+
+/// A listen address bound early (`server::reserve`), with the configured
+/// address for the startup log.
+struct Reserved {
+    addr: SocketAddr,
+    socket: server::ReservedAddr,
+}
+
+/// The public listener and, with `backend.internal_listen`, the internal one,
+/// bound but not listening yet.
+fn reserve_listeners(config: &Config) -> anyhow::Result<(Reserved, Option<Reserved>)> {
+    let (public, internal) = config.backend.listen_addrs()?;
+    let reserve = |addr: SocketAddr, key: &str| {
+        server::reserve(addr)
+            .map(|socket| Reserved { addr, socket })
+            .map_err(|e| anyhow::anyhow!("Failed to bind {key} {addr}: {e}"))
+    };
+    let public = reserve(public, "backend.host/port")?;
+    let internal = internal
+        .map(|addr| reserve(addr, "backend.internal_listen"))
+        .transpose()?;
+    Ok((public, internal))
 }
 
 async fn init_app_state(config: Config) -> anyhow::Result<AppState> {

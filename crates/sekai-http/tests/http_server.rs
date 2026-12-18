@@ -183,3 +183,87 @@ async fn shutdown_lets_an_in_flight_response_finish() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// Two listeners, two routers, one shutdown: each listener serves only its own
+// router, and the one signal drains both (an in-flight response included).
+#[tokio::test]
+async fn serve_all_serves_each_router_and_stops_them_together() -> anyhow::Result<()> {
+    let public = TcpListener::bind("127.0.0.1:0").await?;
+    let internal = TcpListener::bind("127.0.0.1:0").await?;
+    let (public_addr, internal_addr) = (public.local_addr()?, internal.local_addr()?);
+    let internal_app = Router::new().route("/internal/ping", get(|| async { "pong" }));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(server::serve_all(
+        vec![(public, app()), (internal, internal_app)],
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+
+    let client = reqwest::Client::new();
+    let get = |addr: SocketAddr, path: &str| client.get(format!("http://{addr}{path}")).send();
+    assert_eq!(get(public_addr, "/hello").await?.text().await?, "hello");
+    assert_eq!(get(public_addr, "/internal/ping").await?.status(), 404);
+    assert_eq!(
+        get(internal_addr, "/internal/ping").await?.text().await?,
+        "pong"
+    );
+    assert_eq!(get(internal_addr, "/hello").await?.status(), 404);
+
+    let slow = get(public_addr, "/slow").await?;
+    stop.send(()).ok();
+    assert_eq!(slow.text().await?, "chunk0;chunk1;chunk2;chunk3;");
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    for addr in [public_addr, internal_addr] {
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "{addr} closed after shutdown"
+        );
+    }
+    Ok(())
+}
+
+// A reserved address refuses connections until it listens (nothing queues
+// while startup runs), then serves like a directly bound listener.
+#[tokio::test]
+async fn reserved_address_refuses_until_it_listens() -> anyhow::Result<()> {
+    let reserved = server::reserve("127.0.0.1:0".parse()?)?;
+    let addr = reserved.local_addr()?;
+    assert_ne!(addr.port(), 0);
+    let early = TcpStream::connect(addr).await;
+    assert_eq!(
+        early.err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::ConnectionRefused),
+        "nothing accepts before listen"
+    );
+
+    let listener = reserved.listen()?;
+    assert_eq!(listener.local_addr()?, addr);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(server::serve(listener, app(), async move {
+        let _ = stopped.await;
+    }));
+    let body = reqwest::get(format!("http://{addr}/hello"))
+        .await?
+        .text()
+        .await?;
+    assert_eq!(body, "hello");
+    stop.send(()).ok();
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    Ok(())
+}
+
+// The failures a binary must see before its startup work: an address another
+// listener holds, and an address not assigned to this host (a tailnet IP
+// before tailscale is up).
+#[tokio::test]
+async fn reserve_fails_on_a_taken_or_foreign_address() -> anyhow::Result<()> {
+    let taken = TcpListener::bind("127.0.0.1:0").await?;
+    let err = server::reserve(taken.local_addr()?).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+
+    // 192.0.2.0/24 (TEST-NET-1) is never assigned to a host.
+    let err = server::reserve("192.0.2.1:0".parse()?).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrNotAvailable, "{err}");
+    Ok(())
+}

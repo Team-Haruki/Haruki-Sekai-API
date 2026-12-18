@@ -828,18 +828,18 @@ impl Registry {
         region: ServerRegion,
         info: &AppInfo,
     ) -> Vec<AppIdentityPush> {
-        let payload = serde_json::json!({
-            "server": region.as_str(),
-            "appVersion": info.app_version,
-            "appHash": info.app_hash,
-        });
+        let payload = sekai_internal::AppIdentityRequest {
+            server: region.as_str().to_string(),
+            app_version: info.app_version.clone(),
+            app_hash: info.app_hash.clone(),
+        };
         // Bounded fan-out; `buffered` keeps configuration order in the result.
         const PUSH_CONCURRENCY: usize = 4;
         use futures::StreamExt;
         let nodes: Vec<crate::config::MasterSyncPeer> = self.config.registry.account_nodes.clone();
         futures::stream::iter(nodes)
             .map(|node| {
-                let payload = payload.clone();
+                let payload = &payload;
                 async move { self.push_app_identity_to(region, &node, payload).await }
             })
             .buffered(PUSH_CONCURRENCY)
@@ -851,75 +851,63 @@ impl Registry {
         &self,
         region: ServerRegion,
         node: &crate::config::MasterSyncPeer,
-        payload: serde_json::Value,
+        payload: &sekai_internal::AppIdentityRequest,
     ) -> AppIdentityPush {
-        {
-            let endpoint = format!("{}/internal/app-identity", node.url.trim_end_matches('/'));
-            let mut req = self.http.post(&endpoint).json(&payload);
-            if !node.token.is_empty() {
-                req = req.bearer_auth(&node.token);
+        use sekai_internal::CallError;
+        let client = sekai_internal::InternalClient::new(self.http.clone(), &node.url, &node.token);
+        match client.push_app_identity(payload).await {
+            Ok(()) => {
+                info!(
+                    "{} App identity pushed to {}",
+                    region.as_str().to_uppercase(),
+                    node.url
+                );
+                AppIdentityPush {
+                    url: node.url.clone(),
+                    ok: true,
+                    message: None,
+                }
             }
-            let outcome = match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                    if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        info!(
-                            "{} App identity pushed to {}",
-                            region.as_str().to_uppercase(),
-                            node.url
-                        );
-                        AppIdentityPush {
-                            url: node.url.clone(),
-                            ok: true,
-                            message: None,
-                        }
-                    } else {
-                        let message = body
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("rejected")
-                            .to_string();
-                        warn!(
-                            "{} Account node {} rejected app identity: {}",
-                            region.as_str().to_uppercase(),
-                            node.url,
-                            message
-                        );
-                        AppIdentityPush {
-                            url: node.url.clone(),
-                            ok: false,
-                            message: Some(message),
-                        }
-                    }
+            Err(CallError::Remote(remote)) => {
+                let message = remote.message.unwrap_or_else(|| "rejected".to_string());
+                warn!(
+                    "{} Account node {} rejected app identity: {}",
+                    region.as_str().to_uppercase(),
+                    node.url,
+                    message
+                );
+                AppIdentityPush {
+                    url: node.url.clone(),
+                    ok: false,
+                    message: Some(message),
                 }
-                Ok(resp) => {
-                    warn!(
-                        "{} Account node {} returned {}",
-                        region.as_str().to_uppercase(),
-                        node.url,
-                        resp.status()
-                    );
-                    AppIdentityPush {
-                        url: node.url.clone(),
-                        ok: false,
-                        message: Some(format!("HTTP {}", resp.status())),
-                    }
+            }
+            Err(CallError::Status { status, .. }) => {
+                warn!(
+                    "{} Account node {} returned {}",
+                    region.as_str().to_uppercase(),
+                    node.url,
+                    status
+                );
+                AppIdentityPush {
+                    url: node.url.clone(),
+                    ok: false,
+                    message: Some(format!("HTTP {}", status)),
                 }
-                Err(e) => {
-                    warn!(
-                        "{} Failed to push app identity to {}: {}",
-                        region.as_str().to_uppercase(),
-                        node.url,
-                        e
-                    );
-                    AppIdentityPush {
-                        url: node.url.clone(),
-                        ok: false,
-                        message: Some(e.to_string()),
-                    }
+            }
+            Err(e) => {
+                warn!(
+                    "{} Failed to push app identity to {}: {}",
+                    region.as_str().to_uppercase(),
+                    node.url,
+                    e
+                );
+                AppIdentityPush {
+                    url: node.url.clone(),
+                    ok: false,
+                    message: Some(e.to_string()),
                 }
-            };
-            outcome
+            }
         }
     }
 
@@ -931,23 +919,19 @@ impl Registry {
         use futures::StreamExt;
         futures::stream::iter(&self.config.registry.subscribers)
             .for_each_concurrent(NOTIFY_CONCURRENCY, |peer| async move {
-                let endpoint =
-                    format!("{}/internal/master-updated", peer.url.trim_end_matches('/'));
-                let mut req = self.http.post(&endpoint).json(payload);
-                if !peer.token.is_empty() {
-                    req = req.bearer_auth(&peer.token);
-                }
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => info!(
+                let client =
+                    sekai_internal::InternalClient::new(self.http.clone(), &peer.url, &peer.token);
+                match client.master_updated(payload).await {
+                    Ok(()) => info!(
                         "{} Notified subscriber {}",
                         region.as_str().to_uppercase(),
                         peer.url
                     ),
-                    Ok(resp) => warn!(
+                    Err(sekai_internal::CallError::Status { status, .. }) => warn!(
                         "{} Subscriber {} returned {}",
                         region.as_str().to_uppercase(),
                         peer.url,
-                        resp.status()
+                        status
                     ),
                     Err(e) => warn!(
                         "{} Failed to notify subscriber {}: {}",

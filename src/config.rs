@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 /// Re-exported from `sekai-core`, where every role shares it.
 pub use sekai_core::ServerRegion;
@@ -31,10 +32,92 @@ pub struct BackendConfig {
     #[serde(default)]
     pub sekai_user_jwt_signing_key: String,
     /// Shared secret required (as `Authorization: Bearer <token>`) on this
-    /// node's `/internal/*` endpoints. Empty disables those endpoints entirely,
-    /// so a node never exposes internal forwarding unless explicitly configured.
+    /// node's `/internal/*` endpoints. Grants every capability (legacy: kept
+    /// valid while `internal_tokens` are rolled out). With it and
+    /// `internal_tokens` empty the endpoints are disabled entirely, so a node
+    /// never exposes internal forwarding unless explicitly configured.
     #[serde(default)]
     pub internal_token: String,
+    /// Optional per-capability tokens (`game_relay`, `account_push`,
+    /// `app_identity`, `master_read`, `master_notify`, `egress_admin`,
+    /// `metrics`; see `docs/internal-protocol.md`). Each grants only its
+    /// capability, in addition to `internal_token`.
+    #[serde(default)]
+    pub internal_tokens: sekai_internal::CapabilityTokens,
+    /// Optional second listener (`host:port`, e.g. a tailnet address) for
+    /// `/internal/*` and `/metrics`. When set they are served only there and
+    /// the public listener (`host`/`port`) answers 404 for them; empty (the
+    /// default) serves everything on the public listener.
+    #[serde(default)]
+    pub internal_listen: String,
+}
+
+impl BackendConfig {
+    /// The tokens this node accepts on `/internal/*` and `/metrics`.
+    pub fn internal_auth(&self) -> sekai_internal::InternalAuth {
+        sekai_internal::InternalAuth::new(&self.internal_token, &self.internal_tokens)
+    }
+
+    /// `internal_listen` when set (surrounding whitespace ignored).
+    pub fn internal_listen(&self) -> Option<&str> {
+        let listen = self.internal_listen.trim();
+        (!listen.is_empty()).then_some(listen)
+    }
+
+    /// The API's listen addresses: the public one (`host`:`port`) and the
+    /// internal one (`internal_listen`) when set. Errors when either is not
+    /// an `ip:port` (`internal_listen` takes no host name) or when the two
+    /// would claim the same port on the same address (equal, or one of them
+    /// a wildcard covering the other). The API checks this before it logs
+    /// anything in, so a bad value fails the start without a login round.
+    pub fn listen_addrs(&self) -> anyhow::Result<(SocketAddr, Option<SocketAddr>)> {
+        let public = format!("{}:{}", self.host, self.port);
+        let public: SocketAddr = public.parse().map_err(|e| {
+            anyhow::anyhow!("backend.host/port '{public}' is not an ip:port address: {e}")
+        })?;
+        let Some(listen) = self.internal_listen() else {
+            return Ok((public, None));
+        };
+        let internal: SocketAddr = listen.parse().map_err(|e| {
+            anyhow::anyhow!(
+                "backend.internal_listen '{listen}' is not an ip:port address \
+                 (e.g. \"0.0.0.0:9990\" or \"100.64.0.1:9990\"): {e}"
+            )
+        })?;
+        if addrs_overlap(public, internal) {
+            anyhow::bail!(
+                "backend.internal_listen {internal} overlaps the public listener {public} \
+                 (backend.host/port): use another port"
+            );
+        }
+        Ok((public, Some(internal)))
+    }
+
+    /// The startup warning of a binary that has no internal listener (the
+    /// master registry, the ingest) when `internal_listen` is set anyway:
+    /// the key applies to `haruki-sekai-api` only, so that binary keeps
+    /// serving `/internal/*` and `/metrics` on its own listener.
+    pub fn internal_listen_ignored(&self, binary: &str) -> Option<String> {
+        self.internal_listen().map(|listen| {
+            format!(
+                "backend.internal_listen ({listen}) is ignored by {binary}: it applies to \
+                 haruki-sekai-api only; {binary} serves /internal/* and /metrics on its own listener"
+            )
+        })
+    }
+}
+
+/// Whether two listeners would claim the same port on a common address: equal
+/// addresses, or a wildcard of the other's family (`::` covers IPv4 too on a
+/// dual-stack host). Port 0 (any free port) never collides.
+fn addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() || a.port() == 0 {
+        return false;
+    }
+    let covers = |wild: SocketAddr, other: SocketAddr| {
+        wild.ip().is_unspecified() && (wild.is_ipv6() || other.is_ipv4())
+    };
+    a.ip() == b.ip() || covers(a, b) || covers(b, a)
 }
 
 fn default_host() -> String {
@@ -142,7 +225,9 @@ pub struct GitConfig {
 pub struct UpstreamConfig {
     /// Base URL of the remote node, e.g. `http://<remote-node>:9999`.
     pub url: String,
-    /// Bearer token matching the remote node's `backend.internal_token`.
+    /// Bearer for the remote node's `/internal/sekai-api` and
+    /// `/internal/sekai-image`: its `backend.internal_tokens.game_relay`, or
+    /// its legacy `backend.internal_token`.
     #[serde(default)]
     pub token: String,
     #[serde(default = "default_upstream_priority")]
@@ -194,7 +279,13 @@ pub enum EgressFailback {
 pub struct MasterSyncPeer {
     /// Base URL of the peer node, e.g. `http://<peer-node>:9999`.
     pub url: String,
-    /// Bearer token matching the peer's `backend.internal_token`.
+    /// Bearer the receiver checks, which depends on what it is (see
+    /// `docs/internal-protocol.md`): a haruki-sekai-api node takes its
+    /// `backend.internal_tokens.<capability>` or its legacy
+    /// `backend.internal_token` (`master_notify` for `master_sync.notify` and
+    /// `registry.subscribers`, `app_identity` for `registry.account_nodes`);
+    /// a master_registry takes its `registry.token`; a master_ingest its
+    /// `ingest.webhook_token`.
     #[serde(default)]
     pub token: String,
 }
@@ -204,7 +295,9 @@ pub struct MasterSyncPeer {
 pub struct AccountSyncPeer {
     /// Base URL of the standby node, e.g. `http://<standby-node>:9999`.
     pub url: String,
-    /// Bearer token matching the standby's `backend.internal_token`.
+    /// Bearer for the standby's `/internal/accounts`: its
+    /// `backend.internal_tokens.account_push`, or its legacy
+    /// `backend.internal_token`.
     #[serde(default)]
     pub token: String,
     /// Optional display name for logs; defaults to the URL.
@@ -246,7 +339,9 @@ pub struct MasterRemoteSourceConfig {
     /// disables remote-source mode.
     #[serde(default)]
     pub url: String,
-    /// Bearer token matching the account node's `backend.internal_token`.
+    /// Bearer for the account node's `/internal/login-probe` and
+    /// `/internal/game-stream`: its `backend.internal_tokens.game_relay`, or
+    /// its legacy `backend.internal_token`.
     #[serde(default)]
     pub token: String,
 }
@@ -261,7 +356,9 @@ pub struct MasterSyncConfig {
     /// disables pulling on this node.
     #[serde(default)]
     pub source_url: String,
-    /// Bearer token matching the owner's `backend.internal_token`.
+    /// Bearer for the owner's `/internal/master/{server}/*`: its
+    /// `backend.internal_tokens.master_read`, or its legacy
+    /// `backend.internal_token`.
     #[serde(default)]
     pub source_token: String,
     /// Cron for fallback version polling against the owner (6-field). Empty
@@ -481,6 +578,19 @@ pub struct ServerConfig {
     /// any git worktree.
     #[serde(default)]
     pub prune_pending_path: String,
+}
+
+impl ServerConfig {
+    /// A standby region: its accounts are pushed here by the master
+    /// (`account_sync.receive`). It logs in only for its own router's local
+    /// fallback, never for a peer (`api::internal` refuses relays for it).
+    ///
+    /// A region on an external `account_provider` is never a standby: it
+    /// logs in with the provider's sessions like a master, pushes are
+    /// refused and `account_sync.receive` has no effect there.
+    pub fn is_standby(&self) -> bool {
+        self.account_sync.receive && matches!(self.account_provider, AccountProviderConfig::Local)
+    }
 }
 
 /// `pin_app_version_patch_to_zero` of `region` in `servers`; off when the
@@ -896,6 +1006,45 @@ impl Config {
         found
     }
 
+    /// Peer entries that send game calls to a node this node pushes the
+    /// same region's accounts to (`account_sync.peers`): a standby refuses
+    /// them (`api::internal`), so a master must never forward to its
+    /// standby. Each is worth a startup warning. URLs are compared without
+    /// a trailing `/` and case-insensitively.
+    pub fn forwarding_to_standby(&self) -> Vec<String> {
+        fn normalize(url: &str) -> String {
+            url.trim().trim_end_matches('/').to_ascii_lowercase()
+        }
+        let mut found = Vec::new();
+        let mut regions: Vec<_> = self.servers.iter().collect();
+        regions.sort_by_key(|(r, _)| **r);
+        for (region, server) in regions {
+            let standbys: Vec<String> = server
+                .account_sync
+                .peers
+                .iter()
+                .map(|peer| normalize(&peer.url))
+                .filter(|url| !url.is_empty())
+                .collect();
+            let is_standby = |url: &str| standbys.contains(&normalize(url));
+            let region = region.as_str();
+            for (position, upstream) in server.upstreams.iter().enumerate() {
+                if is_standby(&upstream.url) {
+                    let name = if upstream.name.is_empty() {
+                        format!("upstream{}", position + 1)
+                    } else {
+                        upstream.name.clone()
+                    };
+                    found.push(format!("servers.{region}.upstreams '{name}'"));
+                }
+            }
+            if is_standby(&server.master_remote_source.url) {
+                found.push(format!("servers.{region}.master_remote_source"));
+            }
+        }
+        found
+    }
+
     /// Load the file `CONFIG_PATH` names (default `haruki-sekai-configs.yaml`
     /// in the working directory; `sekai_http::bootstrap::load_config`).
     pub fn load() -> anyhow::Result<Self> {
@@ -1214,5 +1363,151 @@ ingest:
             let parsed: Wrapper = serde_yaml::from_str(yaml).unwrap();
             assert_eq!(parsed.format, expected);
         }
+    }
+
+    #[test]
+    fn internal_listen_is_optional() {
+        let config: Config = serde_yaml::from_str("backend: {}").unwrap();
+        assert_eq!(config.backend.internal_listen(), None);
+        let config: Config = serde_yaml::from_str("backend: {internal_listen: '  '}").unwrap();
+        assert_eq!(config.backend.internal_listen(), None, "blank is unset");
+        let config: Config =
+            serde_yaml::from_str("backend: {internal_listen: ' 100.64.0.1:9990 '}").unwrap();
+        assert_eq!(config.backend.internal_listen(), Some("100.64.0.1:9990"));
+    }
+
+    #[test]
+    fn listen_addrs_are_checked_before_startup() {
+        let backend = |yaml: &str| -> BackendConfig { serde_yaml::from_str(yaml).unwrap() };
+        let addr = |s: &str| -> SocketAddr { s.parse().unwrap() };
+
+        assert_eq!(
+            backend("{}").listen_addrs().unwrap(),
+            (addr("0.0.0.0:9999"), None),
+            "defaults, no internal listener"
+        );
+        assert_eq!(
+            backend("{host: 127.0.0.1, port: 8080, internal_listen: ' 100.64.0.1:9990 '}")
+                .listen_addrs()
+                .unwrap(),
+            (addr("127.0.0.1:8080"), Some(addr("100.64.0.1:9990")))
+        );
+        // Same port on another specific address, or another port on the
+        // same address, are separate listeners.
+        for ok in [
+            "{host: 127.0.0.1, internal_listen: '100.64.0.1:9999'}",
+            "{internal_listen: '0.0.0.0:9990'}",
+            "{host: 127.0.0.1, internal_listen: '[::1]:9999'}",
+            "{host: 127.0.0.1, port: 0, internal_listen: '127.0.0.1:0'}",
+        ] {
+            assert!(backend(ok).listen_addrs().is_ok(), "{ok}");
+        }
+
+        for (yaml, expected) in [
+            ("{internal_listen: '100.64.0.1'}", "not an ip:port"),
+            ("{internal_listen: 'tailnet:9990'}", "not an ip:port"),
+            ("{internal_listen: '100.64.0.1:99999'}", "not an ip:port"),
+            ("{host: 'not a host'}", "backend.host/port"),
+            ("{internal_listen: '0.0.0.0:9999'}", "overlaps"),
+            ("{internal_listen: '100.64.0.1:9999'}", "overlaps"),
+            (
+                "{host: 100.64.0.1, internal_listen: '0.0.0.0:9999'}",
+                "overlaps",
+            ),
+            (
+                "{host: '[::]', internal_listen: '100.64.0.1:9999'}",
+                "overlaps",
+            ),
+            ("{host: '::'}", "backend.host/port"),
+            (
+                "{host: 127.0.0.1, internal_listen: '127.0.0.1:9999'}",
+                "overlaps",
+            ),
+        ] {
+            let err = backend(yaml).listen_addrs().unwrap_err().to_string();
+            assert!(err.contains(expected), "{yaml}: {err}");
+        }
+    }
+
+    #[test]
+    fn internal_listen_is_reported_as_ignored_outside_the_api() {
+        let backend = |yaml: &str| -> BackendConfig { serde_yaml::from_str(yaml).unwrap() };
+        assert_eq!(
+            backend("{}").internal_listen_ignored("master_registry"),
+            None
+        );
+        let warning = backend("{internal_listen: '100.64.0.1:9990'}")
+            .internal_listen_ignored("master_registry")
+            .unwrap();
+        assert!(warning.contains("100.64.0.1:9990"), "{warning}");
+        assert!(warning.contains("haruki-sekai-api only"), "{warning}");
+    }
+
+    // A master whose router or remote-source producer points at the node it
+    // pushes the region's accounts to would only ever be refused there.
+    #[test]
+    fn flags_a_master_that_forwards_to_its_standby() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+backend: {}
+servers:
+  cn:
+    account_sync:
+      peers:
+        - url: "http://Standby:9999/"
+    upstreams:
+      - url: "http://other:9999"
+        name: other
+      - url: "http://standby:9999"
+    master_remote_source:
+      url: "http://standby:9999"
+  jp:
+    account_sync:
+      peers:
+        - url: "http://standby:9999"
+    upstreams:
+      - url: "http://master:9999"
+        name: master
+  kr:
+    account_sync:
+      receive: true
+    upstreams:
+      - url: "http://standby:9999"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.forwarding_to_standby(),
+            [
+                "servers.cn.upstreams 'upstream2'",
+                "servers.cn.master_remote_source",
+            ]
+        );
+        assert!(config.servers[&ServerRegion::Kr].is_standby());
+        assert!(!config.servers[&ServerRegion::Cn].is_standby());
+    }
+
+    // `account_sync.receive` has no effect on a region with an external
+    // account provider (it logs in like a master and refuses pushes), so
+    // such a region is not a standby and serves peers normally.
+    #[test]
+    fn external_provider_region_is_never_a_standby() {
+        let server: ServerConfig = serde_yaml::from_str(
+            r#"
+account_sync:
+  receive: true
+account_provider:
+  kind: external
+  base_url: "http://provider"
+  group: g
+  token_env: TOKEN
+  account_keys: [a]
+"#,
+        )
+        .unwrap();
+        assert!(server.account_sync.receive);
+        assert!(!server.is_standby());
+        let server: ServerConfig = serde_yaml::from_str("{account_sync: {receive: true}}").unwrap();
+        assert!(server.is_standby());
     }
 }

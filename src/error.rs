@@ -253,6 +253,15 @@ impl From<sekai_crypto::Error> for AppError {
     }
 }
 
+/// A peer's error envelope (`sekai_internal::RemoteError`): the error of
+/// the kind it names ([`AppError::from_kind`]), so the failure class survives
+/// the node-to-node hop.
+impl From<sekai_internal::RemoteError> for AppError {
+    fn from(e: sekai_internal::RemoteError) -> Self {
+        AppError::from_kind(&e.kind, e.status, e.message.unwrap_or_default())
+    }
+}
+
 impl From<std::io::Error> for AppError {
     fn from(e: std::io::Error) -> Self {
         AppError::IoError(e.to_string())

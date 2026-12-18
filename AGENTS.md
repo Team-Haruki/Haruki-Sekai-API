@@ -24,12 +24,15 @@ crates/
                              build_master_tar, BUNDLE_VERSION_ENTRY, MasterUpdatedNotice
     fs.rs                  – write_file_atomic, is_safe_path_component, FILE_STREAM_CHUNK
     tables.rs              – BUILTIN_PROTECTED_TABLES
+    secret.rs              – token_matches (constant-time bearer comparison)
     error.rs               – CoreError (maps onto AppError), ErrorKind (/internal kind strings)
   sekai-crypto/            – SekaiCryptor (AES-128-CBC + MessagePack), DecryptReader,
                              msgpack -> ordered JSON; its Error maps onto AppError
   sekai-http/              – Shared by every listening binary:
     server.rs              – HTTP/1 accept loop: TCP keepalive, header-read (idle)
-                             timeout, graceful shutdown; `shutdown_signal` (Ctrl-C or SIGTERM)
+                             timeout, graceful shutdown; `serve_all` (several listeners,
+                             one shutdown); `reserve` (bind now, listen after startup);
+                             `shutdown_signal` (Ctrl-C or SIGTERM)
     logging.rs             – Tracing setup, custom console formatter; events inside a span
                              inherit its region/user and fields
     telemetry.rs           – Prometheus recorder install, token-gated GET /metrics router
@@ -37,9 +40,21 @@ crates/
     coalescer.rs           – RequestCoalescer<V> (single-flight)
     swr.rs                 – Stale-while-revalidate cache entry format (`<ms>|<json>`)
     tests/                 – http_server.rs (idle close, long streamed responses, graceful
-                             shutdown), shutdown_signal.rs (SIGTERM, own process)
+                             shutdown, serve_all, reserve), shutdown_signal.rs (SIGTERM,
+                             own process)
+  sekai-internal/          – The node-to-node /internal protocol (docs/internal-protocol.md):
+    dto.rs                 – Every /internal body (requests, envelopes, typed results),
+                             decode_master_version (bare file or error envelope)
+    paths.rs               – Every /internal path; ENDPOINTS: method, route, Capability
+    auth.rs                – Capability, CapabilityTokens (backend.internal_tokens),
+                             InternalAuth (capability token + legacy internal_token),
+                             RequireCapability tower layer (runs before body extraction)
+    client.rs              – InternalClient: the only way a node calls a peer's /internal
+                             (bearer, x-haruki-internal-proto header, typed CallError)
+    tests/client.rs        – The client against a stand-in peer (sent bytes, every reply shape)
 src/
-  main.rs                  – App bootstrap (config, server, graceful shutdown)
+  main.rs                  – App bootstrap (config, public + optional internal listener,
+                             graceful shutdown)
   lib.rs                   – Public modules, AppState struct, RequestCoalescer alias
   config.rs                – YAML config structs with serde defaults
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
@@ -67,19 +82,24 @@ src/
                              targets (local client + remote Haruki nodes), circuit breakers,
                              per-target status for /health
   api/
-    routes.rs              – Axum router (health, image, protected API, internal routes)
+    routes.rs              – Axum routers: `create_router` (health, image, protected API, and
+                             internal routes + /metrics unless `backend.internal_listen`),
+                             `create_internal_router` (internal routes + /metrics only)
     apis.rs                – Handler functions (profile, system, ranking proxies)
     middleware.rs           – JWT auth middleware with Redis caching
     image.rs               – Image/blob proxies (MySekai, housing/profile-card
                              thumbnails, custom music score) via RegionRouter; the public
                              (no-auth) routes go through `RegionRouter::get_public_image`
-    internal.rs            – Node-to-node /internal/* API (sekai-api relay, login probe,
+    internal.rs            – Node-to-node /internal/* handlers (sekai-api relay, login probe,
                              game byte stream, master version/bundle, update webhook,
                              app-identity push, egress status/switch, account
-                             push); gated by backend.internal_token. The manifest and
-                             bundle helpers it serves live in `sekai_core::manifest`
+                             push) and the standby role guard; DTOs, paths and auth are
+                             `sekai_internal`'s, the token check is a route layer in
+                             routes.rs. The manifest and bundle helpers it serves live in
+                             `sekai_core::manifest`
     wire_tests.rs          – Golden tests of the /internal wire contract against
-                             src/testdata/wire/ (DTOs, envelopes, handler responses)
+                             src/testdata/wire/ (DTOs, envelopes, handler responses), plus
+                             capability tokens, auth-before-body and the protocol header
   client/
     sekai_client.rs        – Core game client (login, encrypted API calls, retry)
     egress.rs              – EgressPool: per-region egress routes, differential
@@ -153,6 +173,8 @@ tools/
 docs/
   nuverse-schema-guide.md  – Nuverse schema assets: layout, field naming, update workflow
   metrics.md               – Every Prometheus metric, its labels, access and suggested alerts
+  internal-protocol.md     – /internal conventions, endpoint→capability table, tokens and
+                             their rollout order, the /version shapes, adding an endpoint
   master-fixtures.md       – Private real-payload fixtures for the master byte-equality harness:
                              layout, case.json, how to capture a case
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
@@ -169,6 +191,8 @@ src/testdata/wire/         – Exact wire bytes of every /internal DTO and notic
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
 tests/module_boundaries.rs – Fails when src/registry or src/ingest imports crate::api or
                              crate::client
+tests/startup_listeners.rs – Runs the API binary with an unusable internal_listen: it must
+                             exit before any login (a counting fake game server sees nothing)
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
                              dump (see docs/mysekai-followups.md); tested by CI (Python tools)
 schema_info.json           – Authoritative DB schema used by ingest engine
@@ -181,9 +205,9 @@ haruki-sekai-configs.example.yaml – Configuration template
 The root package keeps its name, lib name and binary names; the crates hold code every role
 shares. Rules:
 
-- Dependencies point one way: the app depends on `sekai-core`, `sekai-crypto` and
-  `sekai-http`; those never depend on the app or on each other except through `sekai-core`.
-  Keep them free of the game client, the HTTP routes and the database layer
+- Dependencies point one way: the app depends on `sekai-core`, `sekai-crypto`, `sekai-http`
+  and `sekai-internal`; those never depend on the app or on each other except through
+  `sekai-core`. Keep them free of the game client, the HTTP routes and the database layer
 - `src/registry/` and `src/ingest/` take shared types from `sekai-core`, never from
   `crate::api` or `crate::client` (`tests/module_boundaries.rs` enforces it). Use
   `ServerRegion::ALL` wherever something must cover every region (registry GC, state import):
@@ -302,6 +326,17 @@ See `docs/failover.md` for the three roles and their config. Rules:
   missing directory or unusable files never clear a standby
 - The standby loads a pushed set before acknowledging it (`import_accounts` reloads); do
   not rely on the account watcher for that. Pushes use a client that refuses redirects
+- Role guard (`api::internal::standby_refusal`): for a region with `account_sync.receive`
+  the node refuses peers' `sekai-api`, `sekai-image`, `login-probe` and `game-stream`
+  with a `no_client` envelope (a target fault for every caller version, so a misrouted
+  peer moves on; nothing logs in). Pushes, app identity, master reads and
+  `GET`/`PUT /internal/egress` stay allowed (the switch is operator control, logs nothing
+  in, and the standby may need it while it serves through a primary IP ban).
+  `is_standby` is false on an external `account_provider` (receive has no effect there). The standby's own fallback is its router's
+  `TargetKind::Local`, which calls the client directly and never passes the guard; keep it
+  that way. Check new `/internal` endpoints that log in or touch sessions against it.
+  `Config::forwarding_to_standby` warns at startup when a master's `upstreams` or
+  `master_remote_source` points at its own `account_sync.peers`
 - A session records the egress epoch of its last login (`mark_logged_in(epoch)`);
   `needs_login_on` is true when that is not the current epoch, which covers a login that
   was still in flight when the region switched
@@ -310,9 +345,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
 ### Metrics (`telemetry.rs`, `docs/metrics.md`)
 - `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` (over
   `sekai_http::telemetry::install`) once at
-  startup and serve `GET /metrics`, gated like `/internal`: bearer `backend.internal_token`
-  (registry: else `registry.token`; ingest: else `ingest.webhook_token`), 404 when no token,
-  401 on a wrong one. Never add an unauthenticated metrics path
+  startup and serve `GET /metrics`, gated like `/internal`: bearer
+  `backend.internal_tokens.metrics` or `backend.internal_token` (registry/ingest with
+  neither: `registry.token` / `ingest.webhook_token`; `telemetry::metrics_tokens`), 404 when
+  no token, 401 on a wrong one. Never add an unauthenticated metrics path. On the API it moves
+  with `/internal/*` to `backend.internal_listen` when that is set
 - Emit through the helpers in `telemetry.rs` (names live in `telemetry::names`) and add every
   new metric to `docs/metrics.md`. Labels are bounded sets only: region, config names (route,
   target, ingest target; an unnamed upstream is `upstream<n>`, never its URL), error kinds,
@@ -324,8 +361,36 @@ See `docs/failover.md` for the three roles and their config. Rules:
   current-thread `#[tokio::test]`, not across `spawn_blocking`)
 
 ### Multi-Node Topology
-- `backend.internal_token` gates all `/internal/*` node-to-node endpoints
-  (Bearer auth; endpoints answer 404 when the token is unset) and `GET /metrics`
+- `/internal/*` is the protocol in `crates/sekai-internal` (`docs/internal-protocol.md`).
+  Every endpoint needs one capability (`paths::ENDPOINTS`: `game_relay`, `account_push`,
+  `app_identity`, `master_read`, `master_notify`, `egress_admin`, `metrics`). A node accepts
+  the capability's own token (`backend.internal_tokens.<capability>`, optional) and the legacy
+  `backend.internal_token`, which grants every capability; with neither the endpoints answer
+  an empty 404, a wrong bearer an empty 401. With `backend.internal_listen` set, `/internal/*`
+  and `/metrics` are served only on that second listener (`create_internal_router`, same
+  layers and checks) and the public one answers 404 for them; unset, one listener serves
+  everything (`docs/internal-protocol.md` has the per-node URL changes and the gap-free
+  rollout). `main` checks (`BackendConfig::listen_addrs`) and binds
+  (`sekai_http::server::reserve`, bound but not listening) both addresses before
+  `init_app_state`, so a bad address exits before any login; keep anything that can fail on
+  config alone ahead of the login round. The registry and ingest ignore `internal_listen`
+  with a warning (`internal_listen_ignored`). `api/routes.rs` builds the `/internal` routes
+  from `paths::ENDPOINTS` (handler per entry in `internal_handler`), one group per
+  capability behind its `RequireCapability` route layer: it runs before body extraction, and
+  handlers never check tokens themselves. Comparisons are constant time
+- Every node-to-node call goes through `sekai_internal::InternalClient` (never a hand-built
+  URL): it sets the bearer (none for an empty token) and `x-haruki-internal-proto: 1`;
+  receivers accept requests without that header. Callers map its `CallError` onto the
+  `AppError` and wording they used before (`Remote` → the peer's kind via
+  `From<RemoteError>`). A peer entry's `token` is the token of the one capability that entry
+  is used for (no client-side fallback to the legacy token). Capabilities apply only to API
+  nodes: a `master_sync.notify` / `registry.subscribers` entry pointing at a registry
+  carries `registry.token`, at an ingest `ingest.webhook_token`. `InternalClient`'s `Debug`
+  never prints the token
+- `GET /internal/master/{server}/version` answers the bare version file on success (bytes
+  unchanged) and the error envelope on failure; read it with `decode_master_version`. Byte
+  endpoints (image, game stream, bundle) answer an envelope as `application/json`, which
+  the client turns into an error, never into bytes (a bundle envelope is never unpacked)
 - Game API failover: per-region `upstreams` list of remote Haruki nodes; a
   region with upstreams but `enabled: false` (no local accounts) is served
   remote-only
@@ -519,7 +584,7 @@ See `docs/failover.md` for the three roles and their config. Rules:
   connection, `db::STATEMENT_CACHE_CAPACITY`; never 0, which leaks named statements). sqlx's
   default of 100 grew an ingest backend to 520 MB. `db::tests` checks each pool `db` opens
   (PostgreSQL-gated)
-- Serve through `sekai_http::server::serve`, never `axum::serve`: it enables TCP keepalive on accepted
+- Serve through `sekai_http::server::serve` (`serve_all` for several listeners), never `axum::serve`: it enables TCP keepalive on accepted
   sockets and an HTTP/1 header-read timeout (also the idle timeout between requests), so
   half-open connections cannot pile up until the process runs out of file descriptors.
   Never add a total-request timeout: the registry and the API stream long responses.
@@ -572,7 +637,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `--ignored --test-threads=1 ingest::tests postgres`
 - A PostgreSQL test outside `src/ingest/tests.rs` must have `postgres` in its name, or CI's
   filter never runs it
-- `src/testdata/wire/` is the node-to-node protocol: a failing `api::wire_tests` or
+- `src/testdata/wire/` is the node-to-node protocol (DTOs in `crates/sekai-internal`, re-exported
+  at their old `crate::upstream` / `crate::api::internal` paths): a failing `api::wire_tests` or
   `upstream::tests::app_error_kinds_match_the_wire_table` means a wire change. Make it additive
   (new optional fields) and update the fixture on purpose; never edit a fixture to make an
   unintended change pass

@@ -1,22 +1,27 @@
 //! Node-to-node internal API: lets a peer Haruki Sekai API node execute a game
 //! API call on this node's local accounts.
 //!
-//! Trust model: the caller is another Haruki node holding this node's
-//! `backend.internal_token`, reached over a private network (VPN/overlay).
-//! With the token unset the endpoint is disabled and answers 404, so a node
-//! never exposes forwarding by default. Requests execute on the local
+//! Trust model: the caller is another Haruki node holding a token for the
+//! endpoint's capability (`backend.internal_tokens.<capability>`, or the
+//! legacy all-capability `backend.internal_token`), reached over a private
+//! network (VPN/overlay). The check is a layer on the routes
+//! (`sekai_internal::RequireCapability`, see `api::routes`), so it runs
+//! before a handler parses the body; a capability with no token is disabled
+//! and answers 404, so a node never exposes forwarding by default. The DTOs
+//! and paths are `sekai_internal`'s. Requests execute on the local
 //! [`SekaiClient`] only — never through this node's own upstream router — so
-//! forwarding cannot loop between nodes.
+//! forwarding cannot loop between nodes. A standby region
+//! (`account_sync.receive`) refuses the endpoints that would log in for a
+//! peer (`standby_refusal`).
 
 use std::sync::Arc;
 
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 use crate::client::SekaiClient;
@@ -27,10 +32,38 @@ use crate::upstream::{
     InternalApiResponse, InternalImageRequest, LoginProbeRequest, LoginProbeResponse,
 };
 use crate::AppState;
+use sekai_internal::{paths, AccountPushResult, AppIdentityResult};
 
 use crate::updater::master::{
     MASTER_HEADER_TIMEOUT_SECS, MASTER_STALL_TIMEOUT_SECS, MASTER_TOTAL_TIMEOUT_SECS,
 };
+
+/// One startup line naming which `/internal` capabilities are enabled and
+/// by which token (never the tokens themselves).
+pub fn auth_summary(backend: &crate::config::BackendConfig) -> String {
+    use sekai_internal::Capability;
+    let auth = backend.internal_auth();
+    if Capability::ALL.into_iter().all(|c| !auth.enabled(c)) {
+        return "Internal API disabled (no backend.internal_token / internal_tokens)".to_string();
+    }
+    let own = backend.internal_tokens.configured();
+    let parts: Vec<String> = Capability::ALL
+        .into_iter()
+        .map(|c| {
+            let how = if own.contains(&c) && auth.has_legacy() {
+                "own+legacy"
+            } else if own.contains(&c) {
+                "own"
+            } else if auth.has_legacy() {
+                "legacy"
+            } else {
+                "off"
+            };
+            format!("{}={}", c.as_str(), how)
+        })
+        .collect();
+    format!("Internal API capabilities: {}", parts.join(" "))
+}
 
 fn envelope_response(envelope: &InternalApiResponse) -> Response {
     // serde_json (preserve_order) keeps game response key order intact;
@@ -51,47 +84,72 @@ fn error_envelope(e: &AppError) -> InternalApiResponse {
         AppError::InvalidHttpStatus(status) => Some(*status),
         _ => None,
     };
-    InternalApiResponse {
-        ok: false,
-        status,
-        data: None,
-        kind: Some(e.kind().to_string()),
-        message: Some(e.to_string()),
-    }
+    InternalApiResponse::error(e.kind(), status, e.to_string())
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+/// Why this node refuses `path` for `region`, when the region is a standby
+/// here (`account_sync.receive`); `None` otherwise.
+///
+/// A standby holds the master's accounts logged out: its sessions log in
+/// only when its own router falls back to the local client (that path calls
+/// the client directly and never comes through here). A peer that asks it to
+/// run a game call, a login probe or a byte stream would make it log in
+/// beside the master, and the two would displace each other's sessions. The
+/// refusal is answered as `no_client`, the answer of a node that does not
+/// serve the region at all: every caller, of any version, treats it as a
+/// target fault and moves on to its next target, and nothing here logs in.
+/// Account pushes, app identity, master reads and the egress report and
+/// switch stay allowed: `PUT /internal/egress` is the operator's control
+/// (`egress_admin`), it logs nothing in, and a standby serving through a
+/// primary IP ban may need its route moved without a restart.
+fn standby_refusal(
+    state: &AppState,
+    region: ServerRegion,
+    endpoint: &'static str,
+    path: &str,
+) -> Option<String> {
+    let standby = state
+        .config
+        .servers
+        .get(&region)
+        .is_some_and(|server| server.is_standby());
+    if !standby {
+        return None;
+    }
+    crate::telemetry::internal_standby_refusal(region, endpoint);
+    tracing::warn!(
+        "{} Refused {} from a peer: the region is a standby on this node (account_sync.receive)",
+        region.as_str().to_uppercase(),
+        path
+    );
+    Some(format!(
+        "{} is a standby region on this node (account_sync.receive): it does not serve {} \
+         for peers; call the region's master",
+        region.as_str(),
+        path
+    ))
 }
 
-/// Gate an internal endpoint on `backend.internal_token`. Returns the error
-/// response to send when the caller is not an authorized peer node, None when
-/// the call is authorized.
-fn check_internal_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    let expected = &state.config.backend.internal_token;
-    if expected.is_empty() {
-        // Endpoints disabled: indistinguishable from an unknown route.
-        return Some(StatusCode::NOT_FOUND.into_response());
-    }
-    if bearer_token(headers) != Some(expected.as_str()) {
-        return Some(StatusCode::UNAUTHORIZED.into_response());
-    }
-    None
+/// [`standby_refusal`] as the error envelope the endpoint answers.
+fn standby_envelope(
+    state: &AppState,
+    region: ServerRegion,
+    endpoint: &'static str,
+    path: &str,
+) -> Option<Response> {
+    standby_refusal(state, region, endpoint, path).map(|message| {
+        envelope_response(&InternalApiResponse::error(
+            AppError::NoClientAvailable.kind(),
+            None,
+            message,
+        ))
+    })
 }
 
 pub async fn post_sekai_api(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<InternalApiRequest>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
-
     let region: ServerRegion = match req.server.parse() {
         Ok(r) => r,
         Err(_) => {
@@ -100,6 +158,9 @@ pub async fn post_sekai_api(
             )));
         }
     };
+    if let Some(refused) = standby_envelope(&state, region, "sekai_api", paths::SEKAI_API) {
+        return refused;
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -118,28 +179,12 @@ pub async fn post_sekai_api(
     };
 
     match result {
-        Ok((data, status)) => envelope_response(&InternalApiResponse {
-            ok: true,
-            status: Some(status),
-            data: Some(data),
-            kind: None,
-            message: None,
-        }),
+        Ok((data, status)) => envelope_response(&InternalApiResponse::data(Some(status), data)),
         Err(e) => envelope_response(&error_envelope(&e)),
     }
 }
 
-/// Body of `PUT /internal/egress`. `egress` names the route to make active;
-/// `hold` (optional) turns automatic failback off (`true`) or back on
-/// (`false`). Either may be sent alone.
-#[derive(Debug, Deserialize)]
-pub struct EgressSwitchRequest {
-    pub server: String,
-    #[serde(default)]
-    pub egress: Option<String>,
-    #[serde(default)]
-    pub hold: Option<bool>,
-}
+pub use sekai_internal::EgressSwitchRequest;
 
 fn egress_report(client: &SekaiClient) -> JsonValue {
     let mut report = serde_json::to_value(client.egress.status()).unwrap_or(JsonValue::Null);
@@ -150,21 +195,12 @@ fn egress_report(client: &SekaiClient) -> JsonValue {
 }
 
 fn data_envelope(data: JsonValue) -> Response {
-    envelope_response(&InternalApiResponse {
-        ok: true,
-        status: Some(200),
-        data: Some(data),
-        kind: None,
-        message: None,
-    })
+    envelope_response(&InternalApiResponse::data(Some(200), data))
 }
 
 /// GET /internal/egress — every local region's egress state: active route,
 /// configured routes, login gate, last error, switch history, session count.
-pub async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
+pub async fn get_egress(State(state): State<Arc<AppState>>) -> Response {
     let regions: serde_json::Map<String, JsonValue> = state
         .clients
         .iter()
@@ -178,12 +214,8 @@ pub async fn get_egress(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 /// through the new route before their next call.
 pub async fn put_egress(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<EgressSwitchRequest>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let region: ServerRegion = match req.server.parse() {
         Ok(r) => r,
         Err(_) => {
@@ -217,12 +249,8 @@ pub async fn put_egress(
 /// and is loaded (logged out) before the push is acknowledged.
 pub async fn post_accounts(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<AccountPushRequest>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let region: ServerRegion = match req.server.parse() {
         Ok(r) => r,
         Err(_) => {
@@ -235,10 +263,13 @@ pub async fn post_accounts(
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
     match client.import_accounts(&req.accounts, req.clear).await {
-        Ok(changed) => data_envelope(serde_json::json!({
-            "changed": changed,
-            "count": req.accounts.len(),
-        })),
+        Ok(changed) => data_envelope(
+            serde_json::to_value(AccountPushResult {
+                changed,
+                count: req.accounts.len(),
+            })
+            .unwrap_or(JsonValue::Null),
+        ),
         Err(e) => envelope_response(&error_envelope(&e)),
     }
 }
@@ -249,12 +280,8 @@ pub async fn post_accounts(
 /// and credentials never leave this node.
 pub async fn post_login_probe(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<LoginProbeRequest>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let region: ServerRegion = match req.server.parse() {
         Ok(r) => r,
         Err(_) => {
@@ -263,6 +290,12 @@ pub async fn post_login_probe(
             )));
         }
     };
+    if let Some(message) = standby_refusal(&state, region, "login_probe", paths::LOGIN_PROBE) {
+        return probe_response(&LoginProbeResponse::error(
+            AppError::NoClientAvailable.kind(),
+            message,
+        ));
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -308,20 +341,13 @@ pub async fn post_login_probe(
                 app_hash: app.app_hash,
             }
         }
-        Err(e) => LoginProbeResponse {
-            ok: false,
-            kind: Some(e.kind().to_string()),
-            message: Some(e.to_string()),
-            data_version: String::new(),
-            asset_version: String::new(),
-            asset_hash: String::new(),
-            cdn_version: 0,
-            suite_master_split_path: Vec::new(),
-            app_version: String::new(),
-            app_hash: String::new(),
-        },
+        Err(e) => LoginProbeResponse::error(e.kind(), e.to_string()),
     };
-    match serde_json::to_string(&probe) {
+    probe_response(&probe)
+}
+
+fn probe_response(probe: &LoginProbeResponse) -> Response {
+    match serde_json::to_string(probe) {
         Ok(json) => (StatusCode::OK, [("content-type", "application/json")], json).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -342,12 +368,8 @@ pub async fn post_login_probe(
 /// `master_sync.notify` peers so they follow it without a master update.
 pub async fn post_app_identity(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<AppIdentityRequest>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let (region, config) = match region_config(&state, &req.server) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -426,17 +448,15 @@ pub async fn post_app_identity(
             });
         }
     }
-    envelope_response(&InternalApiResponse {
-        ok: true,
-        status: None,
-        data: Some(serde_json::json!({
-            "changed": changed,
-            "appVersion": current.app_version,
-            "appHash": current.app_hash,
-        })),
-        kind: None,
-        message: None,
-    })
+    let result = AppIdentityResult {
+        changed,
+        app_version: current.app_version,
+        app_hash: current.app_hash,
+    };
+    envelope_response(&InternalApiResponse::data(
+        None,
+        serde_json::to_value(result).unwrap_or(JsonValue::Null),
+    ))
 }
 
 /// POST /internal/game-stream — execute an authenticated game GET with this
@@ -447,12 +467,8 @@ pub async fn post_app_identity(
 /// status = node fault" convention.
 pub async fn post_game_stream(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<GameStreamRequest>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let region: ServerRegion = match req.server.parse() {
         Ok(r) => r,
         Err(_) => {
@@ -461,6 +477,9 @@ pub async fn post_game_stream(
             )));
         }
     };
+    if let Some(refused) = standby_envelope(&state, region, "game_stream", paths::GAME_STREAM) {
+        return refused;
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -486,7 +505,7 @@ pub async fn post_game_stream(
                 StatusCode::OK,
                 [
                     ("content-type", "application/octet-stream".to_string()),
-                    ("x-haruki-game-status", game_status.to_string()),
+                    (sekai_internal::GAME_STATUS_HEADER, game_status.to_string()),
                 ],
                 axum::body::Body::from_stream(stream),
             )
@@ -502,12 +521,8 @@ pub async fn post_game_stream(
 /// the "non-200 transport status = node fault" failover convention intact.
 pub async fn post_sekai_image(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<InternalImageRequest>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let region: ServerRegion = match req.server.parse() {
         Ok(r) => r,
         Err(_) => {
@@ -516,6 +531,9 @@ pub async fn post_sekai_image(
             )));
         }
     };
+    if let Some(refused) = standby_envelope(&state, region, "sekai_image", paths::SEKAI_IMAGE) {
+        return refused;
+    }
     let Some(client) = state.clients.get(&region) else {
         return envelope_response(&error_envelope(&AppError::NoClientAvailable));
     };
@@ -554,12 +572,8 @@ fn region_config<'a>(
 /// cheap peer polling.
 pub async fn get_master_version(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::extract::Path(server): axum::extract::Path<String>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let (_region, config) = match region_config(&state, &server) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -619,12 +633,8 @@ pub fn build_master_manifest(
 /// or fetch only what changed.
 pub async fn get_master_manifest(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::extract::Path(server): axum::extract::Path<String>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let (region, config) = match region_config(&state, &server) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -661,12 +671,8 @@ pub async fn get_master_manifest(
 /// compression is left to the CompressionLayer / Accept-Encoding negotiation.
 pub async fn get_master_bundle(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::extract::Path(server): axum::extract::Path<String>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let (region, config) = match region_config(&state, &server) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -741,12 +747,8 @@ pub fn build_master_tar(
 /// background; the fallback poll covers any failure of the spawned sync.
 pub async fn post_master_updated(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(notice): Json<MasterUpdatedNotice>,
 ) -> Response {
-    if let Some(resp) = check_internal_auth(&state, &headers) {
-        return resp;
-    }
     let region: ServerRegion = match notice.server.parse() {
         Ok(r) => r,
         Err(_) => {
@@ -775,13 +777,7 @@ pub async fn post_master_updated(
             );
         }
     });
-    envelope_response(&InternalApiResponse {
-        ok: true,
-        status: None,
-        data: None,
-        kind: None,
-        message: Some("sync triggered".to_string()),
-    })
+    envelope_response(&InternalApiResponse::message("sync triggered"))
 }
 
 #[cfg(test)]
@@ -791,7 +787,7 @@ mod tests {
 
     use axum::body::to_bytes;
     use axum::extract::{Path, State};
-    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::http::StatusCode;
     use axum::Json;
     use axum::{http::Uri, Router};
 
@@ -808,12 +804,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("haruki_internal_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         path
-    }
-
-    fn auth_headers() -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
-        headers
     }
 
     async fn state(root: &std::path::Path, include_client: bool) -> Arc<AppState> {
@@ -869,9 +859,12 @@ mod tests {
     struct GameReply {
         login: Vec<u8>,
         game: Vec<u8>,
+        /// Every request the game server received (logins included).
+        hits: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     async fn game_handler(State(reply): State<GameReply>, uri: Uri) -> Response {
+        reply.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if uri.path().contains("/auth") {
             return (
                 StatusCode::OK,
@@ -899,8 +892,25 @@ mod tests {
     async fn initialized_state(
         root: &std::path::Path,
     ) -> (Arc<AppState>, tokio::task::JoinHandle<()>) {
+        let (state, server, _) = initialized_state_with(root, false).await;
+        (state, server)
+    }
+
+    /// A node serving JP from a local game stand-in; `standby` makes JP a
+    /// standby region (`account_sync.receive`) that holds no account until
+    /// one is pushed. Also returns the stand-in's request counter.
+    async fn initialized_state_with(
+        root: &std::path::Path,
+        standby: bool,
+    ) -> (
+        Arc<AppState>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
         let app = Router::new().fallback(game_handler).with_state(GameReply {
+            hits: hits.clone(),
             login: cryptor
                 .pack(&serde_json::json!({
                     "sessionToken": "token",
@@ -918,6 +928,7 @@ mod tests {
         let mut app_state = (*state(root, false).await).clone();
         let server_config = app_state.config.servers.get_mut(&ServerRegion::Jp).unwrap();
         server_config.api_url = format!("http://{address}");
+        server_config.account_sync.receive = standby;
         std::fs::write(
             &server_config.version_path,
             r#"{"appVersion":"1","appHash":"h","dataVersion":"d","assetVersion":"a"}"#,
@@ -942,31 +953,33 @@ mod tests {
         );
         client.init().await.unwrap();
         app_state.clients.insert(ServerRegion::Jp, client);
-        (Arc::new(app_state), server)
+        (Arc::new(app_state), server, hits)
     }
 
-    #[tokio::test]
-    async fn authenticates_internal_endpoints_and_builds_error_envelopes() {
-        let root = temp_dir();
-        let state = state(&root, false).await;
-        assert_eq!(bearer_token(&auth_headers()), Some("secret"));
-        assert!(check_internal_auth(&state, &auth_headers()).is_none());
+    #[test]
+    fn auth_summary_names_capabilities_never_tokens() {
+        let backend =
+            |yaml: &str| -> crate::config::BackendConfig { serde_yaml::from_str(yaml).unwrap() };
         assert_eq!(
-            check_internal_auth(&state, &HeaderMap::new())
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
+            auth_summary(&backend("{}")),
+            "Internal API disabled (no backend.internal_token / internal_tokens)"
         );
-
-        let mut disabled = (*state).clone();
-        disabled.config.backend.internal_token.clear();
+        let line = auth_summary(&backend(
+            "internal_token: legacy-secret\ninternal_tokens: {metrics: scrape-secret}",
+        ));
         assert_eq!(
-            check_internal_auth(&disabled, &HeaderMap::new())
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
+            line,
+            "Internal API capabilities: game_relay=legacy account_push=legacy \
+             app_identity=legacy master_read=legacy master_notify=legacy \
+             egress_admin=legacy metrics=own+legacy"
         );
+        let line = auth_summary(&backend("internal_tokens: {game_relay: r}"));
+        assert!(line.contains("game_relay=own account_push=off"), "{line}");
+        assert!(!line.contains("secret"));
+    }
 
+    #[test]
+    fn builds_error_envelopes() {
         for error in [
             AppError::Unknown {
                 status: 404,
@@ -980,7 +993,6 @@ mod tests {
             let response = envelope_response(&envelope);
             assert_eq!(response.status(), StatusCode::OK);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -994,10 +1006,7 @@ mod tests {
             params: None,
             body: None,
         };
-        let body = json_body(
-            post_sekai_api(State(missing.clone()), auth_headers(), Json(invalid_req)).await,
-        )
-        .await;
+        let body = json_body(post_sekai_api(State(missing.clone()), Json(invalid_req)).await).await;
         assert_eq!(body["kind"], "invalid_server_region");
 
         let req = InternalApiRequest {
@@ -1007,9 +1016,7 @@ mod tests {
             params: None,
             body: None,
         };
-        let body =
-            json_body(post_sekai_api(State(missing.clone()), auth_headers(), Json(req)).await)
-                .await;
+        let body = json_body(post_sekai_api(State(missing.clone()), Json(req)).await).await;
         assert_eq!(body["kind"], "no_client");
 
         let with_client = state(&root, true).await;
@@ -1020,20 +1027,12 @@ mod tests {
             params: None,
             body: None,
         };
-        let body = json_body(
-            post_sekai_api(
-                State(with_client.clone()),
-                auth_headers(),
-                Json(unsupported),
-            )
-            .await,
-        )
-        .await;
+        let body =
+            json_body(post_sekai_api(State(with_client.clone()), Json(unsupported)).await).await;
         assert_eq!(body["kind"], "parse");
 
         let probe = post_login_probe(
             State(with_client.clone()),
-            auth_headers(),
             Json(LoginProbeRequest {
                 server: "jp".to_string(),
             }),
@@ -1042,7 +1041,6 @@ mod tests {
         assert_eq!(json_body(probe).await["kind"], "no_account");
         let invalid_probe = post_login_probe(
             State(with_client.clone()),
-            auth_headers(),
             Json(LoginProbeRequest {
                 server: "bad".to_string(),
             }),
@@ -1055,7 +1053,6 @@ mod tests {
 
         let stream = post_game_stream(
             State(with_client.clone()),
-            auth_headers(),
             Json(GameStreamRequest {
                 server: "jp".to_string(),
                 path: "/x".to_string(),
@@ -1065,7 +1062,6 @@ mod tests {
         assert_eq!(json_body(stream).await["kind"], "no_client");
         let image = post_sekai_image(
             State(with_client),
-            auth_headers(),
             Json(InternalImageRequest {
                 server: "jp".to_string(),
                 kind: ImageKind::CpMysekai,
@@ -1088,7 +1084,6 @@ mod tests {
         ] {
             let response = post_sekai_api(
                 State(state.clone()),
-                auth_headers(),
                 Json(InternalApiRequest {
                     server: "jp".to_string(),
                     method,
@@ -1105,7 +1100,6 @@ mod tests {
 
         let probe = post_login_probe(
             State(state.clone()),
-            auth_headers(),
             Json(LoginProbeRequest {
                 server: "jp".to_string(),
             }),
@@ -1117,7 +1111,6 @@ mod tests {
 
         let stream = post_game_stream(
             State(state.clone()),
-            auth_headers(),
             Json(GameStreamRequest {
                 server: "jp".to_string(),
                 path: "/stream".to_string(),
@@ -1133,7 +1126,6 @@ mod tests {
 
         let image = post_sekai_image(
             State(state),
-            auth_headers(),
             Json(InternalImageRequest {
                 server: "jp".to_string(),
                 kind: ImageKind::CpMusicScore,
@@ -1152,35 +1144,194 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    async fn call(app: &Router, method: &str, path: &str, body: serde_json::Value) -> Response {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    // A standby holds the master's accounts logged out. A peer must not make
+    // it log in or act for it (relay, probe, byte stream):
+    // those are refused as `no_client`, which a caller's router takes as a
+    // target fault and moves past. Pushes, app identity and the egress report
+    // and switch still work, and the standby's own router still falls back to
+    // its local client when the master does not answer.
+    #[tokio::test]
+    async fn standby_refuses_peer_game_calls_but_keeps_its_own_fallback() {
+        use crate::telemetry::{names, testing};
+        use std::sync::atomic::Ordering;
+        let capture = testing::capture();
+        let root = temp_dir();
+        let (state, server, hits) = initialized_state_with(&root, true).await;
+        let app = crate::api::create_router(state.clone());
+        let client = state.clients[&ServerRegion::Jp].clone();
+        assert_eq!(client.session_count(), 0, "nothing pushed yet");
+
+        let pushed = call(
+            &app,
+            "POST",
+            paths::ACCOUNTS,
+            serde_json::json!({"server": "jp", "accounts": [
+                {"userId": "1", "deviceId": "device", "credential": "credential"}
+            ], "clear": false}),
+        )
+        .await;
+        let body = json_body(pushed).await;
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["data"]["changed"], true);
+        assert_eq!(client.session_count(), 1);
+
+        let identity = call(
+            &app,
+            "POST",
+            paths::APP_IDENTITY,
+            serde_json::json!({"server": "jp", "appVersion": "2", "appHash": "h2"}),
+        )
+        .await;
+        let body = json_body(identity).await;
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["data"]["appVersion"], "2");
+
+        let refused = [
+            (
+                "POST",
+                paths::SEKAI_API,
+                serde_json::json!({"server": "jp", "method": "GET", "path": "/test"}),
+            ),
+            (
+                "POST",
+                paths::SEKAI_IMAGE,
+                serde_json::json!({"server": "jp", "kind": "cp_music_score",
+                    "param1": "a", "param2": "b"}),
+            ),
+            (
+                "POST",
+                paths::LOGIN_PROBE,
+                serde_json::json!({"server": "jp"}),
+            ),
+            (
+                "POST",
+                paths::GAME_STREAM,
+                serde_json::json!({"server": "jp", "path": "/stream"}),
+            ),
+        ];
+        for (method, path, body) in refused {
+            let response = call(&app, method, path, body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let body = json_body(response).await;
+            assert_eq!(body["ok"], false, "{method} {path}");
+            assert_eq!(body["kind"], "no_client", "{method} {path}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("standby"), "{message}");
+        }
+        // The egress switch is the operator's control and logs nothing in:
+        // it stays available, so a standby serving through a primary IP ban
+        // can have its route held or moved without a restart.
+        let switched = json_body(
+            call(
+                &app,
+                "PUT",
+                paths::EGRESS,
+                serde_json::json!({"server": "jp", "hold": true}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(switched["ok"], true, "{switched}");
+        assert!(client.egress.status().hold, "the switch was applied");
+        let report =
+            json_body(call(&app, "GET", paths::EGRESS, serde_json::Value::Null).await).await;
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["data"]["jp"]["sessions"], 1);
+        assert_eq!(
+            capture.counter(
+                names::INTERNAL_STANDBY_REFUSALS,
+                &[("region", "jp"), ("endpoint", "sekai_api")]
+            ),
+            1
+        );
+        assert_eq!(
+            capture.counter(names::INTERNAL_STANDBY_REFUSALS, &[("region", "jp")]),
+            4
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reached the game");
+
+        // A caller that (wrongly) routes to the standby fails over past it.
+        let standby_url = crate::test_support::serve(app.clone()).await;
+        let (other_url, other_hits) =
+            crate::test_support::fake_peer(serde_json::json!({"from": "other"})).await;
+        let upstream = |url: &str, name: &str, priority| crate::config::UpstreamConfig {
+            url: url.to_string(),
+            token: "secret".to_string(),
+            priority,
+            name: name.to_string(),
+        };
+        let caller = crate::upstream::RegionRouter::new(
+            ServerRegion::Jp,
+            None,
+            &[
+                upstream(&standby_url, "standby", 0),
+                upstream(&other_url, "other", 1),
+            ],
+            crate::upstream::build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        let (data, _) = caller.get_game_api("/test", None).await.unwrap();
+        assert_eq!(data["from"], "other");
+        assert_eq!(other_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(caller.status()[0].consecutive_failures, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "the standby did not log in");
+
+        // The standby's own router: the master does not answer, so the call
+        // falls back to the local client, which logs in on first use.
+        let dead_master = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let own = crate::upstream::RegionRouter::new(
+            ServerRegion::Jp,
+            Some((client.clone(), 10)),
+            &[upstream(&dead_master, "master", 0)],
+            crate::upstream::build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        let (data, _) = own.get_game_api("/test", None).await.unwrap();
+        assert_eq!(data["ok"], true);
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "a login and the call itself, on the standby's own fallback"
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn serves_version_and_reports_version_failures() {
         let root = temp_dir();
         let state = state(&root, false).await;
-        let response = get_master_version(
-            State(state.clone()),
-            auth_headers(),
-            Path("bad".to_string()),
-        )
-        .await;
+        let response = get_master_version(State(state.clone()), Path("bad".to_string())).await;
         assert_eq!(json_body(response).await["kind"], "invalid_server_region");
-        let response =
-            get_master_version(State(state.clone()), auth_headers(), Path("tw".to_string())).await;
+        let response = get_master_version(State(state.clone()), Path("tw".to_string())).await;
         assert_eq!(json_body(response).await["kind"], "not_found");
 
-        let response =
-            get_master_version(State(state.clone()), auth_headers(), Path("jp".to_string())).await;
+        let response = get_master_version(State(state.clone()), Path("jp".to_string())).await;
         assert_eq!(json_body(response).await["kind"], "io");
         std::fs::write(root.join("version.json"), "invalid").unwrap();
-        let response =
-            get_master_version(State(state.clone()), auth_headers(), Path("jp".to_string())).await;
+        let response = get_master_version(State(state.clone()), Path("jp".to_string())).await;
         assert_eq!(json_body(response).await["kind"], "parse");
         std::fs::write(
             root.join("version.json"),
             r#"{"appVersion":"1","appHash":"h","dataVersion":"d","assetVersion":"a"}"#,
         )
         .unwrap();
-        let response =
-            get_master_version(State(state), auth_headers(), Path("jp".to_string())).await;
+        let response = get_master_version(State(state), Path("jp".to_string())).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_body(response).await["appVersion"], "1");
         std::fs::remove_dir_all(root).unwrap();
@@ -1233,10 +1384,7 @@ mod tests {
             coalescer: Arc::new(RequestCoalescer::default()),
         });
 
-        let unauthorized = get_egress(State(state.clone()), HeaderMap::new()).await;
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-
-        let body = json_body(get_egress(State(state.clone()), auth_headers()).await).await;
+        let body = json_body(get_egress(State(state.clone())).await).await;
         let cn = &body["data"]["cn"];
         assert_eq!(cn["active"], "direct");
         assert_eq!(cn["primary"], true);
@@ -1246,7 +1394,6 @@ mod tests {
         let put = |server: &str, egress: Option<&str>, hold: Option<bool>| {
             put_egress(
                 State(state.clone()),
-                auth_headers(),
                 Json(EgressSwitchRequest {
                     server: server.to_string(),
                     egress: egress.map(str::to_string),
@@ -1293,7 +1440,6 @@ mod tests {
         let call = |server: &str, version: &str, hash: &str| {
             post_app_identity(
                 State(state.clone()),
-                auth_headers(),
                 Json(AppIdentityRequest {
                     server: server.to_string(),
                     app_version: version.to_string(),
@@ -1341,17 +1487,6 @@ mod tests {
         std::fs::remove_file(root.join("version.json")).unwrap();
         assert_eq!(json_body(call("jp", "9", "h").await).await["kind"], "io");
         assert!(!root.join("version.json").exists());
-        let unauthorized = post_app_identity(
-            State(state.clone()),
-            HeaderMap::new(),
-            Json(AppIdentityRequest {
-                server: "jp".to_string(),
-                app_version: "3".to_string(),
-                app_hash: "h".to_string(),
-            }),
-        )
-        .await;
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1364,8 +1499,7 @@ mod tests {
         std::fs::write(root.join("master/cards.json"), "[1]").unwrap();
         std::fs::write(root.join("master/.tmp.json"), "[]").unwrap();
         std::fs::write(root.join("master/note.txt"), "x").unwrap();
-        let response =
-            get_master_manifest(State(state.clone()), auth_headers(), Path("jp".to_string())).await;
+        let response = get_master_manifest(State(state.clone()), Path("jp".to_string())).await;
         assert_eq!(json_body(response).await["kind"], "io");
 
         std::fs::write(
@@ -1373,8 +1507,7 @@ mod tests {
             r#"{"appVersion":"5.6.0","appHash":"h","dataVersion":"5.6.1.11","assetVersion":"5.6.1.10","cdnVersion":0}"#,
         )
         .unwrap();
-        let response =
-            get_master_manifest(State(state.clone()), auth_headers(), Path("jp".to_string())).await;
+        let response = get_master_manifest(State(state.clone()), Path("jp".to_string())).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
         assert_eq!(body["server"], "jp");
@@ -1428,8 +1561,7 @@ mod tests {
             "-m",
             "x",
         ]);
-        let response =
-            get_master_manifest(State(state.clone()), auth_headers(), Path("jp".to_string())).await;
+        let response = get_master_manifest(State(state.clone()), Path("jp".to_string())).await;
         assert_eq!(
             json_body(response).await["gitCommit"]
                 .as_str()
@@ -1447,8 +1579,7 @@ mod tests {
         assert_eq!(fresh, sha256_hex(b"[1,2]"));
         assert_eq!(file_sha256(&cards, &meta).unwrap(), fresh);
 
-        let missing =
-            get_master_manifest(State(state), auth_headers(), Path("kr".to_string())).await;
+        let missing = get_master_manifest(State(state), Path("kr".to_string())).await;
         assert_eq!(json_body(missing).await["kind"], "not_found");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1479,8 +1610,7 @@ mod tests {
         .unwrap();
         assert!(out.metadata().unwrap().len() > 0);
 
-        let response =
-            get_master_bundle(State(state), auth_headers(), Path("jp".to_string())).await;
+        let response = get_master_bundle(State(state), Path("jp".to_string())).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["content-type"], "application/x-tar");
         assert!(!to_bytes(response.into_body(), usize::MAX)
@@ -1496,7 +1626,6 @@ mod tests {
         let state = state(&root, false).await;
         let invalid = post_master_updated(
             State(state.clone()),
-            auth_headers(),
             Json(MasterUpdatedNotice {
                 server: "bad".to_string(),
                 data_version: String::new(),
@@ -1506,7 +1635,6 @@ mod tests {
         assert_eq!(json_body(invalid).await["kind"], "invalid_server_region");
         let missing = post_master_updated(
             State(state),
-            auth_headers(),
             Json(MasterUpdatedNotice {
                 server: "jp".to_string(),
                 data_version: "1".to_string(),

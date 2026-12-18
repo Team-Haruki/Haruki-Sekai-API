@@ -24,6 +24,9 @@ async fn main() -> anyhow::Result<()> {
         "Haruki Master Ingest v{} starting",
         env!("CARGO_PKG_VERSION")
     );
+    if let Some(warning) = config.backend.internal_listen_ignored("master_ingest") {
+        warn!("{}", warning);
+    }
     let Some(ingest_config) = config.ingest.clone() else {
         anyhow::bail!("the config has no `ingest` section");
     };
@@ -65,11 +68,11 @@ async fn main() -> anyhow::Result<()> {
     let addr: SocketAddr = ingester.config.listen.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("Ingest listening on {}", addr);
-    let metrics_token = haruki_sekai_api::telemetry::metrics_token(
-        &config.backend.internal_token,
+    let metrics_tokens = haruki_sekai_api::telemetry::metrics_tokens(
+        &config.backend,
         &ingester.config.webhook_token,
     );
-    let app = ingest::http::router_with_metrics(ingester, metrics_token);
+    let app = ingest::http::router_with_metrics_tokens(ingester, metrics_tokens);
     server::serve(listener, app, server::shutdown_signal()).await;
     Ok(())
 }

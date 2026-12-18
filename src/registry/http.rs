@@ -43,8 +43,12 @@
 //!   SekaiAPI peer accepts, so an owner's `master_sync.notify` can point here)
 //!
 //! `GET /metrics` (Prometheus) takes `Authorization: Bearer` with
-//! `backend.internal_token`, or `registry.token` when that is unset; 404 when
-//! neither is set.
+//! `backend.internal_tokens.metrics` or `backend.internal_token`, or
+//! `registry.token` when both are unset; 404 when none is set.
+//!
+//! The owner webhook is gated by `registry.token` only, never by the
+//! `backend.internal_tokens` capabilities: an owner's `master_sync.notify`
+//! entry pointing here carries `registry.token`.
 
 use std::sync::Arc;
 
@@ -68,10 +72,8 @@ use sekai_core::version::AppInfo;
 type Shared = Arc<Registry>;
 
 pub fn router(registry: Shared) -> Router {
-    let metrics_token = crate::telemetry::metrics_token(
-        &registry.config.backend.internal_token,
-        &registry.config.registry.token,
-    );
+    let metrics_tokens =
+        crate::telemetry::metrics_tokens(&registry.config.backend, &registry.config.registry.token);
     Router::new()
         .route("/health", get(health))
         .route("/v1/master/{region}/current", get(current))
@@ -99,7 +101,7 @@ pub fn router(registry: Shared) -> Router {
         .layer(super::encoding::compression_layer())
         .layer(axum::middleware::from_fn(super::encoding::encoded_etags))
         .with_state(registry)
-        .merge(crate::telemetry::router(metrics_token, None))
+        .merge(crate::telemetry::router_any(metrics_tokens, None))
 }
 
 fn parse_region(region: &str) -> Result<ServerRegion, AppError> {
@@ -119,7 +121,7 @@ fn check_token(registry: &Registry, headers: &HeaderMap) -> Result<(), Box<Respo
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    if presented != Some(expected.as_str()) {
+    if !presented.is_some_and(|p| sekai_core::secret::token_matches(p, expected)) {
         return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
     }
     Ok(())
@@ -1815,7 +1817,7 @@ mod tests {
             .to_string()
     }
 
-    // `/metrics` takes backend.internal_token, else the registry token; a
+    // `/metrics` takes the metrics/legacy internal tokens, else the registry token; a
     // publish is counted with its outcome.
     #[tokio::test]
     async fn metrics_are_gated_and_publishes_counted() {
