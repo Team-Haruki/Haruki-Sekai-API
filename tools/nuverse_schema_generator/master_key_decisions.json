@@ -1,0 +1,167 @@
+{
+  "_comment": [
+    "Which Nuverse master type a master key restores with when several Sekai.*.Master* types yield the same key.",
+    "nuverse_schema_generator refuses to write a bundle while a collision has no entry here, or its candidates differ from the DLL's.",
+    "Every entry below keeps what the committed 6.0.0 and 6.4.0 bundles chose (the first full name in ordinal order); changing one changes that table's restored output.",
+    "tools/test_nuverse_bundles.py checks that these decisions reproduce every committed bundle's master map."
+  ],
+  "decisions": {
+    "adReward": {
+      "use": "Sekai.ApiData.MasterAdReward",
+      "candidates": [
+        "Sekai.ApiData.MasterAdReward",
+        "Sekai.MasterAdReward"
+      ]
+    },
+    "adRewards": {
+      "use": "Sekai.ApiData.MasterAdReward",
+      "candidates": [
+        "Sekai.ApiData.MasterAdReward",
+        "Sekai.MasterAdReward"
+      ]
+    },
+    "areaSpiritWorldTree": {
+      "use": "Sekai.ApiData.MasterAreaSpiritWorldTree",
+      "candidates": [
+        "Sekai.ApiData.MasterAreaSpiritWorldTree",
+        "Sekai.MasterAreaSpiritWorldTree"
+      ]
+    },
+    "areaSpiritWorldTreeReactionLotteries": {
+      "use": "Sekai.ApiData.MasterAreaSpiritWorldTreeReactionLottery",
+      "candidates": [
+        "Sekai.ApiData.MasterAreaSpiritWorldTreeReactionLottery",
+        "Sekai.MasterAreaSpiritWorldTreeReactionLottery"
+      ]
+    },
+    "areaSpiritWorldTreeReactionLottery": {
+      "use": "Sekai.ApiData.MasterAreaSpiritWorldTreeReactionLottery",
+      "candidates": [
+        "Sekai.ApiData.MasterAreaSpiritWorldTreeReactionLottery",
+        "Sekai.MasterAreaSpiritWorldTreeReactionLottery"
+      ]
+    },
+    "areaSpiritWorldTrees": {
+      "use": "Sekai.ApiData.MasterAreaSpiritWorldTree",
+      "candidates": [
+        "Sekai.ApiData.MasterAreaSpiritWorldTree",
+        "Sekai.MasterAreaSpiritWorldTree"
+      ]
+    },
+    "billingShopTabParents": {
+      "use": "Sekai.ApiData.MasterBillingShopTabParent",
+      "candidates": [
+        "Sekai.ApiData.MasterBillingShopTabParent",
+        "Sekai.MasterBillingShopTabParents"
+      ]
+    },
+    "cardExtra": {
+      "use": "Sekai.ApiData.MasterCardExtra",
+      "candidates": [
+        "Sekai.ApiData.MasterCardExtra",
+        "Sekai.MasterCardExtra"
+      ]
+    },
+    "cardExtras": {
+      "use": "Sekai.ApiData.MasterCardExtra",
+      "candidates": [
+        "Sekai.ApiData.MasterCardExtra",
+        "Sekai.MasterCardExtra"
+      ]
+    },
+    "cardParameters": {
+      "use": "Sekai.MasterCardParameter",
+      "candidates": [
+        "Sekai.MasterCardParameter",
+        "Sekai.MasterCardParameters"
+      ]
+    },
+    "costume3d": {
+      "use": "Sekai.MasterCostume3D",
+      "candidates": [
+        "Sekai.MasterCostume3D",
+        "Sekai.MasterCostume3DModel"
+      ],
+      "note": "MasterCostume3D is int-keyed: its rows are positional arrays, so the choice decides field names."
+    },
+    "costume3ds": {
+      "use": "Sekai.MasterCostume3D",
+      "candidates": [
+        "Sekai.MasterCostume3D",
+        "Sekai.MasterCostume3DModel"
+      ],
+      "note": "MasterCostume3D is int-keyed: its rows are positional arrays, so the choice decides field names."
+    },
+    "eventMissionSelectableReward": {
+      "use": "Sekai.ApiData.MasterEventMissionSelectableReward",
+      "candidates": [
+        "Sekai.ApiData.MasterEventMissionSelectableReward",
+        "Sekai.MasterEventMissionSelectableReward"
+      ]
+    },
+    "eventMissionSelectableRewards": {
+      "use": "Sekai.ApiData.MasterEventMissionSelectableReward",
+      "candidates": [
+        "Sekai.ApiData.MasterEventMissionSelectableReward",
+        "Sekai.MasterEventMissionSelectableReward"
+      ]
+    },
+    "materialAutoExchangeMusicVocals": {
+      "use": "Sekai.ApiData.MasterMaterialAutoExchangeMusicVocal",
+      "candidates": [
+        "Sekai.ApiData.MasterMaterialAutoExchangeMusicVocal",
+        "Sekai.MasterMaterialAutoExchangeMusicVocals"
+      ]
+    },
+    "mysekaiSiteHarvestUnavailableSpot": {
+      "use": "Sekai.ApiData.MasterMysekaiSiteHarvestUnavailableSpot",
+      "candidates": [
+        "Sekai.ApiData.MasterMysekaiSiteHarvestUnavailableSpot",
+        "Sekai.Mysekai.MasterMysekaiSiteHarvestUnavailableSpot"
+      ]
+    },
+    "mysekaiSiteHarvestUnavailableSpots": {
+      "use": "Sekai.ApiData.MasterMysekaiSiteHarvestUnavailableSpot",
+      "candidates": [
+        "Sekai.ApiData.MasterMysekaiSiteHarvestUnavailableSpot",
+        "Sekai.Mysekai.MasterMysekaiSiteHarvestUnavailableSpot"
+      ]
+    },
+    "subGameCharacter": {
+      "use": "Sekai.ApiData.MasterSubGameCharacter",
+      "candidates": [
+        "Sekai.ApiData.MasterSubGameCharacter",
+        "Sekai.MasterSubGameCharacter"
+      ]
+    },
+    "subGameCharacters": {
+      "use": "Sekai.ApiData.MasterSubGameCharacter",
+      "candidates": [
+        "Sekai.ApiData.MasterSubGameCharacter",
+        "Sekai.MasterSubGameCharacter"
+      ]
+    },
+    "virtualItems": {
+      "use": "Sekai.MasterVirtualItem",
+      "candidates": [
+        "Sekai.MasterVirtualItem",
+        "Sekai.MasterVirtualItems"
+      ],
+      "note": "MasterVirtualItem is int-keyed: its rows are positional arrays, so the choice decides field names."
+    },
+    "virtualShopItemFirstPurchaseBonus": {
+      "use": "Sekai.ApiData.MasterVirtualShopItemFirstPurchaseBonus",
+      "candidates": [
+        "Sekai.ApiData.MasterVirtualShopItemFirstPurchaseBonus",
+        "Sekai.MasterVirtualShopItemFirstPurchaseBonus"
+      ]
+    },
+    "virtualShopItemFirstPurchaseBonuses": {
+      "use": "Sekai.ApiData.MasterVirtualShopItemFirstPurchaseBonus",
+      "candidates": [
+        "Sekai.ApiData.MasterVirtualShopItemFirstPurchaseBonus",
+        "Sekai.MasterVirtualShopItemFirstPurchaseBonus"
+      ]
+    }
+  }
+}

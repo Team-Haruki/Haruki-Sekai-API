@@ -1,0 +1,21 @@
+[package]
+name = "schemagen"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+publish = false
+description = "Generates schema_info.json, the Haruki-Cloud Ent schemas and the master table DDL from src/models"
+
+[dependencies]
+# The plural rule the ingest resolves master files with (one implementation).
+sekai-schema = { path = "../../crates/sekai-schema" }
+# Ent/Atlas shortens PostgreSQL index names over 63 bytes with an MD5 suffix.
+md-5 = "0.11"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = { package = "yaml_serde", version = "0.10" }
+
+# Its own workspace (and lock file): not a member of the repository root
+# workspace.
+[workspace]

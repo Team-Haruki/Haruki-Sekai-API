@@ -5,9 +5,8 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 
 use haruki_sekai_api::api::{create_internal_router, create_router};
-use haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore;
 use haruki_sekai_api::client::protocol;
-use haruki_sekai_api::client::{SekaiClient, VersionState};
+use haruki_sekai_api::client::{RegionSchema, SekaiClient, VersionState};
 use haruki_sekai_api::config::{Config, Program, ServerRegion};
 use haruki_sekai_api::db;
 use haruki_sekai_api::error::AppError;
@@ -169,13 +168,13 @@ async fn init_app_state(
     let jp_cookie_url = nonempty_string(&config.jp_sekai_cookie_url);
     let proxy_opt = nonempty_string(&config.proxy);
     let http_client = SekaiClient::build_http_client(proxy_opt.as_deref())?;
-    let schema_cache = load_schema_cache(&config);
+    let schemas = load_region_schemas(&config);
     let clients = initialize_clients(
         &config,
         proxy_opt.clone(),
         jp_cookie_url,
         http_client,
-        &schema_cache,
+        &schemas,
     )
     .await;
     let routers = build_routers(&config, &clients)?;
@@ -230,24 +229,37 @@ fn nonempty_string(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-fn load_schema_cache(config: &Config) -> HashMap<String, Arc<NuverseSchemaStore>> {
-    let mut schema_cache: HashMap<String, Arc<NuverseSchemaStore>> = HashMap::new();
+/// Each enabled Nuverse region's schema bundle (`RegionSchema::open`: a
+/// fixed file, or a set chosen by version from a bundles directory). A region
+/// whose bundle cannot be loaded is left out and fails its client start.
+fn load_region_schemas(config: &Config) -> HashMap<ServerRegion, Arc<RegionSchema>> {
+    let mut schemas = HashMap::new();
     for (region, server_config) in &config.servers {
-        let path = &server_config.nuverse_schema_bundle_path;
-        if server_config.enabled
-            && protocol::for_region(*region).uses_schema_bundle()
-            && !path.is_empty()
-            && !schema_cache.contains_key(path)
-        {
-            match SekaiClient::load_nuverse_schema_store(path) {
-                Ok(store) => {
-                    schema_cache.insert(path.clone(), Arc::new(store));
-                }
-                Err(e) => error!("Failed to load Nuverse schema bundle {}: {}", path, e),
+        if !server_config.enabled {
+            continue;
+        }
+        match RegionSchema::open(*region, server_config) {
+            Ok(Some(schema)) => {
+                schemas.insert(*region, schema);
             }
+            Ok(None) => {}
+            Err(e) => error!(
+                "Failed to load Nuverse schema bundle {}: {}",
+                schema_source(server_config),
+                e
+            ),
         }
     }
-    schema_cache
+    schemas
+}
+
+/// The configured bundle source, for a log line.
+fn schema_source(server_config: &haruki_sekai_api::config::ServerConfig) -> &str {
+    if server_config.nuverse_schema_bundles_dir.is_empty() {
+        &server_config.nuverse_schema_bundle_path
+    } else {
+        &server_config.nuverse_schema_bundles_dir
+    }
 }
 
 async fn initialize_clients(
@@ -255,7 +267,7 @@ async fn initialize_clients(
     proxy: Option<String>,
     jp_cookie_url: Option<String>,
     http_client: reqwest::Client,
-    schema_cache: &HashMap<String, Arc<NuverseSchemaStore>>,
+    schemas: &HashMap<ServerRegion, Arc<RegionSchema>>,
 ) -> HashMap<ServerRegion, Arc<SekaiClient>> {
     let mut init_tasks = Vec::new();
     for (region, server_config) in &config.servers {
@@ -266,11 +278,10 @@ async fn initialize_clients(
             let jp_cookie_url = jp_cookie_url.clone();
             let http_client = http_client.clone();
             let needs_store = protocol::for_region(region).uses_schema_bundle()
-                && !server_config.nuverse_schema_bundle_path.is_empty();
+                && !(server_config.nuverse_schema_bundle_path.is_empty()
+                    && server_config.nuverse_schema_bundles_dir.is_empty());
             let nuverse_store = if needs_store {
-                schema_cache
-                    .get(&server_config.nuverse_schema_bundle_path)
-                    .cloned()
+                schemas.get(&region).cloned()
             } else {
                 None
             };

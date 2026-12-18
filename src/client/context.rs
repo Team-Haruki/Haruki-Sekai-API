@@ -17,6 +17,7 @@ use sekai_crypto::SekaiCryptor;
 
 use super::nuverse_schema::NuverseSchemaStore;
 use super::protocol::{self, Protocol};
+use super::schema_bundles::RegionSchema;
 use super::version_state::VersionState;
 use crate::config::{ServerConfig, ServerRegion};
 use crate::error::AppError;
@@ -26,8 +27,9 @@ pub struct RegionContext {
     config: ServerConfig,
     /// The API cipher (`aes_key_hex` / `aes_iv_hex`).
     cryptor: SekaiCryptor,
-    /// The region's Nuverse schema bundle, when it has one.
-    schema: Option<Arc<NuverseSchemaStore>>,
+    /// The region's Nuverse schema bundle, when it has one (fixed, or chosen
+    /// by version from a bundles directory).
+    schema: Option<Arc<RegionSchema>>,
     /// The node's default HTTP client (top-level `proxy`), used for traffic
     /// that is not the game API: CDN master downloads, public thumbnails.
     http_client: Client,
@@ -42,7 +44,7 @@ impl RegionContext {
         region: ServerRegion,
         config: ServerConfig,
         http_client: Client,
-        schema: Option<Arc<NuverseSchemaStore>>,
+        schema: Option<Arc<RegionSchema>>,
         version_state: Arc<VersionState>,
     ) -> Result<Self, AppError> {
         let cryptor = SekaiCryptor::from_hex(&config.aes_key_hex, &config.aes_iv_hex)?;
@@ -89,9 +91,47 @@ impl RegionContext {
         )?)
     }
 
-    /// The region's Nuverse schema bundle, when it has one.
-    pub fn schema(&self) -> Option<&Arc<NuverseSchemaStore>> {
+    /// The region's Nuverse schema bundle as loaded now, when it has one
+    /// (no reselection: see [`Self::schema_for_api`]).
+    pub fn schema(&self) -> Option<Arc<NuverseSchemaStore>> {
+        self.schema.as_ref().map(|schema| schema.store())
+    }
+
+    /// The region's schema bundle selection, when it has one.
+    pub fn region_schema(&self) -> Option<&Arc<RegionSchema>> {
         self.schema.as_ref()
+    }
+
+    /// The bundle to restore a game-API response with: the one for the data
+    /// version the region sends ([`Self::identity_data_version`]); a
+    /// directory-mode region reselects when its major.minor moved, and
+    /// staleness is judged against it ([`RegionSchema::store_for`]).
+    pub async fn schema_for_api(&self) -> Option<Arc<NuverseSchemaStore>> {
+        let schema = self.schema.as_ref()?;
+        Some(
+            schema
+                .store_for(self.identity_data_version().as_deref())
+                .await,
+        )
+    }
+
+    /// The bundle to decode a master of data version `version` with (the
+    /// version being produced); it leaves the region's selection alone
+    /// ([`RegionSchema::store_for_master`]). Empty: the loaded bundle.
+    pub async fn schema_for_master(&self, version: &str) -> Option<Arc<NuverseSchemaStore>> {
+        let schema = self.schema.as_ref()?;
+        let version = Some(version).filter(|version| !version.is_empty());
+        Some(schema.store_for_master(version).await)
+    }
+
+    /// The data version the region's data is in, as its identity headers
+    /// carry it now (`X-Data-Version`; a login moves it first). Not
+    /// `X-App-Version`: regions number app versions their own way (TW 4.2.x)
+    /// while data versions follow the bundle sets' (CN) numbering.
+    pub fn identity_data_version(&self) -> Option<String> {
+        self.version_state
+            .data_version_header()
+            .filter(|version| !version.is_empty())
     }
 
     /// The node's default HTTP client (not the game API's egress routes).
@@ -111,9 +151,9 @@ impl RegionContext {
         &self,
         body: &[u8],
     ) -> Result<IndexMap<String, serde_json::Value>, AppError> {
-        if let Some(store) = &self.schema {
+        if let Some(schema) = &self.schema {
             let msgpack = self.cryptor.decrypt_msgpack(body)?;
-            store.restore_master_msgpack(&msgpack)
+            schema.store().restore_master_msgpack(&msgpack)
         } else {
             Ok(self.cryptor.unpack_ordered(body)?)
         }
@@ -126,8 +166,8 @@ impl RegionContext {
         path: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, AppError> {
-        if let Some(store) = &self.schema {
-            store.restore_api_json(path, body)
+        if let Some(schema) = &self.schema {
+            schema.store().restore_api_json(path, body)
         } else {
             Ok(body)
         }

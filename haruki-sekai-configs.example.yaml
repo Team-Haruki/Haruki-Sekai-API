@@ -305,6 +305,10 @@ servers:
     master_dir: ""
     version_path: ""
     nuverse_master_data_url: ""
+    # A bundle file (kept for the life of the process), or a directory of
+    # versioned bundle sets ("Data/structures" holds <game-version>/ sets) to
+    # choose from by the major.minor of the data version, rechosen when it moves.
+    # nuverse_schema_bundles_dir: "Data/structures" # optional; wins over the path
     nuverse_schema_bundle_path: "Data/structures/6.4.0/nuverse_schema_bundle.json"
     enable_master_updater: true # check for master data updates periodically
     master_updater_cron: "7 * * * * *" # cron expression, this mean "execute it at every minute at second 7"

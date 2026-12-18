@@ -1,0 +1,209 @@
+# Schema overrides: every decision about the master tables that the model files
+# (src/models/*.rs) cannot express. tools/schemagen reads the models and this file and
+# writes schema_info.json, ent_schemas/generated/*.go and docs/migrations/master_tables.sql;
+# CI fails when those differ from what is committed. See docs/schema.md.
+#
+# Names: a model's table is its lowercased type alias pluralized by the rule the ingest
+# also resolves master files with (crates/sekai-schema, naming.rs); `id` becomes the
+# column `game_id` (the Ent primary key is `id`); every table gets `server_region`.
+
+# Model alias (lowercased type alias) -> table, where the plural rule does not give the
+# wanted name. None so far.
+table_names: {}
+
+# Table -> the model file (stem) that defines it, when several model files produce the
+# same table name. None so far: the generator refuses such a collision until it is
+# decided here.
+collisions: {}
+
+# Per table (by table name):
+#   unique_keys: replaces the default unique key, [[id, server_region]] for a model with
+#     an `id` and none otherwise. DB column names; [] declares none. Chosen from the
+#     real data of all five regions: a key that is not unique there fails the ingest.
+#   indexes: non-unique indexes Haruki-Cloud needs (Ent schema and DDL only, never
+#     schema_info.json). `id` there is the Ent primary key, not the game id.
+tables:
+  # Natural composite keys of tables without an id.
+  mysekaiblueprintshops:
+    unique_keys: [[mysekai_blueprint_shop_item_lottery_type, server_region]]
+  # JP 7.0.0.13 repeats (areaItemId, level) per targetUnit ("any" / "multi_unit").
+  areaitemlevels:
+    unique_keys: [[area_item_id, level, target_unit, server_region]]
+  cardcostume3ds:
+    unique_keys: [[costume3_d_id, server_region]]
+  cardrarities:
+    unique_keys: [[card_rarity_type, server_region]]
+  eventmusics:
+    unique_keys: [[event_id, music_id, server_region]]
+  masterlessons:
+    unique_keys: [[card_rarity_type, master_rank, server_region]]
+  worldbloomdifferentattributebonuses:
+    unique_keys: [[attribute_count, server_region]]
+  worldbloomsupportdeckbonuses:
+    unique_keys: [[card_rarity_type, server_region]]
+  # The model has an id, but the data's is missing or not unique.
+  eventcards:
+    unique_keys: [[card_id, event_id, server_region]]
+  levels:
+    unique_keys: [[level_type, level, server_region]]
+  musictags:
+    unique_keys: [[music_id, music_tag, server_region]]
+  charactermissionv2parametergroups:
+    unique_keys: [[game_id, seq, server_region]]
+  resourceboxes:
+    unique_keys: [[resource_box_purpose, game_id, server_region]]
+  # ngWords: the data has genuine duplicates, no unique key is possible.
+  ngwords:
+    unique_keys: []
+  # resourceBoxDetails (Nuverse regions only): rows carry neither id nor seq and duplicate
+  # on every column but resource_quantity, so no unique key is declared. Cloud reads a
+  # whole region ordered by the Ent primary key, which is the insert order and therefore
+  # the display order of a box's contents.
+  resourceboxdetails:
+    unique_keys: []
+    indexes: [[server_region, id]]
+  # Cloud loads a region's difficulties per music.
+  musicdifficulties:
+    indexes: [[server_region, music_id]]
+
+# Real master file stem (as in the registry manifests) -> the table it is ingested into.
+# Every table has exactly one; the generator checks the ingest's resolver maps the stem
+# to that table. A new model needs its file here.
+file_stems:
+  areaItemLevels: areaitemlevels
+  areaItems: areaitems
+  areas: areas
+  birthdayParties: birthdayparties
+  birthdayPartyDeliveryTotalRewards: birthdaypartydeliverytotalrewards
+  bonds: bonds
+  bondsHonors: bondshonors
+  bondsHonorWords: bondshonorwords
+  boostItems: boostitems
+  cardCostume3ds: cardcostume3ds
+  cardEpisodes: cardepisodes
+  cardMysekaiCanvasBonuses: cardmysekaicanvasbonuses
+  cardRarities: cardrarities
+  cards: cards
+  cardSupplies: cardsupplies
+  challengeLiveHighScoreRewards: challengelivehighscorerewards
+  character2ds: character2ds
+  characterArchiveMysekaiCharacterTalkGroups: characterarchivemysekaicharactertalkgroups
+  characterMissionV2AreaItems: charactermissionv2areaitems
+  characterMissionV2ExJsons: charactermissionv2exjsons
+  characterMissionV2ParameterGroups: charactermissionv2parametergroups
+  characterMissionV2s: charactermissionv2s
+  characterRanks: characterranks
+  cheerfulCarnivalTeams: cheerfulcarnivalteams
+  costume3ds: costume3ds
+  customMusicScoreTags: custommusicscoretags
+  customProfileCharacterIconResources: customprofilecharactericonresources
+  customProfileCollectionResources: customprofilecollectionresources
+  customProfileEtcResources: customprofileetcresources
+  customProfileGeneralBackgroundResources: customprofilegeneralbackgroundresources
+  customProfileMaterialResources: customprofilematerialresources
+  customProfileMemberStandingPictureResources: customprofilememberstandingpictureresources
+  customProfilePlayerInfoResources: customprofileplayerinforesources
+  customProfileShapeResources: customprofileshaperesources
+  customProfileStoryBackgroundResources: customprofilestorybackgroundresources
+  customProfileTextColors: customprofiletextcolors
+  customProfileTextFonts: customprofiletextfonts
+  customProfileUserInterfaceIconResources: customprofileuserinterfaceiconresources
+  eventCards: eventcards
+  eventDeckBonuses: eventdeckbonuses
+  eventExchangeSummaries: eventexchangesummaries
+  eventItems: eventitems
+  eventMusics: eventmusics
+  eventRarityBonusRates: eventraritybonusrates
+  events: events
+  eventStories: eventstories
+  eventStoryUnits: eventstoryunits
+  gachaCeilItems: gachaceilitems
+  gachas: gachas
+  gachaTickets: gachatickets
+  gameCharacters: gamecharacters
+  gameCharacterUnits: gamecharacterunits
+  honorBackgrounds: honorbackgrounds
+  honorGroups: honorgroups
+  honors: honors
+  honorWords: honorwords
+  levels: levels
+  limitedTimeMusics: limitedtimemusics
+  masterLessons: masterlessons
+  materials: materials
+  musicArtists: musicartists
+  musicCategories: musiccategories
+  musicDifficulties: musicdifficulties
+  musics: musics
+  musicTags: musictags
+  musicVocals: musicvocals
+  mysekaiBlueprintMysekaiMaterialCosts: mysekaiblueprintmysekaimaterialcosts
+  mysekaiBlueprints: mysekaiblueprints
+  mysekaiBlueprintShops: mysekaiblueprintshops
+  mysekaiBlueprintTermMysekaiMaterialCosts: mysekaiblueprinttermmysekaimaterialcosts
+  mysekaiBlueprintTerms: mysekaiblueprintterms
+  mysekaiCharacterTalkConditionGroups: mysekaicharactertalkconditiongroups
+  mysekaiCharacterTalkConditions: mysekaicharactertalkconditions
+  mysekaiCharacterTalkFixtureCommonMysekaiFixtureGroups: mysekaicharactertalkfixturecommonmysekaifixturegroups
+  mysekaiCharacterTalkFixtureCommons: mysekaicharactertalkfixturecommons
+  mysekaiCharacterTalkPreActions: mysekaicharactertalkpreactions
+  mysekaiCharacterTalks: mysekaicharactertalks
+  mysekaiCustomFixtures: mysekaicustomfixtures
+  mysekaiFixtureGameCharacterGroupPerformanceBonuses: mysekaifixturegamecharactergroupperformancebonuses
+  mysekaiFixtureGameCharacterGroups: mysekaifixturegamecharactergroups
+  mysekaiFixtureMainGenres: mysekaifixturemaingenres
+  mysekaiFixtureOnlyDisassembleMaterials: mysekaifixtureonlydisassemblematerials
+  mysekaiFixtures: mysekaifixtures
+  mysekaiFixtureSubGenres: mysekaifixturesubgenres
+  mysekaiFixtureTags: mysekaifixturetags
+  mysekaiGameCharacterUnitGroups: mysekaigamecharacterunitgroups
+  mysekaiGateCharacterLotteries: mysekaigatecharacterlotteries
+  mysekaiGateCommonSkins: mysekaigatecommonskins
+  mysekaiGateLevels: mysekaigatelevels
+  mysekaiGateMaterialGroups: mysekaigatematerialgroups
+  mysekaiGates: mysekaigates
+  mysekaiGateSkins: mysekaigateskins
+  mysekaiGateUnitSkins: mysekaigateunitskins
+  mysekaiHousingCompetitions: mysekaihousingcompetitions
+  mysekaiItems: mysekaiitems
+  mysekaiMaterialGameCharacterRelations: mysekaimaterialgamecharacterrelations
+  mysekaiMaterialPossessions: mysekaimaterialpossessions
+  mysekaiMaterials: mysekaimaterials
+  mysekaiMusicRecordCategories: mysekaimusicrecordcategories
+  mysekaiMusicRecords: mysekaimusicrecords
+  mysekaiPhenomenaBackgroundColors: mysekaiphenomenabackgroundcolors
+  mysekaiPhenomenas: mysekaiphenomenas
+  mysekaiRankObtainedExps: mysekairankobtainedexps
+  mysekaiRankReleases: mysekairankreleases
+  mysekaiShopCosts: mysekaishopcosts
+  mysekaiShops: mysekaishops
+  mysekaiSiteBulkHarvests: mysekaisitebulkharvests
+  mysekaiSiteBulkHarvestTargetGroups: mysekaisitebulkharvesttargetgroups
+  mysekaiSiteBulkHarvestTargets: mysekaisitebulkharvesttargets
+  mysekaiSiteHarvestFixtures: mysekaisiteharvestfixtures
+  mysekaiSiteLayouts: mysekaisitelayouts
+  mysekaiSiteLevels: mysekaisitelevels
+  mysekaiSites: mysekaisites
+  mysekaiTools: mysekaitools
+  ngWords: ngwords
+  omikujis: omikujis
+  outsideCharacters: outsidecharacters
+  panelMissionCampaigns: panelmissioncampaigns
+  playerFrameGroups: playerframegroups
+  playerFrameParts: playerframeparts
+  playerFrames: playerframes
+  practiceTickets: practicetickets
+  resourceBoxDetails: resourceboxdetails
+  resourceBoxes: resourceboxes
+  shopItems: shopitems
+  skillPracticeTickets: skillpracticetickets
+  skills: skills
+  stamps: stamps
+  unitStoryEpisodeGroups: unitstoryepisodegroups
+  virtualItems: virtualitems
+  virtualLiveGroups: virtuallivegroups
+  virtualLives: virtuallives
+  worldBloomChapterRankingRewardRanges: worldbloomchapterrankingrewardranges
+  worldBloomDifferentAttributeBonuses: worldbloomdifferentattributebonuses
+  worldBlooms: worldblooms
+  worldBloomSupportDeckBonuses: worldbloomsupportdeckbonuses
+  worldBloomSupportDeckUnitEventLimitedBonuses: worldbloomsupportdeckuniteventlimitedbonuses

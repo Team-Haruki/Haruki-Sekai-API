@@ -34,6 +34,7 @@ use super::helper::CookieHelper;
 use super::login_budget::LoginBudget;
 use super::nuverse_schema::NuverseSchemaStore;
 use super::protocol::Protocol;
+use super::schema_bundles::RegionSchema;
 use super::session::AccountSession;
 use super::transport::GameTransport;
 use super::version_state::VersionState;
@@ -178,8 +179,9 @@ impl SekaiClient {
         Ok(EgressPool::new(region, routes, config.egress_failback))
     }
 
-    /// Load a Nuverse schema bundle from disk. Call once per distinct bundle path
-    /// in init_app_state and share the resulting Arc across regions on that path.
+    /// Load a Nuverse schema bundle from disk. The service goes through
+    /// [`RegionSchema::open`] instead (version-chosen bundles, staleness,
+    /// one store per file); kept for library callers.
     pub fn load_nuverse_schema_store(path: &str) -> Result<NuverseSchemaStore, AppError> {
         let data = fs::read(path).map_err(|e| {
             AppError::IoError(format!(
@@ -196,7 +198,7 @@ impl SekaiClient {
         proxy: Option<String>,
         jp_cookie_url: Option<String>,
         http_client: Client,
-        nuverse_schema_store: Option<Arc<NuverseSchemaStore>>,
+        schema: Option<Arc<RegionSchema>>,
     ) -> Result<Self, AppError> {
         let version_state = Arc::new(VersionState::for_server(region, &config));
         Self::with_version_state(
@@ -205,7 +207,7 @@ impl SekaiClient {
             proxy,
             jp_cookie_url,
             http_client,
-            nuverse_schema_store,
+            schema,
             version_state,
         )
         .await
@@ -221,16 +223,10 @@ impl SekaiClient {
         proxy: Option<String>,
         jp_cookie_url: Option<String>,
         http_client: Client,
-        nuverse_schema_store: Option<Arc<NuverseSchemaStore>>,
+        schema: Option<Arc<RegionSchema>>,
         version_state: Arc<VersionState>,
     ) -> Result<Self, AppError> {
-        let ctx = RegionContext::new(
-            region,
-            config,
-            http_client,
-            nuverse_schema_store,
-            version_state,
-        )?;
+        let ctx = RegionContext::new(region, config, http_client, schema, version_state)?;
         let config = ctx.config();
         let mut headers = HashMap::new();
         for (k, v) in &config.headers {

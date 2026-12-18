@@ -133,7 +133,7 @@ async fn client_with_store(region: ServerRegion, url: &str) -> (SekaiClient, std
         None,
         None,
         SekaiClient::build_http_client(None).unwrap(),
-        Some(schema_store()),
+        Some(crate::client::RegionSchema::fixed(region, schema_store())),
     )
     .await
     .unwrap();

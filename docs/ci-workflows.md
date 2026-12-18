@@ -21,8 +21,9 @@ while the main branch never prepared native release binaries.
 
 | Workflow / job | PR | main | Version tag |
 | --- | --- | --- | --- |
-| CI / Rust | fmt + Clippy (every workspace member, and `tools/ent_generator`); tests once under cargo-llvm-cov with Postgres, incl. the ignored `ingest::tests postgres` tests; MSRV 1.94 `cargo check` | Same; saves the Rust caches | — |
+| CI / Rust | fmt + Clippy (every workspace member, and `tools/schemagen`); tests once under cargo-llvm-cov with Postgres, incl. the ignored `ingest::tests postgres` tests; MSRV 1.94 `cargo check` | Same; saves the Rust caches | — |
 | CI / Python tools | unittest + coverage | Same | — |
+| CI / Schema drift | Runs `tools/schemagen` and fails when `schema_info.json`, `ent_schemas/generated/` or `docs/migrations/master_tables.sql` change ([schema.md](schema.md)) | Same | — |
 | CI / Sonar | Scans the uploaded coverage (no second test run) | Same | — |
 | CI / Docker | Build only, when Docker inputs change; reads the registry cache | Runs in parallel with the tests; pushes `:sha-<sha>`, `:sha-<sha7>` as soon as the build finishes; writes the registry cache | — |
 | CI / CI OK | Single required check | Same | — |

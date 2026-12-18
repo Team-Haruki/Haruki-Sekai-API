@@ -55,6 +55,11 @@ crates/
     gate.rs                – GateReason (identity / route) and GATE_HEADER (x-haruki-gate):
                              the login gate verdict on a relayed call's error envelope
     tests/client.rs        – The client against a stand-in peer (sent bytes, every reply shape)
+  sekai-schema/            – Master schema conventions shared by tools/schemagen and the ingest;
+                             no dependencies (tools/schemagen builds it with its own lock file):
+    naming.rs              – The one table plural rule, both directions: pluralize (model
+                             alias -> table), table_lookup_keys / stem_candidates /
+                             resolve_stem (master file stem -> table, MasterSchema)
 src/
   main.rs                  – App bootstrap (config, public + optional internal listener,
                              graceful shutdown)
@@ -199,7 +204,12 @@ src/
     version_file.rs        – The version-file writes VersionState performs (app identity,
                              forward-only adoption + adopt_decision, version merge + snapshot)
     token_utils.rs         – JWT / Nuverse token user ID extraction
-    nuverse_schema.rs      – Schema-bundle-driven array→dict restoration for Nuverse servers
+    nuverse_schema.rs      – Schema-bundle-driven array→dict restoration for Nuverse servers;
+                             `unresolved_refs` (names the bundle uses but does not define)
+    schema_bundles.rs      – RegionSchema: a Nuverse region's bundle (a fixed file, or a set
+                             chosen by data version from a bundles directory, rechosen when
+                             the major.minor moves), staleness warning + metrics, one loaded
+                             store per file; scan_bundles / select_bundle, BundleManifest
     housing.rs             – MySekai housing thumbnail URL normalisation shared by the
                              housing competition API and thumbnail image routes
   db.rs                    – init_db, init_master_db, init_registry_state_db,
@@ -265,8 +275,8 @@ src/
     blobs.rs               – Master file content store (`registry.blob_store`): the
                              master directories (fs, deprecated) or content-addressed zstd
                              blobs in `registry_blobs` (pg): import, GC, directory fallback
-  models/                  – ~136 auto-generated game data model files (never hand-edit;
-                             regenerate them from the source data)
+  models/                  – ~137 game data model files: the source of the master table schema
+                             (tools/schemagen reads them as a regex IDL; docs/schema.md)
   bin/
     run_ingest.rs          – Standalone CLI for master data ingestion (deprecated: master_ingest
                              with `ingest.source: local`)
@@ -278,12 +288,22 @@ src/
     bench_stages.rs        – Offline per-stage CPU / allocation profile of the proxy
                              path on a captured response body (no accounts needed)
 tools/
-  ent_generator/           – Its own Cargo project (empty [workspace] table, own lock file,
-                             not a workspace member): Rust tool that reads src/models/ and generates:
-                             - schema_info_generated.json (table→column mapping)
-                             - ent_schemas/generated/*.go (EntGo schemas with table name annotations)
+  schemagen/               – Its own Cargo project (empty [workspace] table, own lock file,
+                             not a workspace member; depends on crates/sekai-schema by path):
+                             reads src/models/ and overrides.yaml (file stems, table-name and
+                             collision decisions, unique keys, Cloud indexes) and writes
+                             schema_info.json, ent_schemas/generated/*.go (Haruki-Cloud's Ent
+                             schemas) and docs/migrations/master_tables.sql; `--check` only
+                             compares (CI job `Schema drift`). See docs/schema.md
   nuverse_schema_generator/ – C# (Mono.Cecil) tool that reads Assembly-CSharp.dll from an
-                             Il2Cpp DummyDll dump and emits Data/structures/nuverse_schema_bundle.json
+                             Il2Cpp DummyDll dump and writes a bundle set
+                             (Data/structures/<game-version>/nuverse_schema_bundle.json +
+                             manifest.json); every path is an argument; master-key collisions
+                             are decided only by master_key_decisions.json; unresolved refs
+                             are reported (--resolve-nested-refs fixes nested-type refs)
+  test_nuverse_bundles.py  – Checks the committed bundle sets (manifest digests, versions) and
+                             that master_key_decisions.json reproduces every committed
+                             bundle's collision winners
 docs/
   configuration.md         – Config loading, unknown keys, secret indirection, region roles,
                              startup checks and strict_config
@@ -300,13 +320,18 @@ docs/
   deprecations.md          – Deprecated features (in-sync ingest, run_ingest, registry file
                              state and fs blobs, API-node git push): why, how to migrate,
                              release-notes draft (English and Chinese)
-  migrations/              – Hand-written, idempotent DDL for ingest targets that run with
-                             `create_tables: false`; apply before shipping a schema_info.json
-                             that adds tables
+  schema.md                – The single schema source: generator, overrides, naming rules,
+                             the DDL, ENGINE_VERSION / mapping hash, Haruki-Cloud coordination
+  migrations/              – DDL for ingest targets that run with `create_tables: false`:
+                             master_tables.sql (generated, idempotent, every table) — apply
+                             before shipping a schema_info.json that adds tables or columns;
+                             the dated files are the hand-written history
 Data/registry/             – Default `registry.state_dir` (runtime, git-ignored): registry
                              JSON state (per-region manifests); music_metas blobs
-Data/structures/           – Committed Nuverse schema assets (nuverse_schema_bundle.json,
-                             *.avsc; versioned copies under 6.0.0/ and 6.4.0/)
+Data/structures/           – Committed Nuverse schema assets: bundle sets under <game-version>/
+                             (nuverse_schema_bundle.json, *.avsc, manifest.json with gameVersion
+                             and sha256), usable as a bundles directory; the root files are the
+                             legacy 6.0.0 copies (no manifest; identified as 6.0.0 by digest)
 src/testdata/config/       – Production-shaped configs (primary, standby, registry, ingest,
                              relay; placeholder values) that must validate with zero problems
 src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
@@ -323,7 +348,8 @@ tests/startup_deprecations.rs – Runs run_ingest and master_registry: each depr
                              warned about once with its migration link; SQLite state warns nothing
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
                              dump (see docs/mysekai-followups.md); tested by CI (Python tools)
-schema_info.json           – Authoritative DB schema used by ingest engine
+schema_info.json           – DB schema used by the ingest (generated by tools/schemagen)
+ent_schemas/generated/     – Haruki-Cloud's Ent schemas (generated by tools/schemagen)
 haruki-sekai-configs.example.yaml – Configuration template
 ```
 
@@ -352,7 +378,9 @@ shares. Rules:
 - `env!("CARGO_PKG_VERSION")` in a crate is that crate's version (0.0.0); anything that
   reports the app version (`haruki_sekai_build_info`, startup banners) stays in the app package
 - A new crate goes into `members`/`default-members` in the root `Cargo.toml`, is copied by the
-  Dockerfile (`COPY crates ./crates`, already covering `crates/`) and gets `publish = false`
+  Dockerfile (`COPY crates ./crates`, already covering `crates/`) and gets `publish = false`.
+  `sekai-schema` spells out its package fields instead of inheriting them (tools/schemagen, a
+  separate Cargo project, builds it) and logs nothing, so it is not in `WORKSPACE_TARGETS`
 
 ### Server Regions & Protocols (`client/protocol.rs`)
 - **CP servers** (Jp, En): Use cookies, JWT credentials, `PUT` login, direct AES-encrypted responses
@@ -930,9 +958,13 @@ See `docs/failover.md` for the three roles and their config. Rules:
   sha256 + mapping hash, rows, missing_since), `master_ingest_version`, `master_raw` (only with
   `raw: true`, opt-in), `master_ingest_allow_shrink`. A file is rewritten when its sha256 or mapping
   hash (schema entry, DB columns/types, key, `raw`, `target::ENGINE_VERSION`, the table's
-  `ingest_engine::table_transform_tag`) changed — bump `ENGINE_VERSION` when the generic value
-  conversion or write SQL changes (rewrites every table); change a table's transform tag when
-  only that table's transform changes (rewrites that table only)
+  `ingest_engine::table_transform_tag`) changed. `ENGINE_VERSION` is derived: the last entry of
+  `ingest::engine_version::ENGINE_REVISIONS`, and a test pins the generic conversion
+  (`ingest_engine::conversion_probe`) to it by SHA-256; when the probe moves, append a revision
+  (rewrites every table of every region on every target: schedule it, docs/schema.md) or add the
+  digest to the last revision's probes (no rewrite). Write-SQL changes are decided the same way
+  by hand. Change a table's transform tag when only that table's transform changes (rewrites
+  that table only)
 - Per-table transforms (`json_to_sea_value_for_column`, both ingest paths): `cards.assetbundle_name`
   prefers a `res<n>_no<n>` `archiveDisplayType`; `cards.card_parameters` CP rows (JP/EN) are stored
   in the Nuverse shape `{"param1": [power by level], ...}` when every type's levels are exactly
@@ -964,9 +996,34 @@ Rules:
   registry), a SQLite or PostgreSQL `state_dsn` with `blob_store: pg`, `master_registry`'s git push
 
 ### Schema System
-- `schema_info.json` defines table names, column types, and unique keys
-- Generated by `tools/ent_generator` from Rust model files
-- Table names use lowercased type aliases (e.g., `MusicArtist` → `musicartists`)
+- Nuverse schema bundles (`client/schema_bundles.rs`, `docs/nuverse-schema-guide.md`):
+  `nuverse_schema_bundle_path` naming a file keeps that bundle for the process; its version is
+  the `gameVersion` of a manifest naming its sha256 (next to it, else a set in its directory or
+  in the relative `Data/structures`, so the default root copy is 6.0.0 and a renamed copy is
+  its source set), else unknown. Naming a directory, or `nuverse_schema_bundles_dir` (wins),
+  chooses a set by the major.minor of the region's data version (never the app version: TW
+  numbers its app 4.2.x; the newest set while the data version is unknown): the exact
+  major.minor, else the newest older one; the region's own `sourceRegion`, then the highest
+  `gameVersion`, then the last directory name break ties; a set that fails to load is passed
+  over for the next (all failing: the region does not start). The region's selection and the
+  staleness verdict follow the data version it sends (`X-Data-Version`, a login moves it
+  first; `RegionContext::schema_for_api`); a master decode loads the set for the version being
+  produced without touching them (`schema_for_master`). A version of another major.minor
+  rescans the directory (concurrent requests keep the loaded bundle, never queue); a failed or
+  second-best choice is retried after 60 s. A bundle older (major.minor) than the data is a
+  warning and `haruki_sekai_nuverse_schema_stale`, never an error. Unresolved refs are logged
+  once per loaded file
+- Changing a committed bundle changes master output bytes (field names and order) of every
+  region that loads it: regenerate into a new `<game-version>/` set, never in place
+- Single schema source (`docs/schema.md`): `src/models` + `tools/schemagen/overrides.yaml` ->
+  `tools/schemagen` -> `schema_info.json` (table names, column types, unique keys), the Ent
+  schemas Haruki-Cloud copies (`ent_schemas/generated/`, byte-identical to what ent_generator
+  wrote, header included) and `docs/migrations/master_tables.sql`. Never edit a generated file;
+  CI regenerates and fails on a diff
+- Table names are lowercased type aliases pluralized by `sekai_schema::naming::pluralize`
+  (e.g., `MusicArtist` → `musicartists`); the ingest resolves master file stems with the same
+  module (`resolve_stem`), so the two cannot drift. Every table's real file stem is listed in
+  `overrides.yaml` (`file_stems`) and checked against that resolver
 - Column `id` in JSON is mapped to `game_id` in DB (avoids PK collision)
 - Every table has a `server_region` column for multi-region data
 
@@ -1097,8 +1154,9 @@ cargo fmt --all
 STAGES_FIXTURE=ranking.json STAGES_PATH='/user/{userId}/event/1/ranking' \
   STAGES_BUNDLE=Data/structures/nuverse_schema_bundle.json cargo run --release --bin bench_stages
 
-# Run ent_generator (from tools/ent_generator/)
-cd tools/ent_generator && cargo run
+# Regenerate schema_info.json, the Ent schemas and the master DDL (docs/schema.md);
+# --check only compares
+cargo run --manifest-path tools/schemagen/Cargo.toml
 
 # Docker build
 docker build --build-arg VERSION=v1.0.0 -t haruki-sekai-api .
@@ -1122,9 +1180,14 @@ the current `v3.24` index.
 ### Adding a New Game Data Model
 1. Create `src/models/{name}.rs` with `pub type X = Vec<XElement>;` and the struct definition
 2. Add `pub mod {name};` to `src/models.rs`
-3. Run `cd tools/ent_generator && cargo run` to regenerate `schema_info_generated.json` and Go schemas
-4. Copy `schema_info_generated.json` to `schema_info.json` if correct
-5. Copy generated Go schemas to the EntGo project and run migrations
+3. Add the master file stem to `file_stems` in `tools/schemagen/overrides.yaml` (and
+   `tables.<table>.unique_keys` / `indexes` when the default key does not hold for the real
+   data of all five regions)
+4. Run `cargo run --manifest-path tools/schemagen/Cargo.toml` and commit the model, the
+   overrides and every generated file (`schema_info.json`, `ent_schemas/generated/`,
+   `docs/migrations/master_tables.sql`) together
+5. Rollout (docs/schema.md): apply `master_tables.sql` to `create_tables: false` targets, update
+   Haruki-Cloud's copy of the Ent schemas, then deploy `master_ingest`
 
 ### Adding a New API Endpoint
 1. Add handler function in `src/api/apis.rs`
@@ -1261,7 +1324,7 @@ CI and releases reuse the shared workflows in
 [seiunx-dev/ci-templates](https://github.com/seiunx-dev/ci-templates) (`@v1`). The files in
 `.github/workflows` are thin callers; see `docs/ci-workflows.md` for the job-by-job layout.
 
-- `ci.yml` (`CI`) runs on `main` pushes, pull requests targeting `main`, and manual dispatch: Rust lint (fmt + Clippy `-D warnings` for the crate and `tools/ent_generator`), tests run once under cargo-llvm-cov with a Postgres service (plus the PG-gated `--ignored ingest::tests postgres` tests), an MSRV check against `rust-version` in `Cargo.toml` (1.94), Python tool tests, Sonar (scans the uploaded coverage, no second test run), Docker, and workflow lint (actionlint).
+- `ci.yml` (`CI`) runs on `main` pushes, pull requests targeting `main`, and manual dispatch: Rust lint (fmt + Clippy `-D warnings` for the crate and `tools/schemagen`), tests run once under cargo-llvm-cov with a Postgres service (plus the PG-gated `--ignored ingest::tests postgres` tests), an MSRV check against `rust-version` in `Cargo.toml` (1.94), Python tool tests, the schema drift check (`tools/schemagen` regenerates every generated schema file; any `git status` change fails), Sonar (scans the uploaded coverage, no second test run), Docker, and workflow lint (actionlint).
 - `CI OK` is the only required status check; it fails when any CI job fails or is cancelled.
 - Docker (inside `ci.yml`): PRs build only, and only when Docker inputs change. On `main` the image job does not wait for the tests: it runs in parallel and pushes the immutable `ghcr.io/team-haruki/haruki-sekai-api:sha-<full sha>` and `:sha-<7 chars>` as soon as the build finishes; the `Docker tags` job (template `docker-retag.yml`, after `CI OK`) then moves `:main` to that digest without rebuilding. `:main` therefore only follows commits whose `CI OK` passed and lags the `:sha-*` tags until then; deploy `:sha-<7 chars>` when the image is needed earlier.
 - `release.yml` (`Release`) runs on `v*` tags and manual dispatch. A manual dispatch is a dry run: it builds the archives and publishes nothing.

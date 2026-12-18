@@ -1,21 +1,42 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Mono.Cecil;
 
-const string defaultDummyDll = "/Users/seiun/Desktop/pjskida/cn/DummyDll";
-const string defaultOutput = "../../Data/structures/nuverse_schema_bundle.json";
+// Usage (every path is an argument; nothing refers to a developer machine):
+//
+//   dotnet run -- <DummyDll dir> <output> --game-version <x.y.z> --source-region <cn|tw|kr>
+//       --decisions <master_key_decisions.json> [--provenance <text>]
+//       [--resolve-nested-refs] [--allow-undecided-collisions]
+//
+// <output> is a bundle set directory (Data/structures/<game-version>/), or a path ending in
+// .json for the bundle file itself; manifest.json is written next to the bundle.
+//
+// Exit codes: 0 written; 1 input missing; 2 usage; 3 a master-key collision has no
+// matching decision; 4 refs left unresolved under --resolve-nested-refs.
 
-var dummyDll = args.Length > 0 ? args[0] : defaultDummyDll;
-var output = args.Length > 1 ? args[1] : defaultOutput;
-var assemblyPath = Path.Combine(dummyDll, "Assembly-CSharp.dll");
+var options = Options.Parse(args);
+if (options == null)
+{
+    Console.Error.WriteLine(Options.Usage);
+    return 2;
+}
+
+var assemblyPath = Path.Combine(options.DummyDll, "Assembly-CSharp.dll");
 if (!File.Exists(assemblyPath))
 {
     Console.Error.WriteLine($"Assembly-CSharp.dll not found: {assemblyPath}");
     return 1;
 }
+if (!File.Exists(options.Decisions))
+{
+    Console.Error.WriteLine($"Decisions file not found: {options.Decisions}");
+    return 1;
+}
+var decisions = MasterKeyDecisions.Load(options.Decisions);
 
 var resolver = new DefaultAssemblyResolver();
-resolver.AddSearchDirectory(dummyDll);
+resolver.AddSearchDirectory(options.DummyDll);
 var readerParameters = new ReaderParameters { AssemblyResolver = resolver };
 var assembly = AssemblyDefinition.ReadAssembly(assemblyPath, readerParameters);
 
@@ -31,7 +52,8 @@ var roots = allTypes.Values
     .OrderBy(t => t.FullName, StringComparer.Ordinal)
     .ToList();
 
-var generator = new SchemaGenerator(allTypes);
+var names = new TypeNames(options.ResolveNestedRefs);
+var generator = new SchemaGenerator(allTypes, names);
 foreach (var root in roots)
 {
     generator.Include(root);
@@ -41,12 +63,55 @@ var schemas = generator.Schemas
     .OrderBy(node => QualifiedName(node), StringComparer.Ordinal)
     .ToArray();
 
-var master = roots
+// Every key a master type yields, with every type that yields it, in the order the keys
+// first appear (roots in ordinal full-name order): the bundle's master map order.
+var candidates = roots
     .Where(IsMasterType)
-    .SelectMany(t => MasterKeys(t.Name).Select(key => new KeyValuePair<string, string>(key, t.FullName)))
+    .SelectMany(t => MasterKeys(t.Name).Select(key => new KeyValuePair<string, string>(key, names.RefName(t))))
     .Where(kv => !string.IsNullOrWhiteSpace(kv.Key))
     .GroupBy(kv => kv.Key, StringComparer.Ordinal)
-    .ToDictionary(g => g.Key, g => g.First().Value, StringComparer.Ordinal);
+    .Select(g => (Key: g.Key, Types: g.Select(kv => kv.Value).Distinct(StringComparer.Ordinal)
+        .OrderBy(n => n, StringComparer.Ordinal).ToList()))
+    .ToList();
+
+var master = new JsonObject();
+var collisions = new JsonObject();
+var problems = new List<string>();
+foreach (var (key, types) in candidates)
+{
+    if (types.Count == 1)
+    {
+        master[key] = types[0];
+        continue;
+    }
+    var chosen = decisions.Resolve(key, types, out var problem);
+    if (chosen == null)
+    {
+        problems.Add(problem!);
+        if (!options.AllowUndecidedCollisions)
+        {
+            continue;
+        }
+        // The rule before decisions were explicit: the first full name in ordinal order.
+        chosen = types[0];
+        Console.Error.WriteLine($"warning: {problem}; using {chosen} (--allow-undecided-collisions)");
+    }
+    master[key] = chosen;
+    collisions[key] = chosen;
+}
+foreach (var unused in decisions.Unused())
+{
+    Console.Error.WriteLine($"warning: decision for master key {unused} matches no collision in this DLL");
+}
+if (problems.Count > 0 && !options.AllowUndecidedCollisions)
+{
+    Console.Error.WriteLine("Master-key collisions without a matching decision (add or fix them in the decisions file):");
+    foreach (var problem in problems)
+    {
+        Console.Error.WriteLine($"  {problem}");
+    }
+    return 3;
+}
 
 var api = new JsonArray
 {
@@ -76,17 +141,141 @@ var api = new JsonArray
 var bundle = new JsonObject
 {
     ["schemas"] = new JsonArray(schemas.Select(n => n.DeepClone()).ToArray()),
-    ["master"] = JsonSerializer.SerializeToNode(master, JsonOptions())!,
+    ["master"] = master,
     ["api"] = api
 };
 
-Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
-File.WriteAllText(output, bundle.ToJsonString(JsonOptions()) + Environment.NewLine);
-Console.WriteLine($"Wrote {output}");
+// Link check: every name the bundle uses must be a schema it defines (the runtime
+// registers each record under its qualified and its short name).
+var defined = new HashSet<string>(StringComparer.Ordinal);
+foreach (var schema in schemas)
+{
+    defined.Add(QualifiedName(schema));
+    defined.Add(schema.AsObject()["name"]?.GetValue<string>() ?? "");
+}
+var unresolved = new SortedSet<string>(StringComparer.Ordinal);
+foreach (var schema in schemas)
+{
+    CollectRefs(schema, unresolved, defined);
+}
+foreach (var (_, value) in master)
+{
+    var name = value!.GetValue<string>();
+    if (!defined.Contains(name))
+    {
+        unresolved.Add(name);
+    }
+}
+foreach (var mapping in api)
+{
+    foreach (var field in mapping!["fields"]!.AsArray())
+    {
+        var name = field!["schema"]!.GetValue<string>();
+        if (!defined.Contains(name))
+        {
+            unresolved.Add(name);
+        }
+    }
+}
+if (unresolved.Count > 0)
+{
+    Console.Error.WriteLine($"{unresolved.Count} ref(s) name no schema in the bundle; their values pass through unrestored:");
+    foreach (var name in unresolved)
+    {
+        Console.Error.WriteLine($"  {name}");
+    }
+    if (options.ResolveNestedRefs)
+    {
+        return 4;
+    }
+    Console.Error.WriteLine("(--resolve-nested-refs emits nested types under resolvable names; it changes the restored output of those values)");
+}
+
+var bundlePath = options.BundlePath;
+var setDir = Path.GetDirectoryName(Path.GetFullPath(bundlePath))!;
+Directory.CreateDirectory(setDir);
+File.WriteAllText(bundlePath, bundle.ToJsonString(JsonOptions()) + Environment.NewLine);
+
+// The runtime finds the bundle's digest under its set name, whatever the file is called.
+var digests = new JsonObject();
+foreach (var (file, path) in new[]
+{
+    ("master.avsc", Path.Combine(setDir, "master.avsc")),
+    ("suite.avsc", Path.Combine(setDir, "suite.avsc")),
+    ("nuverse_schema_bundle.json", bundlePath),
+})
+{
+    if (File.Exists(path))
+    {
+        digests[file] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+    }
+}
+var manifest = new JsonObject
+{
+    ["gameVersion"] = options.GameVersion,
+    ["sourceRegion"] = options.SourceRegion,
+    ["provenance"] = options.Provenance,
+    ["sha256"] = digests,
+    ["resolveNestedRefs"] = options.ResolveNestedRefs,
+    ["masterKeyCollisions"] = collisions,
+    ["unresolvedRefs"] = new JsonArray(unresolved.Select(n => (JsonNode)JsonValue.Create(n)!).ToArray())
+};
+var manifestPath = Path.Combine(setDir, "manifest.json");
+File.WriteAllText(manifestPath, manifest.ToJsonString(JsonOptions()) + Environment.NewLine);
+
+Console.WriteLine($"Wrote {bundlePath}");
+Console.WriteLine($"Wrote {manifestPath} (sha256 of {digests.Count} file(s); copy master.avsc/suite.avsc in first, or rerun after)");
 Console.WriteLine($"Schemas: {schemas.Length}");
-Console.WriteLine($"Master mappings: {master.Count}");
+Console.WriteLine($"Master mappings: {master.Count} ({collisions.Count} collision(s) decided)");
 Console.WriteLine($"API mappings: {api.Count}");
+Console.WriteLine($"Unresolved refs: {unresolved.Count}");
 return 0;
+
+static void CollectRefs(JsonNode? node, SortedSet<string> unresolved, HashSet<string> defined)
+{
+    switch (node)
+    {
+        case JsonValue value when value.TryGetValue<string>(out var name):
+            if (!IsPrimitive(name) && !defined.Contains(name))
+            {
+                unresolved.Add(name);
+            }
+            break;
+        case JsonArray array:
+            foreach (var item in array)
+            {
+                CollectRefs(item, unresolved, defined);
+            }
+            break;
+        case JsonObject obj:
+            var type = obj["type"];
+            if (type is JsonValue t && t.TryGetValue<string>(out var kind))
+            {
+                switch (kind)
+                {
+                    case "record":
+                        foreach (var field in obj["fields"]?.AsArray() ?? new JsonArray())
+                        {
+                            CollectRefs(field?["type"], unresolved, defined);
+                        }
+                        return;
+                    case "array":
+                        CollectRefs(obj["items"], unresolved, defined);
+                        return;
+                    case "map":
+                        CollectRefs(obj["values"], unresolved, defined);
+                        return;
+                }
+            }
+            CollectRefs(type, unresolved, defined);
+            break;
+    }
+}
+
+static bool IsPrimitive(string name)
+{
+    return name is "null" or "boolean" or "int" or "long" or "float" or "double" or "bytes" or "string";
+}
 
 static IEnumerable<TypeDefinition> FlattenTypes(TypeDefinition type)
 {
@@ -230,12 +419,14 @@ static JsonSerializerOptions JsonOptions()
 sealed class SchemaGenerator
 {
     private readonly Dictionary<string, TypeDefinition> _types;
+    private readonly TypeNames _names;
     private readonly Dictionary<string, JsonObject> _schemas = new(StringComparer.Ordinal);
     private readonly HashSet<string> _visiting = new(StringComparer.Ordinal);
 
-    public SchemaGenerator(Dictionary<string, TypeDefinition> types)
+    public SchemaGenerator(Dictionary<string, TypeDefinition> types, TypeNames names)
     {
         _types = types;
+        _names = names;
     }
 
     public IEnumerable<JsonObject> Schemas => _schemas.Values;
@@ -251,7 +442,7 @@ sealed class SchemaGenerator
         {
             ["type"] = "record",
             ["name"] = type.Name,
-            ["namespace"] = NamespaceOf(type),
+            ["namespace"] = _names.Namespace(type),
         };
         _schemas[type.FullName] = schema;
 
@@ -365,7 +556,7 @@ sealed class SchemaGenerator
         if (resolved != null && _types.ContainsKey(resolved.FullName))
         {
             Include(resolved);
-            return JsonValue.Create(resolved.FullName)!;
+            return JsonValue.Create(_names.RefName(resolved))!;
         }
         return JsonValue.Create("string")!;
     }
@@ -380,16 +571,6 @@ sealed class SchemaGenerator
         {
             return _types.GetValueOrDefault(type.FullName);
         }
-    }
-
-    private static string NamespaceOf(TypeDefinition type)
-    {
-        if (!string.IsNullOrEmpty(type.Namespace))
-        {
-            return type.Namespace;
-        }
-        var idx = type.FullName.LastIndexOf('.');
-        return idx > 0 ? type.FullName[..idx] : "";
     }
 
     private static IEnumerable<FieldDefinition> MessagePackFields(TypeDefinition type)
@@ -442,3 +623,170 @@ sealed class SchemaGenerator
 }
 
 readonly record struct MsgpackKey(bool HasKey, int? IntKey, string? StringKey);
+
+/// How a type is named in the bundle. Legacy (the committed bundles): a record's
+/// namespace is its namespace, or for a nested type the part of its full name before the
+/// last '.', and a ref is the Cecil full name, which writes a nested type as
+/// Outer/Inner, so refs to nested types never resolve. With resolveNested, a nested
+/// type's namespace is its declaring type's qualified name and refs use the same
+/// qualified name, so every ref resolves.
+sealed class TypeNames
+{
+    private readonly bool _resolveNested;
+
+    public TypeNames(bool resolveNested)
+    {
+        _resolveNested = resolveNested;
+    }
+
+    public string Namespace(TypeDefinition type)
+    {
+        if (_resolveNested && type.IsNested)
+        {
+            return RefName(type.DeclaringType);
+        }
+        if (!string.IsNullOrEmpty(type.Namespace))
+        {
+            return type.Namespace;
+        }
+        var idx = type.FullName.LastIndexOf('.');
+        return idx > 0 ? type.FullName[..idx] : "";
+    }
+
+    public string RefName(TypeDefinition type)
+    {
+        if (_resolveNested && type.IsNested)
+        {
+            return $"{RefName(type.DeclaringType)}.{type.Name}";
+        }
+        return type.FullName;
+    }
+}
+
+/// master_key_decisions.json: for every master key several master types yield, the type
+/// it restores with and the exact candidate set the decision was made for.
+sealed class MasterKeyDecisions
+{
+    private readonly Dictionary<string, (string Use, List<string> Candidates)> _decisions;
+    private readonly HashSet<string> _used = new(StringComparer.Ordinal);
+
+    private MasterKeyDecisions(Dictionary<string, (string, List<string>)> decisions)
+    {
+        _decisions = decisions;
+    }
+
+    public static MasterKeyDecisions Load(string path)
+    {
+        var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        var decisions = new Dictionary<string, (string, List<string>)>(StringComparer.Ordinal);
+        foreach (var (key, value) in root["decisions"]!.AsObject())
+        {
+            var use = value!["use"]!.GetValue<string>();
+            var candidates = value["candidates"]!.AsArray()
+                .Select(c => c!.GetValue<string>())
+                .OrderBy(c => c, StringComparer.Ordinal)
+                .ToList();
+            decisions[key] = (use, candidates);
+        }
+        return new MasterKeyDecisions(decisions);
+    }
+
+    /// The type `key` restores with, or null (and why) when no decision matches `types`
+    /// (sorted ordinal) exactly.
+    public string? Resolve(string key, List<string> types, out string? problem)
+    {
+        problem = null;
+        if (!_decisions.TryGetValue(key, out var decision))
+        {
+            problem = $"{key}: no decision among {string.Join(", ", types)}";
+            return null;
+        }
+        _used.Add(key);
+        if (!decision.Candidates.SequenceEqual(types, StringComparer.Ordinal))
+        {
+            problem = $"{key}: decided among {string.Join(", ", decision.Candidates)} but the DLL has {string.Join(", ", types)}";
+            return null;
+        }
+        if (!types.Contains(decision.Use, StringComparer.Ordinal))
+        {
+            problem = $"{key}: decision {decision.Use} is not a candidate";
+            return null;
+        }
+        return decision.Use;
+    }
+
+    /// Decisions no collision of this DLL used (stale, or for another version).
+    public IEnumerable<string> Unused()
+    {
+        return _decisions.Keys.Where(k => !_used.Contains(k)).OrderBy(k => k, StringComparer.Ordinal);
+    }
+}
+
+sealed class Options
+{
+    public const string Usage =
+        "usage: nuverse_schema_generator <DummyDll dir> <output dir | bundle .json> "
+        + "--game-version <x.y.z> --source-region <cn|tw|kr> --decisions <master_key_decisions.json> "
+        + "[--provenance <text>] [--resolve-nested-refs] [--allow-undecided-collisions]";
+
+    public string DummyDll { get; private init; } = "";
+    public string BundlePath { get; private init; } = "";
+    public string GameVersion { get; private init; } = "";
+    public string SourceRegion { get; private init; } = "";
+    public string Decisions { get; private init; } = "";
+    public string Provenance { get; private init; } = "";
+    public bool ResolveNestedRefs { get; private init; }
+    public bool AllowUndecidedCollisions { get; private init; }
+
+    public static Options? Parse(string[] args)
+    {
+        var positional = new List<string>();
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var flags = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--game-version" or "--source-region" or "--decisions" or "--provenance":
+                    if (i + 1 >= args.Length)
+                    {
+                        return null;
+                    }
+                    values[args[i]] = args[++i];
+                    break;
+                case "--resolve-nested-refs" or "--allow-undecided-collisions":
+                    flags.Add(args[i]);
+                    break;
+                default:
+                    if (args[i].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        return null;
+                    }
+                    positional.Add(args[i]);
+                    break;
+            }
+        }
+        if (positional.Count != 2
+            || !values.TryGetValue("--game-version", out var gameVersion)
+            || !values.TryGetValue("--source-region", out var sourceRegion)
+            || !values.TryGetValue("--decisions", out var decisions))
+        {
+            return null;
+        }
+        var output = positional[1];
+        var bundlePath = output.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+            ? output
+            : Path.Combine(output, "nuverse_schema_bundle.json");
+        return new Options
+        {
+            DummyDll = positional[0],
+            BundlePath = bundlePath,
+            GameVersion = gameVersion,
+            SourceRegion = sourceRegion,
+            Decisions = decisions,
+            Provenance = values.GetValueOrDefault("--provenance", $"{sourceRegion} {gameVersion} DummyDll"),
+            ResolveNestedRefs = flags.Contains("--resolve-nested-refs"),
+            AllowUndecidedCollisions = flags.Contains("--allow-undecided-collisions"),
+        };
+    }
+}

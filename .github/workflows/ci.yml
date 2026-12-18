@@ -24,7 +24,7 @@ jobs:
     secrets:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
-      extra-directories: tools/ent_generator
+      extra-directories: tools/schemagen
       coverage: true
       msrv: "1.94"
       postgres-image: docker.io/library/postgres:17-alpine
@@ -60,6 +60,28 @@ jobs:
           name: coverage-python
           path: coverage/
           retention-days: 3
+
+  # Single schema source (docs/schema.md): the committed schema_info.json, Ent schemas and
+  # master table DDL must be exactly what tools/schemagen makes of src/models and
+  # tools/schemagen/overrides.yaml. Regenerates them and fails on any change.
+  schema:
+    name: Schema drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Regenerate
+        run: cargo run --locked --manifest-path tools/schemagen/Cargo.toml
+      - name: Fail on drift
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            git --no-pager diff --stat
+            echo "::error::Generated schema files are out of date: run 'cargo run --manifest-path tools/schemagen/Cargo.toml' and commit the result"
+            exit 1
+          fi
 
   sonar:
     name: Sonar
@@ -101,7 +123,7 @@ jobs:
   ci-ok:
     name: CI OK # the only required status check
     if: always()
-    needs: [rust, tools, sonar, docker, workflows]
+    needs: [rust, tools, schema, sonar, docker, workflows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -37,6 +37,10 @@ pub struct NuverseSchemaStore {
     registry: Arc<Registry>,
     master: HashMap<String, String>,
     api: Vec<ApiSchemaMapping>,
+    /// Names the bundle refers to (field types, master map, API mappings)
+    /// that no schema in it defines, sorted. A value typed by one is kept
+    /// unrestored.
+    unresolved: Vec<String>,
 }
 
 type Registry = HashMap<String, Arc<Schema>>;
@@ -109,12 +113,31 @@ impl NuverseSchemaStore {
         for schema in &bundle.schemas {
             builder.parse_root(schema)?;
         }
-        let registry = builder.finish();
+        let (registry, mut refs) = builder.finish();
+        refs.extend(bundle.master.values().cloned());
+        for mapping in &bundle.api {
+            refs.extend(mapping.schema.iter().cloned());
+            refs.extend(mapping.fields.iter().map(|field| field.schema.clone()));
+        }
+        let unresolved = refs
+            .into_iter()
+            .filter(|name| !registry.contains_key(name))
+            .collect();
         Ok(Self {
             registry: Arc::new(registry),
             master: bundle.master,
             api: bundle.api,
+            unresolved,
         })
+    }
+
+    /// The names the bundle refers to (field types, master map entries, API
+    /// mappings) that no schema in it defines, sorted and deduplicated. A
+    /// value typed by one passes through unrestored, so a non-empty list is
+    /// a defect of the bundle's generator (a nested type's ref, for one),
+    /// reported when the bundle is loaded.
+    pub fn unresolved_refs(&self) -> &[String] {
+        &self.unresolved
     }
 
     pub fn restore_master_msgpack(
@@ -320,6 +343,9 @@ fn path_matches(pattern: &str, path: &str) -> bool {
 #[derive(Default)]
 struct SchemaBuilder {
     registry: Registry,
+    /// Every non-primitive type name a schema referred to before it was
+    /// defined (it may be defined later in the bundle).
+    refs: std::collections::BTreeSet<String>,
 }
 
 impl SchemaBuilder {
@@ -486,7 +512,7 @@ impl SchemaBuilder {
         Ok(Field { name, ty, key })
     }
 
-    fn primitive_or_ref(&self, name: &str) -> Arc<Schema> {
+    fn primitive_or_ref(&mut self, name: &str) -> Arc<Schema> {
         match name {
             "null" => NULL_NODE.clone(),
             "boolean" => BOOLEAN_NODE.clone(),
@@ -500,6 +526,7 @@ impl SchemaBuilder {
                 if let Some(schema) = self.registry.get(name) {
                     return schema.clone();
                 }
+                self.refs.insert(name.to_string());
                 // An unresolved ref carries its target name, so it cannot be a
                 // shared canonical node.
                 Arc::new(Schema {
@@ -517,8 +544,9 @@ impl SchemaBuilder {
         }
     }
 
-    fn finish(self) -> Registry {
-        self.registry
+    /// The registry, and every name referred to before its definition.
+    fn finish(self) -> (Registry, std::collections::BTreeSet<String>) {
+        (self.registry, self.refs)
     }
 }
 
@@ -1062,6 +1090,72 @@ mod tests {
                 {"id": 3, "kind": null, "name": "three"}
             ])
         );
+    }
+
+    #[test]
+    fn reports_refs_no_schema_defines() {
+        let store = NuverseSchemaStore::from_bundle(NuverseSchemaBundle {
+            schemas: vec![
+                // A forward ref that is defined later resolves.
+                json!({"type": "record", "name": "Outer", "namespace": "Sekai", "fields": [
+                    {"name": "inner", "type": "Sekai.Inner", "msgpack_key": 0},
+                    {"name": "nested", "type": ["null", "Sekai.Outer/Nested"], "msgpack_key": 1}
+                ]}),
+                json!({"type": "record", "name": "Inner", "namespace": "Sekai", "fields": []}),
+            ],
+            master: HashMap::from([
+                ("outers".to_string(), "Sekai.Outer".to_string()),
+                ("gone".to_string(), "Sekai.Gone".to_string()),
+            ]),
+            api: vec![ApiSchemaMapping {
+                path: "/x".to_string(),
+                schema: Some("Sekai.ApiGone".to_string()),
+                fields: vec![ApiFieldMapping {
+                    selector: "a[]".to_string(),
+                    schema: "Sekai.Inner".to_string(),
+                }],
+            }],
+        })
+        .unwrap();
+        assert_eq!(
+            store.unresolved_refs(),
+            ["Sekai.ApiGone", "Sekai.Gone", "Sekai.Outer/Nested"]
+        );
+        // The unresolved field passes through; the resolved one is restored.
+        let restored = restore_json(
+            store.schema("Sekai.Outer").unwrap(),
+            json!([[], [1, 2]]),
+            &store.registry,
+        )
+        .unwrap();
+        assert_eq!(restored, json!({"inner": {}, "nested": [1, 2]}));
+    }
+
+    #[test]
+    fn committed_bundles_report_their_nested_type_refs() {
+        // The generator used to emit a nested type's ref as `Outer/Inner`
+        // while defining the record as `<namespace>.Inner`: these values have
+        // always passed through unrestored. Pinned so a bundle that changes
+        // the list is noticed (their output would change).
+        let legacy = [
+            "Sekai.ApiData.MasterMysekaiFixture/MasterGridSize",
+            "Sekai.UserBoostItemRequest/Cost",
+            "Sekai.UserCardMasterLessonResponse/UserMasterLessonReward",
+            "Sekai.UserGamedata/PaidUnitPrice",
+            "Sekai.UserStoryRecommendResponse/UserStoryRecommend",
+            "Sekai.UserVirtualLiveChannelResponse/ChannelResponse",
+        ];
+        for version in ["6.0.0", "6.4.0"] {
+            let data = std::fs::read(format!(
+                "Data/structures/{version}/nuverse_schema_bundle.json"
+            ))
+            .unwrap();
+            let store = NuverseSchemaStore::from_slice(&data).unwrap();
+            assert!(!store.unresolved_refs().is_empty(), "{version}");
+            for name in store.unresolved_refs() {
+                assert!(legacy.contains(&name.as_str()), "{version}: {name}");
+            }
+        }
     }
 
     #[test]

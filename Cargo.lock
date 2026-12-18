@@ -1393,6 +1393,7 @@ dependencies = [
  "sekai-crypto",
  "sekai-http",
  "sekai-internal",
+ "sekai-schema",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -3430,6 +3431,10 @@ dependencies = [
  "tokio",
  "tower",
 ]
+
+[[package]]
+name = "sekai-schema"
+version = "0.0.0"
 
 [[package]]
 name = "semver"

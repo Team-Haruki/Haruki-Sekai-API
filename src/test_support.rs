@@ -182,3 +182,52 @@ pub(crate) fn remote_router(
         .unwrap(),
     )
 }
+
+/// Write a Nuverse schema bundle set `<dir>/<name>/` (`manifest.json` with
+/// `game_version`, `source_region` and the bundle's sha256, plus
+/// `nuverse_schema_bundle.json`) whose one master table `things` restores
+/// position 0 as `field`, so tests can tell sets apart ([`restored_field`]).
+/// Returns the bundle file's path.
+pub(crate) fn write_schema_set(
+    dir: &std::path::Path,
+    name: &str,
+    game_version: &str,
+    source_region: &str,
+    field: &str,
+) -> std::path::PathBuf {
+    use sha2::Digest as _;
+    let set = dir.join(name);
+    std::fs::create_dir_all(&set).unwrap();
+    let bundle = serde_json::json!({
+        "schemas": [{"type": "record", "name": "Thing", "namespace": "Sekai", "fields": [
+            {"name": field, "type": "int", "msgpack_key": 0}
+        ]}],
+        "master": {"things": "Sekai.Thing"},
+        "api": []
+    });
+    let bytes = serde_json::to_vec_pretty(&bundle).unwrap();
+    let path = set.join(crate::client::schema_bundles::BUNDLE_FILE);
+    std::fs::write(&path, &bytes).unwrap();
+    let manifest = serde_json::json!({
+        "gameVersion": game_version,
+        "sourceRegion": source_region,
+        "provenance": "test",
+        "sha256": {"nuverse_schema_bundle.json": hex::encode(sha2::Sha256::digest(&bytes))}
+    });
+    std::fs::write(
+        set.join(crate::client::schema_bundles::MANIFEST_FILE),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+/// The field a [`write_schema_set`] store restores `things` position 0 as.
+pub(crate) fn restored_field(
+    store: &Arc<crate::client::nuverse_schema::NuverseSchemaStore>,
+) -> String {
+    let row = store
+        .restore_master_row("things", serde_json::json!([1]))
+        .unwrap();
+    row.as_object().unwrap().keys().next().unwrap().clone()
+}

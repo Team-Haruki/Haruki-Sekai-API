@@ -3,12 +3,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::{info, warn};
 
 use super::MasterUpdater;
 use crate::client::helper::stream_response_to_file;
+use crate::client::nuverse_schema::NuverseSchemaStore;
 use crate::client::protocol::MasterPayload;
 use crate::client::LoginResponse;
 use crate::config::ServerRegion;
@@ -94,20 +96,33 @@ impl MasterUpdater {
             .ctx
             .protocol()
             .master_payloads(login, &self.ctx.config().nuverse_master_data_url);
+        // The bundle of the version being produced, not of the one the
+        // region is on (a directory-mode region loads its set; the region's
+        // own selection follows the version it sends).
+        let schema = match self.ctx.protocol().uses_schema_bundle() {
+            true => self.ctx.schema_for_master(&login.data_version).await,
+            false => None,
+        };
         for (index, payload) in master_payloads.iter().enumerate() {
             match payload {
                 MasterPayload::ApiPath(api_path) => {
                     let cipher = staging.file(&format!("split-{}.bin", index));
                     let bytes = payloads.fetch_split(api_path, &cipher).await?;
                     crate::telemetry::master_download_bytes(self.region, bytes);
-                    produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
+                    produced.extend(
+                        self.decode_master_payload_with(&cipher, master_dir, schema.as_ref())
+                            .await?,
+                    );
                     let _ = tokio::fs::remove_file(&cipher).await;
                 }
                 MasterPayload::CdnUrl(url) => {
                     let cipher = staging.file("nuverse.bin");
                     let bytes = self.download_nuverse_master(url, &cipher).await?;
                     crate::telemetry::master_download_bytes(self.region, bytes);
-                    produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
+                    produced.extend(
+                        self.decode_master_payload_with(&cipher, master_dir, schema.as_ref())
+                            .await?,
+                    );
                 }
             }
         }
@@ -116,16 +131,18 @@ impl MasterUpdater {
 
     /// Decrypt a staged payload through a streaming reader and walk it
     /// table by table (rows streamed for array tables) into `master_dir`,
-    /// with Nuverse schema restoration when this region has a schema store.
+    /// with Nuverse schema restoration through `schema` (the bundle of the
+    /// version being produced) when the region's family uses one.
     /// Runs on the blocking pool; the in-memory footprint is one row of the
     /// largest table plus fixed buffers. Returns the names of the files written.
-    pub(super) async fn decode_master_payload(
+    pub(super) async fn decode_master_payload_with(
         &self,
         cipher_path: &Path,
         master_dir: &str,
+        schema: Option<&Arc<NuverseSchemaStore>>,
     ) -> Result<HashSet<String>, AppError> {
         let cryptor = self.ctx.master_cryptor()?;
-        let schema = self.ctx.protocol().master_schema(self.ctx.schema());
+        let schema = self.ctx.protocol().master_schema(schema);
         let cipher_path = cipher_path.to_path_buf();
         let master_dir = PathBuf::from(master_dir);
         let region_upper = self.region.as_str().to_uppercase();
@@ -156,8 +173,20 @@ impl MasterUpdater {
         .map_err(|e| AppError::Internal(format!("master decode task: {}", e)))?
     }
 
+    /// [`Self::decode_master_payload_with`] the bundle loaded now.
+    #[cfg(test)]
+    pub(super) async fn decode_master_payload(
+        &self,
+        cipher_path: &Path,
+        master_dir: &str,
+    ) -> Result<HashSet<String>, AppError> {
+        let schema = self.ctx.schema();
+        self.decode_master_payload_with(cipher_path, master_dir, schema.as_ref())
+            .await
+    }
+
     /// Download the Nuverse master blob into `dest` with a bounded retry. The
-    /// body streams to disk; decoding happens in `decode_master_payload`.
+    /// body streams to disk; decoding happens in `decode_master_payload_with`.
     pub(super) async fn download_nuverse_master(
         &self,
         url: &str,

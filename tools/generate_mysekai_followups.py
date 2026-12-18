@@ -3,7 +3,8 @@
 Source: middlered/sekay v7.0.0_ios, il2cpp_analysis.zip/dump/dump.cs.
 Run from the extracted archive directory (containing dump/dump.cs):
 python3 /path/to/repository/tools/generate_mysekai_followups.py [--source "JP 7.0.0"]
-Then run tools/ent_generator and copy schema_info_generated.json to schema_info.json.
+Then add each new table's master file stem to tools/schemagen/overrides.yaml and run
+cargo run --manifest-path tools/schemagen/Cargo.toml (see docs/schema.md).
 """
 
 import argparse
@@ -18,7 +19,8 @@ DEFAULT_SOURCE = "JP 7.0.0"
 
 
 def model_file_stem(name):
-    """Pluralize the lowercased class name like tools/ent_generator names the table."""
+    """Model file name: the table tools/schemagen makes of the class name (enough of the
+    sekai_schema::naming::pluralize rule for the classes this script generates)."""
     stem = name.lower()
     if stem.endswith("y") and stem[-2:] not in ("ay", "ey", "oy", "uy"):
         return f"{stem[:-1]}ies"
