@@ -56,7 +56,7 @@ name = "haruki-sekai-api"
 # Stays a literal: the release gate checks the tag against it (v<version>, or
 # v<version>-<commit> for a test build; docs/release-7.0.0.md). The crates under
 # crates/ stay 0.0.0: internal, never published, versioned with this package.
-version = "7.0.0"
+version = "7.1.0"
 edition.workspace = true
 authors.workspace = true
 description = "Haruki Sekai API - Rust Edition"
