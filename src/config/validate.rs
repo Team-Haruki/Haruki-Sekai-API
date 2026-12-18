@@ -268,6 +268,25 @@ impl Config {
         }
     }
 
+    /// The start-up reminder for a relay that listens on the unspecified
+    /// address inside a container, where the port mapping decides who can
+    /// reach it.
+    fn relay_container_reminder(&self, in_container: bool) -> Option<String> {
+        let addr = self
+            .egress_relay
+            .as_ref()?
+            .listen
+            .trim()
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|addr| in_container && addr.ip().is_unspecified())?;
+        Some(format!(
+            "egress_relay listens on {addr} inside a container: publish its port on a private \
+             (VPN) address only, for example <private ip>:{port}:{port}",
+            port = addr.port()
+        ))
+    }
+
     fn check_relay(&self, in_container: bool, problems: &mut Problems) {
         let Some(relay) = &self.egress_relay else {
             problems.push(
@@ -604,10 +623,9 @@ fn cleartext_public_host(url: &str) -> Option<String> {
 /// Loopback, RFC 1918, CGNAT (100.64.0.0/10, tailnet addresses), link-local,
 /// IPv6 unique local (fc00::/7, tailnet) and link-local addresses.
 /// Whether this process runs in a container (Docker's `/.dockerenv`,
-/// Podman's `/run/.containerenv`).
-fn running_in_container() -> bool {
-    std::path::Path::new("/.dockerenv").exists()
-        || std::path::Path::new("/run/.containerenv").exists()
+/// Podman's `/run/.containerenv`), looking under `root`.
+fn running_in_container(root: &std::path::Path) -> bool {
+    root.join(".dockerenv").exists() || root.join("run/.containerenv").exists()
 }
 
 pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
@@ -663,21 +681,10 @@ impl ConfigFile {
         for deprecated in self.config.deprecations(program) {
             warn!("Deprecated: {}", deprecated);
         }
-        let in_container = running_in_container();
-        if program == Program::Relay && in_container {
-            if let Some(addr) = self
-                .config
-                .egress_relay
-                .as_ref()
-                .and_then(|relay| relay.listen.trim().parse::<SocketAddr>().ok())
-                .filter(|addr| addr.ip().is_unspecified())
-            {
-                info!(
-                    "egress_relay listens on {} inside a container: publish its port on a                      private (VPN) address only, for example <private ip>:{}:{}",
-                    addr,
-                    addr.port(),
-                    addr.port()
-                );
+        let in_container = running_in_container(std::path::Path::new("/"));
+        if program == Program::Relay {
+            if let Some(reminder) = self.config.relay_container_reminder(in_container) {
+                info!("{}", reminder);
             }
         }
         let problems = self.config.validate_for(program, in_container);

@@ -574,6 +574,39 @@ fn a_relay_in_a_container_may_listen_on_the_unspecified_address() {
         problems(&relay("100.64.0.1:9996"), true),
         Vec::<String>::new()
     );
+
+    let reminder = |listen: &str, in_container: bool| {
+        load(&relay(listen))
+            .config
+            .relay_container_reminder(in_container)
+    };
+    let text = reminder("0.0.0.0:9996", true).unwrap();
+    assert!(
+        text.contains("0.0.0.0:9996") && text.contains(":9996:9996"),
+        "{text}"
+    );
+    assert!(reminder("[::]:9996", true).is_some());
+    assert_eq!(reminder("0.0.0.0:9996", false), None);
+    assert_eq!(reminder("100.64.0.1:9996", true), None);
+    assert_eq!(reminder("relay:9996", true), None);
+    assert_eq!(
+        load("backend: {}").config.relay_container_reminder(true),
+        None
+    );
+}
+
+#[test]
+fn a_container_is_recognised_by_its_marker_file() {
+    let root =
+        std::env::temp_dir().join(format!("haruki_container_probe_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("run")).unwrap();
+    assert!(!running_in_container(&root));
+    std::fs::write(root.join("run/.containerenv"), "").unwrap();
+    assert!(running_in_container(&root));
+    std::fs::remove_file(root.join("run/.containerenv")).unwrap();
+    std::fs::write(root.join(".dockerenv"), "").unwrap();
+    assert!(running_in_container(&root));
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// The existing forwarding-to-standby warning is now a problem like the
