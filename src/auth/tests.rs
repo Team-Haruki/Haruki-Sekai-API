@@ -53,6 +53,8 @@ struct FakeIssuer {
     url: String,
     reply: Arc<Mutex<(u16, String)>>,
     delay: Arc<Mutex<Duration>>,
+    /// Set: the next requests wait for [`Self::release`] before answering.
+    hold: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     hits: Arc<AtomicUsize>,
 }
 
@@ -60,18 +62,26 @@ impl FakeIssuer {
     async fn new(body: String) -> Self {
         let reply = Arc::new(Mutex::new((200, body)));
         let delay = Arc::new(Mutex::new(Duration::ZERO));
+        let hold = Arc::new(Mutex::new(None::<Arc<tokio::sync::Semaphore>>));
         let hits = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new().route(
             "/.well-known/jwks.json",
             axum::routing::get({
-                let (reply, delay, hits) = (reply.clone(), delay.clone(), hits.clone());
+                let (reply, delay, hold, hits) =
+                    (reply.clone(), delay.clone(), hold.clone(), hits.clone());
                 move || {
-                    let (reply, delay, hits) = (reply.clone(), delay.clone(), hits.clone());
+                    let (reply, delay, hold, hits) =
+                        (reply.clone(), delay.clone(), hold.clone(), hits.clone());
                     async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        // The reply as of the request: a change during the
-                        // delay is for the next one.
+                        // The reply as of the request (decided before it
+                        // counts as a hit): a change while it waits is for
+                        // the next one.
                         let (status, body) = reply.lock().clone();
+                        let held = hold.lock().clone();
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if let Some(held) = held {
+                            held.acquire().await.unwrap().forget();
+                        }
                         let wait = *delay.lock();
                         tokio::time::sleep(wait).await;
                         (
@@ -88,7 +98,20 @@ impl FakeIssuer {
             url,
             reply,
             delay,
+            hold,
             hits,
+        }
+    }
+
+    /// Hold the next requests until [`Self::release`].
+    fn hold(&self) {
+        *self.hold.lock() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// Answer the held requests; later ones are answered at once.
+    fn release(&self) {
+        if let Some(held) = self.hold.lock().take() {
+            held.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
         }
     }
 
@@ -622,27 +645,44 @@ async fn a_scheduled_fetch_never_delays_a_rotated_key() {
 #[tokio::test]
 async fn a_fetch_running_before_the_token_arrived_is_not_its_own() {
     let issuer = issuer_with(&[rsa_a()]).await;
-    let hydra = Arc::new(hydra(settings(issuer.jwks_url())).await);
+    // The held fetch must not time out however slowly a loaded machine
+    // runs this test: the order comes from the sync points below.
+    let mut patient = settings(issuer.jwks_url());
+    patient.jwks_timeout = Duration::from_secs(60);
+    let hydra = Arc::new(hydra(patient).await);
     assert_eq!(issuer.hits(), 1);
-    // A scheduled fetch is running (slowly) on the old set.
-    *issuer.delay.lock() = Duration::from_millis(400);
+    // A scheduled fetch is running on the old set: the issuer has decided
+    // its answer and holds it until released (sync points, no timing).
+    issuer.hold();
     let scheduled = tokio::spawn({
         let hydra = hydra.clone();
         async move { hydra.jwks().refresh().await }
     });
     while issuer.hits() < 2 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     // The issuer rotates while it runs; the old set is what it returns.
-    let rotated_set = jwks(&[rsa_a(), rsa_b()]);
+    issuer.set(200, jwks(&[rsa_a(), rsa_b()]));
     let rotated = rsa_b().sign(&claims(serde_json::json!({})));
     let check_rotated = tokio::spawn({
         let hydra = hydra.clone();
         async move { check(&hydra, &rotated, "jp").await }
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    issuer.set(200, rotated_set);
-    *issuer.delay.lock() = Duration::ZERO;
+    // The test runtime is single-threaded: yielding lets the check run
+    // until it waits for the running fetch (nothing before that waits).
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    if check_rotated.is_finished() {
+        panic!(
+            "the check did not wait for the running fetch: {:?}, the fetch: {:?}, hits {}",
+            check_rotated.await.unwrap().map(|u| u.id),
+            scheduled.await.unwrap(),
+            issuer.hits()
+        );
+    }
+    assert_eq!(issuer.hits(), 2, "and has not fetched yet");
+    issuer.release();
     scheduled.await.unwrap().unwrap();
     assert_eq!(
         id(check_rotated.await.unwrap()).unwrap(),
