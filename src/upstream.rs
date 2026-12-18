@@ -312,14 +312,17 @@ fn breaker_gauge(state: &str) -> f64 {
 const LOCAL_LABEL: &str = "local";
 
 /// The metrics and `/health` label of each upstream (in list order),
-/// unique within the router and never `local`: the configured name when it
-/// is free, else `upstream<n>` (`n`: the 1-based list position), else
+/// unique within the router and, when the router has a local target
+/// (`has_local`), never `local`: the configured name when it is free, else `upstream<n>` (`n`: the 1-based list position), else
 /// `upstream<n>_<k>` with the smallest free `k` from 2. Configured names are
 /// claimed first (the first of a repeated name keeps it), so a generated
 /// label never takes a name the config gives. An entry with an empty url
 /// (skipped by the router) still gets one, so positions stay stable.
-fn target_labels(upstreams: &[UpstreamConfig]) -> Vec<String> {
-    let mut taken = std::collections::HashSet::from([LOCAL_LABEL.to_string()]);
+fn target_labels(upstreams: &[UpstreamConfig], has_local: bool) -> Vec<String> {
+    let mut taken = std::collections::HashSet::new();
+    if has_local {
+        taken.insert(LOCAL_LABEL.to_string());
+    }
     let mut labels: Vec<Option<String>> = upstreams
         .iter()
         .map(|up| (!up.name.is_empty() && taken.insert(up.name.clone())).then(|| up.name.clone()))
@@ -371,7 +374,7 @@ impl RegionRouter {
                 breaker: CircuitBreaker::new(),
             });
         }
-        let labels = target_labels(upstreams);
+        let labels = target_labels(upstreams, !targets.is_empty());
         for ((up, label), position) in upstreams.iter().zip(labels).zip(1..) {
             if up.url.is_empty() {
                 warn!(
@@ -859,7 +862,7 @@ mod tests {
             priority: 0,
             name: name.into(),
         };
-        let labels = |ups: &[UpstreamConfig]| target_labels(ups);
+        let labels = |ups: &[UpstreamConfig]| target_labels(ups, true);
         assert_eq!(
             labels(&[up("a", "http://a"), up("", "http://b")]),
             ["a", "upstream2"]
@@ -889,9 +892,10 @@ mod tests {
             up("", "http://b"),
             up("upstream2", "http://c"),
         ];
+        // Without a local target, an upstream may keep the name `local`.
         let router = RegionRouter::new(ServerRegion::Cn, None, &ups, http).unwrap();
         let status: Vec<_> = router.status().into_iter().map(|t| t.name).collect();
-        assert_eq!(status, ["upstream1", "upstream2_2", "upstream2"]);
+        assert_eq!(status, ["local", "upstream2_2", "upstream2"]);
         let names: Vec<_> = router.targets.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
             names,

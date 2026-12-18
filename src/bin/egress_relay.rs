@@ -2,7 +2,7 @@
 //! `backend: {}`): the `egress_relay` section holds the listen address, the
 //! token and the allowed game hosts. See `haruki_sekai_api::relay`.
 //! `GET /metrics` on the same listener takes `backend.internal_tokens.metrics`
-//! or `backend.internal_token` (404 with neither; never the relay token).
+//! only (404 without it; never the legacy internal token or the relay token).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,11 +25,16 @@ async fn main() -> anyhow::Result<()> {
     );
     file.startup_check(Program::Relay)?;
     haruki_sekai_api::telemetry::install("egress_relay");
-    let config = file.config;
+    let mut config = file.config;
+    // The relay never uses the all-capability internal token: drop it.
+    config.backend.internal_token.clear();
     let Some(relay_config) = config.egress_relay.clone() else {
         anyhow::bail!("the config has no `egress_relay` section");
     };
-    let metrics_tokens = haruki_sekai_api::telemetry::metrics_tokens(&config.backend, "");
+    let metrics_tokens = haruki_sekai_api::telemetry::relay_metrics_tokens(&config.backend);
+    if metrics_tokens.is_empty() {
+        info!("GET /metrics answers 404: backend.internal_tokens.metrics is not set");
+    }
     let relay = Arc::new(
         Relay::new(&relay_config)
             .map_err(anyhow::Error::msg)?

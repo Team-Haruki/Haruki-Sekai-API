@@ -19,7 +19,7 @@ bearer **401**. There is no unauthenticated variant.
 | `haruki-sekai-api` | `backend.internal_tokens.metrics` or `backend.internal_token` |
 | `master_registry` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `registry.token` |
 | `master_ingest` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, `ingest.webhook_token` |
-| `egress_relay` | `backend.internal_tokens.metrics` or `backend.internal_token`; with neither set, 404 (the relay token is never accepted: it grants tunnels) |
+| `egress_relay` | `backend.internal_tokens.metrics` only; without it 404. Never `backend.internal_token` (a relay does not hold the all-capability token) nor the relay token (it grants tunnels). Resolved best effort: an `_env`/`_file` indirection that does not resolve is a startup warning and leaves `/metrics` at 404, never a load error |
 
 `egress_relay` answers `GET /metrics` on its tunnel listener (`egress_relay.listen`); every
 other request there is still a `CONNECT` or refused.
@@ -49,8 +49,8 @@ config (egress `route`, router `target`, ingest `target`), error kinds (`AppErro
 and fixed sets listed below. Never a user id, uid, token, URL or free-form path.
 
 Router `target` labels are unique within a region: the local target is always `local`; a
-remote one carries its configured `name`, unless it has none, the name is `local`, or an
-earlier entry already uses it. Then it is `upstream<n>` (its 1-based position in
+remote one carries its configured `name`, unless it has none, the name is `local` while the
+router has a local target, or an earlier entry already uses it. Then it is `upstream<n>` (its 1-based position in
 `upstreams`), or `upstream<n>_<k>` (smallest free `k` from 2) when a configured name already
 is `upstream<n>`. Configured names are claimed before generated labels, so without such
 clashes the labels are the configured names and `upstream<n>` as before. A renamed target is
@@ -218,7 +218,7 @@ behind the game: add a bundle set for the new version (`docs/nuverse-schema-guid
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `haruki_sekai_relay_tunnels_total` | counter | `result` | Connections by how they ended before or at the tunnel: `established`, `unauthorized` (407: missing or wrong relay token), `bad_request` (400, 405, 408: not a `CONNECT`, a broken, oversized or late head), `forbidden` (403: target not in `allow_hosts`), `unreachable` (502), `timeout` (504: dial timeout), `over_capacity` (refused at the tunnel limit), `error` (the connection failed while its head was read). `GET /metrics` is not counted |
+| `haruki_sekai_relay_tunnels_total` | counter | `result` | Connections by how they ended before or at the tunnel: `established`, `closed` (closed before sending a byte: a TCP port probe; nothing is answered), `unauthorized` (407: missing or wrong relay token), `bad_request` (400, 405, 408: not a `CONNECT`, a broken, oversized or late head), `forbidden` (403: target not in `allow_hosts`), `unreachable` (502), `timeout` (504: dial timeout), `over_capacity` (refused at the tunnel limit), `error` (the connection failed while its head was read). `GET /metrics` is not counted |
 | `haruki_sekai_relay_open_tunnels` | gauge | — | Tunnels open now |
 | `haruki_sekai_relay_dial_seconds` | histogram | `result` | Time to connect to the game host: `ok`, `unreachable`, `timeout` |
 | `haruki_sekai_relay_bytes_total` | counter | `direction` | Bytes tunnelled: `upstream` (account node to game), `downstream` (game to account node); counted when the tunnel ends |

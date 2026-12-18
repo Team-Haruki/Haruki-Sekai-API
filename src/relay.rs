@@ -9,8 +9,8 @@
 //! forwarding, no other hosts, no other ports.
 //!
 //! The one other request it answers is `GET /metrics` (Prometheus, the
-//! `haruki_sekai_relay_*` metrics), gated by a bearer token like every
-//! `/metrics` ([`Relay::with_metrics_tokens`]; 404 without one).
+//! `haruki_sekai_relay_*` metrics), gated by the `metrics` capability token
+//! ([`Relay::with_metrics_tokens`]; 404 without one).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -175,22 +175,38 @@ async fn reject(stream: &mut TcpStream, status: &str, extra: &str) -> std::io::R
     stream.shutdown().await
 }
 
-/// Read up to the end of the request head. Returns the head and whatever the
-/// client already sent after it.
-async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<(String, Vec<u8>)>> {
+/// What reading a request head found.
+enum Head {
+    /// The head and whatever the client already sent after it.
+    Request(String, Vec<u8>),
+    /// The peer closed without sending a byte (a TCP port probe).
+    Closed,
+    /// Not a usable head: oversized, not UTF-8, or cut off by the peer.
+    Invalid,
+}
+
+/// Read up to the end of the request head.
+async fn read_head(stream: &mut TcpStream) -> std::io::Result<Head> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
         if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
             let rest = buffer.split_off(end + 4);
-            return Ok(String::from_utf8(buffer).ok().map(|head| (head, rest)));
+            return Ok(match String::from_utf8(buffer) {
+                Ok(head) => Head::Request(head, rest),
+                Err(_) => Head::Invalid,
+            });
         }
         if buffer.len() >= MAX_HEAD_BYTES {
-            return Ok(None);
+            return Ok(Head::Invalid);
         }
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(None);
+            return Ok(if buffer.is_empty() {
+                Head::Closed
+            } else {
+                Head::Invalid
+            });
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
@@ -198,8 +214,13 @@ async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<(String, Ve
 
 async fn handle(mut inbound: TcpStream, relay: &Relay) -> std::io::Result<()> {
     let head = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut inbound)).await {
-        Ok(Ok(Some(head))) => head,
-        Ok(Ok(None)) => {
+        Ok(Ok(Head::Request(head, rest))) => (head, rest),
+        Ok(Ok(Head::Closed)) => {
+            // Nobody to answer.
+            telemetry::relay_tunnel("closed");
+            return Ok(());
+        }
+        Ok(Ok(Head::Invalid)) => {
             telemetry::relay_tunnel("bad_request");
             return reject(&mut inbound, "400 Bad Request", "").await;
         }
@@ -597,7 +618,15 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // A port probe: connect and close without a byte.
+        drop(TcpStream::connect(&relay).await.unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while capture.counter(names::RELAY_TUNNELS, &[("result", "closed")]) == 0 {
+            assert!(std::time::Instant::now() < deadline, "probe counted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let tunnels = |result| capture.counter(names::RELAY_TUNNELS, &[("result", result)]);
+        assert_eq!(tunnels("closed"), 1);
         assert_eq!(tunnels("established"), 1);
         assert_eq!(tunnels("unauthorized"), 1);
         assert_eq!(tunnels("forbidden"), 1);

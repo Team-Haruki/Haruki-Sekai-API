@@ -657,8 +657,10 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `host:port` allowlist (port 443 unless an entry names one), token as the Basic
   password, nothing logged about tunnel contents. TLS is end to end, so a relay holds
   no accounts, keys or tokens. Keep it that way: no plain-HTTP forwarding, no wildcards.
-  The one non-CONNECT request it answers is `GET /metrics` (metrics token or legacy
-  internal token, never the relay token; 404 with neither)
+  The one non-CONNECT request it answers is `GET /metrics`: only
+  `backend.internal_tokens.metrics` (`telemetry::relay_metrics_tokens`), never the legacy
+  all-capability `internal_token` (the relay clears it) or the relay token; unset or
+  unresolved (best effort: `secrets::reads` leaves it unread, so only a warning) it is 404
 - A route URL can carry the relay token (`http://relay:<token>@host:9996`); never log a
   route URL, only its `name`
 - Accounts move in one direction only: the master pushes its whole set to
@@ -737,8 +739,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `sekai_http::telemetry::install`) once at
   startup and serve `GET /metrics`, gated like `/internal`: bearer
   `backend.internal_tokens.metrics` or `backend.internal_token` (registry/ingest with
-  neither: `registry.token` / `ingest.webhook_token`, relay with neither: none;
-  `telemetry::metrics_tokens`), 404 when no token, 401 on a wrong one. Never add an unauthenticated metrics path. On the API it moves
+  neither: `registry.token` / `ingest.webhook_token`; `telemetry::metrics_tokens`; the relay
+  takes only the metrics token, `telemetry::relay_metrics_tokens`), 404 when no token, 401
+  on a wrong one. Never add an unauthenticated metrics path. On the API it moves
   with `/internal/*` to `backend.internal_listen` when that is set
 - Emit through the helpers in `telemetry.rs` (names live in `telemetry::names`) and add every
   new metric to `docs/metrics.md`. Labels are bounded sets only: region, config names (route,

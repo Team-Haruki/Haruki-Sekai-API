@@ -146,6 +146,19 @@ pub fn metrics_tokens(backend: &crate::config::BackendConfig, fallback: &str) ->
     }
 }
 
+/// The tokens the egress relay's `GET /metrics` accepts: the `metrics`
+/// capability token only. Never the legacy all-capability
+/// `backend.internal_token` (a relay must not hold the admin token) and
+/// never the relay token (it grants tunnels). Empty when unset: 404.
+pub fn relay_metrics_tokens(backend: &crate::config::BackendConfig) -> Vec<String> {
+    let token = backend.internal_tokens.metrics.trim();
+    if token.is_empty() {
+        Vec::new()
+    } else {
+        vec![token.to_string()]
+    }
+}
+
 fn unix_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -952,7 +965,8 @@ pub fn auth_request(method: &'static str, rejection: Option<(u16, &str)>) {
 // ---- egress relay --------------------------------------------------------
 
 /// One connection to the egress relay, by how it ended before or at the
-/// tunnel: `established`, `unauthorized` (407), `bad_request` (400, 405,
+/// tunnel: `established`, `closed` (closed before sending anything, e.g. a
+/// port probe), `unauthorized` (407), `bad_request` (400, 405,
 /// 408: not a CONNECT, a broken or late head), `forbidden` (target not
 /// allowed), `unreachable` (502), `timeout` (504), `over_capacity` (refused
 /// at the tunnel limit), `error` (the connection failed while reading the
@@ -1194,6 +1208,14 @@ mod tests {
         assert_eq!(
             metrics_tokens(&backend("internal_tokens: {game_relay: relay}"), "admin"),
             ["admin"]
+        );
+        // The relay takes only the metrics capability token.
+        assert!(relay_metrics_tokens(&backend("internal_token: legacy")).is_empty());
+        assert_eq!(
+            relay_metrics_tokens(&backend(
+                "internal_token: legacy\ninternal_tokens: {metrics: scrape}"
+            )),
+            ["scrape"]
         );
     }
 

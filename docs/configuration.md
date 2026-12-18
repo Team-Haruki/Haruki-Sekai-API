@@ -56,7 +56,7 @@ breaks, e.g. a Docker or Kubernetes secret). Rules:
   | `haruki-sekai-api` | `registry`, `ingest`, `egress_relay` |
   | `master_registry` | `backend.sekai_user_jwt_signing_key`, `database`, `redis`, `asset_updater_servers`, `ingest`, `egress_relay`; per region the AES keys, `upstreams`, `egress`, `account_sync`, `master_remote_source` |
   | `master_ingest` | everything but `ingest`, `backend.internal_token`, `backend.internal_tokens.metrics` and `master_database.dsn` |
-  | `egress_relay` | everything but `egress_relay`, `backend.internal_token` and `backend.internal_tokens.metrics` (its `/metrics`) |
+  | `egress_relay` | everything but `egress_relay` (`backend.internal_tokens.metrics`, its `/metrics` token, is used when it resolves; unresolved it is only a warning and `/metrics` answers 404) |
 
   Tools that load the file without a binary role (`run_ingest`, `bench_profile`) need every
   indirection to resolve.

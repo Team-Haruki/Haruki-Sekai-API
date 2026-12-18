@@ -241,15 +241,9 @@ pub(super) fn reads(program: Program, path: &str) -> bool {
                         | "master_database.dsn"
                 )
         }
-        // `/metrics` on the relay takes the `metrics` capability or the
-        // legacy token (never the relay token).
-        Program::Relay => {
-            section == "egress_relay"
-                || matches!(
-                    path,
-                    "backend.internal_token" | "backend.internal_tokens.metrics"
-                )
-        }
+        // `backend.internal_tokens.metrics` (its `/metrics`) is used when it
+        // resolves but not required: unresolved, `/metrics` answers 404.
+        Program::Relay => section == "egress_relay",
     }
 }
 
@@ -841,7 +835,7 @@ registry: {token_env: REGISTRY_TOKEN}
         // keys are still not unknown.
         let file = load_for(
             Some(Program::Relay),
-            "backend: {}\nregistry: {token_env: T, token_file: /t}\negress_relay: {listen: '10.0.0.1:9996', token_env: R, allow_hosts: [h]}\n",
+            "backend: {internal_token_env: T, internal_token_file: /t}\negress_relay: {listen: '10.0.0.1:9996', token_env: R, allow_hosts: [h]}\n",
             &[("R", "relay")],
             &[],
         )
@@ -849,7 +843,28 @@ registry: {token_env: REGISTRY_TOKEN}
         assert!(file.unknown_keys.is_empty(), "{:?}", file.unknown_keys);
         assert_eq!(file.unresolved_secrets.len(), 1);
         assert!(file.unresolved_secrets[0].contains("set only one of"));
-        assert_eq!(file.config.registry.token, "");
+        assert_eq!(file.config.backend.internal_token, "");
+        // The relay's metrics token is best effort: resolved when it can be,
+        // a warning (and /metrics 404) when it cannot, never a load error.
+        let relay = "egress_relay: {listen: '10.0.0.1:9996', token: r, allow_hosts: [h]}\n";
+        let file = load_for(
+            Some(Program::Relay),
+            &format!("backend: {{internal_tokens: {{metrics_env: M}}}}\n{relay}"),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(file.unresolved_secrets.len(), 1);
+        assert_eq!(file.config.backend.internal_tokens.metrics, "");
+        let file = load_for(
+            Some(Program::Relay),
+            &format!("backend: {{internal_tokens: {{metrics_env: M}}}}\n{relay}"),
+            &[("M", "scrape")],
+            &[],
+        )
+        .unwrap();
+        assert!(file.unresolved_secrets.is_empty());
+        assert_eq!(file.config.backend.internal_tokens.metrics, "scrape");
     }
 
     #[test]
@@ -893,7 +908,7 @@ registry: {token_env: REGISTRY_TOKEN}
                 false, false, false, false, false, true, true, false, true, false, false]),
             (Program::Ingest, [false, false, true, true, false, false, true, false, false,
                 false, false, false, false, false, false, false, false, false, true, false]),
-            (Program::Relay, [false, false, true, true, false, false, false, false, false,
+            (Program::Relay, [false, false, false, false, false, false, false, false, false,
                 false, false, false, false, false, false, false, false, false, false, true]),
         ];
         for (program, expected) in expected {
