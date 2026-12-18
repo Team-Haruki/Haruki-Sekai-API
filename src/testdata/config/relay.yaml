@@ -1,0 +1,9 @@
+# Production-shaped config of an egress relay node (egress_relay) with
+# placeholder values: bound to the node's tailnet address. Config::validate
+# must find no problem here.
+backend: {}
+egress_relay:
+  listen: "100.64.0.4:9996"
+  token: "relay-token"
+  allow_hosts:
+    - "cn.game.example"

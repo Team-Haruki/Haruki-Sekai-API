@@ -1,0 +1,87 @@
+# Production-shaped config of the master registry (master_registry) on the
+# primary's host, reconstructed from the 2026-12-17 production audit with
+# placeholder values: state and master file content in PostgreSQL, signed git
+# push, every region pulled from the local API node (no local accounts), the
+# ingest and the account nodes notified. Config::validate must find no
+# problem here.
+proxy: ""
+git:
+  enabled: true
+  username: "haruki-bot"
+  email: "bot@users.noreply.github.com"
+  password: "git-token"
+  sign_commits: true
+  signing_format: "ssh"
+  signing_key: "/secrets/signing_key"
+  proxy: "http://100.64.0.6:7890"
+backend:
+  log_level: "info"
+  internal_token: "internal-token"
+master_database:
+  enabled: false
+registry:
+  host: "0.0.0.0"
+  port: 9998
+  token: "registry-token"
+  state_dir: "/data/registry"
+  state_dsn: "postgres://sekai_api:password@127.0.0.1:5432/sekai_api"
+  blob_store: "pg"
+  blob_gc_grace_secs: 86400
+  subscribers:
+    - url: "http://100.64.0.1:9997"
+      token: "ingest-webhook-token"
+  account_nodes:
+    - url: "http://127.0.0.1:9999"
+      token: "internal-token"
+    - url: "http://100.64.0.4:9999"
+      token: "standby-token"
+  music_metas:
+    enabled: true
+    cron: "0 */30 * * * *"
+    proxy: ""
+servers:
+  jp:
+    enabled: false
+    master_dir: "/data/master/jp"
+    version_path: "/data/versions/jp.json"
+    master_sync:
+      source_url: "http://127.0.0.1:9999"
+      source_token: "internal-token"
+      poll_cron: "0 */5 * * * *"
+      compress_bundle: false
+  en:
+    enabled: false
+    master_dir: "/data/master/en"
+    version_path: "/data/versions/en.json"
+    master_sync:
+      source_url: "http://127.0.0.1:9999"
+      source_token: "internal-token"
+      poll_cron: "0 */5 * * * *"
+      compress_bundle: false
+  tw:
+    enabled: false
+    master_dir: "/data/master/tw"
+    version_path: "/data/versions/tw.json"
+    master_sync:
+      source_url: "http://127.0.0.1:9999"
+      source_token: "internal-token"
+      poll_cron: "0 */5 * * * *"
+      compress_bundle: false
+  kr:
+    enabled: false
+    master_dir: "/data/master/kr"
+    version_path: "/data/versions/kr.json"
+    master_sync:
+      source_url: "http://127.0.0.1:9999"
+      source_token: "internal-token"
+      poll_cron: "0 */5 * * * *"
+      compress_bundle: false
+  cn:
+    enabled: false
+    master_dir: "/data/master/cn"
+    version_path: "/data/versions/cn.json"
+    master_sync:
+      source_url: "http://127.0.0.1:9999"
+      source_token: "internal-token"
+      poll_cron: "0 */5 * * * *"
+      compress_bundle: false

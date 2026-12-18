@@ -59,7 +59,32 @@ src/
   main.rs                  – App bootstrap (config, public + optional internal listener,
                              graceful shutdown)
   lib.rs                   – Public modules, AppState struct, RequestCoalescer alias
-  config.rs                – YAML config structs with serde defaults
+  config.rs                – YAML config structs with serde defaults (docs/configuration.md)
+  config/
+    auth.rs                – Config::auth_settings: the `auth` section resolved (simple JWT
+                             derived from the legacy fields when not switched; enabled but
+                             unusable = startup error), AuthSettings / HydraSettings
+    load.rs                – Config::load / load_file(Program) / from_yaml: the typed parse,
+                             the keys no setting reads (ConfigFile::unknown_keys, via
+                             serde_ignored, plus the external account_provider's own)
+    secrets.rs             – `X_env` / `X_file` indirection for every secret field (`visit`
+                             lists them; `reads`: which binary reads which; `Raw`: the
+                             untyped read that accepts repeated keys)
+    roles.rs               – ServeRole / MasterRole: a region's roles inferred from the legacy
+                             fields (what the API runs), declared `serve` / `master`
+    validate.rs            – Config::validate(Program) (every problem, with its path),
+                             ConfigFile::startup_check (logs; strict_config fails the start)
+  auth.rs                  – Public API auth (docs/auth.md): Authenticator trait, Auth
+                             (header dispatch, open mode, /health `auth`), AuthUser
+  auth/
+    simple_jwt.rs          – SimpleJwtAuthenticator: x-haruki-sekai-token, HS256, users DB
+                             grants, Redis cache, exp only when present
+    hydra.rs               – HydraAuthenticator: Authorization: Bearer JWT access tokens (iss,
+                             exp, nbf, aud, required scopes, per-region scope)
+    jwks.rs                – JwksStore: the issuer's signing keys (timeout, scheduled and
+                             unknown-kid refresh, rate limit, single flight, disk cache)
+    test_keys.rs           – Test-only RSA / EC keys generated in-process, their JWKS
+    tests.rs               – Dispatch, Hydra validation and JWKS tests (local fake issuer)
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
   image_cache.rs           – Single-flight (+ 60 s memory for content-hashed paths) for the public image routes
   utils.rs                 – retry_async(), CachedResource<T>
@@ -89,7 +114,8 @@ src/
                              internal routes + /metrics unless `backend.internal_listen`),
                              `create_internal_router` (internal routes + /metrics only)
     apis.rs                – Handler functions (profile, system, ranking proxies)
-    middleware.rs           – JWT auth middleware with Redis caching
+    middleware.rs           – Auth layer of the authenticated routes: `AppState::auth`
+                             (`crate::auth::Auth`), refusals as the API error body
     image.rs               – Image/blob proxies (MySekai, housing/profile-card
                              thumbnails, custom music score) via RegionRouter; the public
                              (no-auth) routes go through `RegionRouter::get_public_image`
@@ -231,6 +257,10 @@ tools/
   nuverse_schema_generator/ – C# (Mono.Cecil) tool that reads Assembly-CSharp.dll from an
                              Il2Cpp DummyDll dump and emits Data/structures/nuverse_schema_bundle.json
 docs/
+  configuration.md         – Config loading, unknown keys, secret indirection, region roles,
+                             startup checks and strict_config
+  auth.md                  – Public API auth: simple JWT and Hydra, dispatch, open mode,
+                             legacy derivation, startup errors, signing keys, rollout
   nuverse-schema-guide.md  – Nuverse schema assets: layout, field naming, update workflow
   metrics.md               – Every Prometheus metric, its labels, access and suggested alerts
   internal-protocol.md     – /internal conventions, endpoint→capability table, tokens and
@@ -246,11 +276,16 @@ Data/registry/             – Default `registry.state_dir` (runtime, git-ignore
                              JSON state (per-region manifests); music_metas blobs
 Data/structures/           – Committed Nuverse schema assets (nuverse_schema_bundle.json,
                              *.avsc; versioned copies under 6.0.0/ and 6.4.0/)
+src/testdata/config/       – Production-shaped configs (primary, standby, registry, ingest,
+                             relay; placeholder values) that must validate with zero problems
 src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
                              kind table (kind, message, HTTP status, failover class)
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
 tests/module_boundaries.rs – Fails when src/registry or src/ingest imports crate::api or
                              crate::client
+tests/startup_auth.rs      – Runs the API binary per auth setup: an unusable scheme stops it
+                             before any login; open mode, legacy simple JWT and Hydra (local
+                             fake issuer) answer as configured
 tests/startup_listeners.rs – Runs the API binary with an unusable internal_listen: it must
                              exit before any login (a counting fake game server sees nothing)
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
@@ -586,12 +621,35 @@ See `docs/failover.md` for the three roles and their config. Rules:
   outcome `identity_gate`), so a standby stays out while the master is gated for a shared
   cause. `route`, no header, and an unreachable master fail over as before (the standby also
   covers master IP bans): never widen `identity` beyond refusals seen through another route. Check new `/internal` endpoints that log in or touch sessions against it.
-  `Config::forwarding_to_standby` warns at startup when a master's `upstreams` or
-  `master_remote_source` points at its own `account_sync.peers`
+  `Config::forwarding_to_standby` (a `Config::validate` problem at startup) reports a master
+  whose `upstreams` or `master_remote_source` points at its own `account_sync.peers`
 - A session records the egress epoch of its last login (`mark_logged_in(epoch)`);
   `needs_login_on` is true when that is not the current epoch, which covers a login that
   was still in flight when the region switched
 - `/health` also lists an enabled region whose client failed to initialise (0 sessions)
+
+### Public API Auth (`auth.rs`, `docs/auth.md`)
+- Two `Authenticator`s, each switched on its own (`auth.simple_jwt`, `auth.hydra`):
+  `SimpleJwtAuthenticator` (`x-haruki-sekai-token`) and `HydraAuthenticator` (`Authorization:
+  Bearer`, JWT access tokens checked locally against the JWKS). `Auth::authorize` picks the
+  scheme by header (simple first when both headers are sent); a token a scheme refuses is never
+  tried against the other, and a header of a scheme that is off is ignored (`Missing token`)
+- Both off is open mode, on purpose (never "fix" it to fail closed), but loud: a startup banner
+  and `/health` `"auth":{"mode":"open"}`. `/health` `auth` is absent on a simple-JWT-only node
+  (production): keep it that way, and never let it change `status`
+- Legacy derivation: while `auth.simple_jwt.enabled` is absent, simple JWT is on exactly when
+  `database.enabled` and the signing key are set (as before the section existed). An enabled
+  scheme that cannot work is a startup error in `main` (`Config::auth_settings`), before any
+  login, `strict_config` or not; only the derived case stays a `validate` warning
+- Simple JWT keeps its messages, statuses, Redis key and 300 s TTL byte for byte (the
+  `api::middleware` router tests pin them); `exp` is checked only when present and non-null. The
+  users database stays fail-closed (unreachable at startup: no start; later: 500)
+- Hydra: `iss` exact, `exp` required, `aud` required when `audience` is set, scopes from `scp`
+  or `scope`. JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
+  at most once per `jwks_min_refresh_secs` (single flight); the disk cache is loaded before the
+  first fetch and a failed startup fetch is never fatal. Only asymmetric algorithms
+- `AppState::auth` is built in `main` (`Auth::from_settings`); `AppState::jwt_secret` is kept for
+  library users only. A test `AppState` defaults to open mode
 
 ### Metrics (`telemetry.rs`, `docs/metrics.md`)
 - `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` (over
@@ -1028,12 +1086,50 @@ from `schema_info.json`). At startup (`db::connect_dependencies`) Redis and the 
 may be down: Redis starts as an empty `RedisSlot` (caches skipped, as if disabled) filled by a
 background reconnect, the master pool connects lazily with a background ping
 (`PendingConnection`). The users database must stay fail-closed: with `database.enabled` an
-unreachable one stops the server, because `db: None` is open mode. `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
+unreachable one stops the server (simple JWT without its database would be open mode). The
+`auth` section (`docs/auth.md`) switches simple JWT and Hydra; without it simple JWT is derived
+from `database.enabled` and the signing key. `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
 `app_hash_updater_cron` are deprecated and ignored (a startup warning names them).
+
+Loading and checks (`src/config/`, `docs/configuration.md`):
+
+- Every binary loads with `Config::load_file(Program)` and calls
+  `ConfigFile::startup_check(Program)` right after logging starts (the API before it binds or
+  logs in). Keys no setting reads are warned about with their path, never refused. A secret
+  indirection that cannot be resolved stops only a binary that reads the setting
+  (`secrets::reads`, conservative: when unsure, "reads"); the others leave it unset and warn
+  (`ConfigFile::unresolved_secrets`), so one shared file keeps working when a secret is mounted
+  into one container only. `Config::load()` (every secret resolved, unknown keys dropped) stays
+  for tools
+- The typed parse goes straight from the YAML text (`serde_ignored` over
+  `serde_yaml::Deserializer`). Never round-trip the config through `serde_yaml::Value`: an
+  unquoted all-digit AES key would come back as a float, errors would lose their location, and
+  `Value` refuses repeated keys the typed parse accepts (a file that starts today must keep
+  starting). The indirection pass reads the file a second time only when it has an `X_env` /
+  `X_file` key, as `secrets::Raw` (keeps repeated keys, last wins)
+- serde_ignored cannot see into an internally tagged enum (`account_provider`): such a block
+  collects its own unknown keys (`ExternalAccountProviderConfig::unknown_keys`, a flattened
+  `secrets::Raw`) and `load.rs` adds them
+- A secret setting (token, password, key, DSN, URL with credentials) goes into
+  `secrets::visit` so it accepts `X_env` / `X_file`; `every_secret_field_is_covered` and the
+  table in `docs/configuration.md` list them
+- A setting that can contradict another, be unusable or be silently ignored gets a check in
+  `config/validate.rs` for the binaries that read it (`Program`), with its dotted path and a test.
+  Checks only report: by default the binary starts as before, `strict_config: true` refuses.
+  The example config and every file in `src/testdata/config/` must keep validating with zero
+  problems and zero unknown keys (update a fixture only when production changes); the example's
+  one exception is the API's report of its empty JWT signing key (inline, so the template starts
+  with no variable exported)
+- Region roles are derived (`ServerConfig::inferred_serve` / `inferred_master`) from the same
+  conditions `main` and the scheduler act on; keep them in step when either changes. A declared
+  `serve` / `master` is checked against them and changes nothing yet
+
+Adding a setting:
 
 1. Add field to relevant struct in `src/config.rs` with `#[serde(default = "...")]`
 2. Add default function if needed
 3. Update `haruki-sekai-configs.example.yaml`
+4. Secret: add it to `secrets::visit`; cross-field rules: add a check to `validate.rs`
 
 ## Git commits
 

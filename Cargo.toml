@@ -75,6 +75,8 @@ reqwest.workspace = true
 sonic-rs.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
+# Lists config keys no struct field takes (a startup warning, `config::load`).
+serde_ignored = "0.1"
 indexmap.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true
@@ -122,6 +124,9 @@ metrics-exporter-prometheus.workspace = true
 [dev-dependencies]
 # Parses the scheduler's cron expressions the way tokio-cron-scheduler does.
 croner = "3"
+# Generates the RSA / EC keys the Hydra auth tests sign tokens with (already
+# in the tree as jsonwebtoken's crypto backend; no network, no fixed keys).
+aws-lc-rs = "1.15"
 
 [profile.release]
 lto = "thin"

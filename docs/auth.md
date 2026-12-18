@@ -1,0 +1,151 @@
+# Public API authentication
+
+`haruki-sekai-api` authenticates the callers of its public routes: every `/api/{server}/...`
+route and `/image/{server}/mysekai/...`. `/health`, the hash-addressed CP image routes and
+`/internal/*` (its own tokens, [internal-protocol.md](internal-protocol.md)) are not affected.
+The code is `src/auth.rs` and `src/auth/`; the config is resolved by `Config::auth_settings`
+(`src/config/auth.rs`).
+
+## Schemes
+
+| Scheme | Header | Checked against | Switch |
+|---|---|---|---|
+| simple JWT | `x-haruki-sekai-token: <jwt>` | HS256 with `backend.sekai_user_jwt_signing_key`; `uid` / `credential` must match a `sekai_users` row granted the server in `sekai_user_servers` | `auth.simple_jwt.enabled` |
+| Hydra OAuth2 | `Authorization: Bearer <jwt>` | the issuer's signing keys (JWKS), locally; `iss`, `exp`, `nbf`, `aud`, scopes | `auth.hydra.enabled` |
+
+Each scheme is switched on its own. Both on, a request is checked by the scheme of the header it
+sends:
+
+1. `x-haruki-sekai-token` present and simple JWT on: simple JWT decides.
+2. Otherwise `Authorization` present and Hydra on: Hydra decides (`Bearer`, case-insensitive;
+   any other scheme is `401 Unsupported authorization scheme`).
+3. Otherwise `401 Missing token`. A header of a scheme that is off is ignored.
+
+A token a scheme refuses is answered at once (401 or 403) and never tried against the other
+scheme. With both headers, simple JWT decides.
+
+Refusals use the API's error body, `{"result":"failed","status":<code>,"message":"..."}`:
+
+| Status | Message | When |
+|---|---|---|
+| 401 | `Missing token` | no header of an enabled scheme |
+| 401 | `Invalid token header` | the header is not text |
+| 401 | `Invalid token: <reason>` | bad signature, malformed, expired, wrong `iss` / `aud`, unknown key id, ... |
+| 401 | `Invalid token payload`, `User not found`, `Invalid credential` | simple JWT, as before |
+| 403 | `Not authorized for this server` | simple JWT: no grant for the server; Hydra: no region scope |
+| 403 | `Insufficient scope` | Hydra: a required scope is missing |
+| 500 | `Database error` | simple JWT: the users database cannot answer (fail-closed) |
+| 503 | `Token signing keys unavailable` | Hydra: no signing key has ever been loaded (no fetch worked, no disk cache) |
+
+The handlers see the caller as the `Option<AuthUser>` request extension: `id` is the simple JWT
+`uid`, or the Hydra token's `sub` (else `client_id`); `credential` is empty for Hydra.
+
+## Open mode
+
+Neither scheme on is open mode: every authenticated route is public and tokens are not even read.
+It is deliberate (a deployment opts into auth), but loud: the startup log carries a banner with
+`OPEN MODE`, and `/health` gets `"auth":{"mode":"open"}`. With Hydra on, `/health` reports its keys
+instead (`"auth":{"mode":"enforced","hydra":{"keys":2,"source":"remote","lastRefreshAt":...}}`,
+plus `lastFailureAt` while the last fetch failed). A node with only simple JWT has no `auth`
+field: its `/health` is unchanged. The field never changes `status`.
+
+## Configuration
+
+```yaml
+auth:
+  simple_jwt:
+    enabled: true          # absent: derived (below)
+  hydra:
+    enabled: true
+    issuer: "https://portal.example/"   # the tokens' iss, compared exactly
+    jwks_url: ""                         # default: issuer + .well-known/jwks.json
+    audience: ["sekai-api"]              # one must be in aud; empty: aud not checked
+    required_scopes: ["sekai"]           # all of them, in scp (list) or scope (string)
+    region_scope_template: "sekai:{region}"  # empty: every region
+    algorithms: ["RS256", "ES256"]       # asymmetric only
+    jwks_cache_path: "Data/auth/hydra_jwks.json"  # "": no disk cache
+    jwks_refresh_secs: 300
+    jwks_min_refresh_secs: 30
+    jwks_timeout_secs: 5
+```
+
+### Files without an `auth` section
+
+They run exactly as before: simple JWT is on when `database.enabled` is true and
+`backend.sekai_user_jwt_signing_key` is not empty, otherwise the API is open. The same derivation
+applies while `auth.simple_jwt.enabled` is left out, so adding a `hydra` block never switches
+simple JWT off. Setting `enabled` replaces the derivation: `false` turns simple JWT off even with
+a key and a database, `true` requires both.
+
+The users database stays fail-closed: with `database.enabled` it must be reachable at startup (or
+the API does not start), and a users database that cannot answer later is a `500 Database error`,
+except for grants still in the Redis cache.
+
+### Startup errors
+
+A scheme that is enabled but cannot work stops the start, `strict_config` or not, before any
+listener is bound or account logs in (it must never quietly run the API open):
+
+- `simple_jwt.enabled: true` with an empty signing key, `database.enabled: false` or an empty
+  `database.dsn`
+- `hydra.enabled: true` with an empty or non-http(s) `issuer` or `jwks_url`; none of `audience`,
+  `required_scopes` and `region_scope_template` (every token the issuer signs, for any client,
+  would pass); a `region_scope_template` without `{region}`; an empty or unknown `algorithms`
+  entry (HMAC and `none` are never accepted); a zero interval or timeout
+
+Each is logged as `Auth config problem: <setting>: <what is wrong>`. The derived (legacy) case
+keeps its startup warnings (`Config problem: ...`, [configuration.md](configuration.md)).
+
+## Simple JWT
+
+- HS256 only, with `backend.sekai_user_jwt_signing_key` (`_env` / `_file` work as for every
+  secret).
+- `exp` is checked only when the token has one (60 s leeway); a token without `exp`, or with
+  `"exp": null`, never expires. Before this release `exp` was ignored: a token that carries a past
+  `exp` is now refused with `401 Invalid token: ExpiredSignature`.
+- No other registered claim is required; a token carrying `aud` is refused (unchanged).
+- A granted check is cached in Redis for 300 s under
+  `haruki_sekai_api:<uid>:<server>:<credential>`, so revoking a grant or a user takes up to five
+  minutes. Failed checks are never cached; a Redis error reads as a miss.
+
+## Hydra
+
+Hydra must issue JWT access tokens (`strategies.access_token: jwt`); opaque tokens would need an
+introspection call per request and are not supported. A token is accepted when:
+
+1. its header `alg` is in `algorithms` and its `kid` names a key in the issuer's JWKS (a key whose
+   JWK names an `alg` must be used with exactly that one);
+2. the signature verifies;
+3. `iss` equals `issuer`, `exp` is present and not past, `nbf` (if any) is not in the future (60 s
+   leeway each);
+4. with `audience` set, `aud` is present and names one of them;
+5. every `required_scopes` entry is in `scp` (Hydra's list) or `scope` (RFC 9068 string);
+6. with `region_scope_template`, the template with `{region}` replaced by the called region
+   (`jp`, `en`, `tw`, `kr`, `cn`) is among the scopes. Without it, a token that passes 1 to 5 may
+   call every region.
+
+### Signing keys
+
+- Fetched from `jwks_url` at startup (bounded by `jwks_timeout_secs`, a failure is logged, never
+  fatal: the portal may be down while a node starts), then every `jwks_refresh_secs`, and every
+  `jwks_min_refresh_secs` while no key is loaded.
+- A token whose `kid` is unknown triggers one fetch (key rotation), at most once per
+  `jwks_min_refresh_secs`; concurrent requests share it. A forged key id on every request
+  therefore costs one fetch per interval, not one per request.
+- Only RSA and EC keys with a `kid` that are not marked `use: enc` are used. A fetch that fails, or
+  returns no usable key, keeps the keys in use; a fetch that works replaces them (a key the issuer
+  retired stops validating).
+- Every fetched set that differs from the last one is written to `jwks_cache_path` (atomically,
+  the directory is created). At startup the cache is loaded before the first fetch, so a restart
+  while the portal is unreachable keeps accepting tokens (`/health`: `"source":"disk"`). The cache
+  holds public keys only. Its keys stay trusted until a fetch works: remove the file to drop a
+  compromised key while the portal is down.
+
+### Rolling out Hydra
+
+1. Make sure the portal issues JWT access tokens with the audience and scopes you will require.
+2. Add the `hydra` block with `enabled: true` next to the existing settings (simple JWT stays on,
+   derived) and restart. The startup log shows `Public API auth: simple JWT on (...); Hydra on
+   (...)`; `/health` shows the key count and `"source":"remote"`.
+3. Callers move to `Authorization: Bearer` one by one; simple JWT keeps working for the others.
+4. When no caller sends `x-haruki-sekai-token` any more, set `auth.simple_jwt.enabled: false`.

@@ -221,7 +221,9 @@ async fn make_provider_client(
         base_url: provider_url.into(),
         group: "sekai-api".into(),
         token_env: "unused".into(),
+        token_file: String::new(),
         account_keys: keys.iter().map(|key| key.to_string()).collect(),
+        unknown_keys: Vec::new(),
     };
     client.credentials = Box::new(ProviderSource::with_provider(
         AccountProvider::with_token(region, &config, "mock-project-token").unwrap(),
@@ -1264,7 +1266,9 @@ async fn credential_sources_follow_the_region_config() {
         base_url: "http://127.0.0.1:1".into(),
         group: "sekai-api".into(),
         token_env: "unused".into(),
+        token_file: String::new(),
         account_keys: vec!["one".into(), "two".into()],
+        unknown_keys: Vec::new(),
     };
 
     let local = credentials::for_server(ServerRegion::Tw, &local).unwrap();

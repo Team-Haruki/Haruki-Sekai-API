@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tracing::{info, warn};
 
-use haruki_sekai_api::config::Config;
+use haruki_sekai_api::config::{Config, Program};
 use haruki_sekai_api::ingest::{self, Ingester};
 use sekai_http::server;
 
@@ -17,13 +17,15 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Config::load()?;
-    sekai_http::logging::init(&config.backend.log_level);
+    let file = Config::load_file(Program::Ingest)?;
+    sekai_http::logging::init(&file.config.backend.log_level);
     haruki_sekai_api::telemetry::install("master_ingest");
     info!(
         "Haruki Master Ingest v{} starting",
         env!("CARGO_PKG_VERSION")
     );
+    file.startup_check(Program::Ingest)?;
+    let config = file.config;
     if let Some(warning) = config.backend.internal_listen_ignored("master_ingest") {
         warn!("{}", warning);
     }

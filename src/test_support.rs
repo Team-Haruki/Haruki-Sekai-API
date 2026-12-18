@@ -88,6 +88,23 @@ pub(crate) async fn fake_redis() -> FakeRedis {
     }
 }
 
+/// An in-memory users database with the simple-JWT tables and no rows.
+pub(crate) async fn auth_db() -> sea_orm::DatabaseConnection {
+    use sea_orm::ConnectionTrait;
+    let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE sekai_users (id TEXT PRIMARY KEY, credential TEXT NOT NULL, remark TEXT NOT NULL DEFAULT '')",
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE sekai_user_servers (user_id TEXT NOT NULL, server TEXT NOT NULL, PRIMARY KEY (user_id, server))",
+    )
+    .await
+    .unwrap();
+    db
+}
+
 /// An `AppState` with nothing but the parsed `config` YAML.
 pub(crate) fn app_state(config_yaml: &str) -> AppState {
     AppState {
@@ -101,6 +118,7 @@ pub(crate) fn app_state(config_yaml: &str) -> AppState {
         master_db_pending: Default::default(),
         redis: Default::default(),
         jwt_secret: None,
+        auth: Default::default(),
         coalescer: Arc::new(RequestCoalescer::default()),
     }
 }

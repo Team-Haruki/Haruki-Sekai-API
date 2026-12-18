@@ -1,6 +1,23 @@
+//! The YAML config every binary reads (`CONFIG_PATH`). Loading
+//! (`load`), secret indirection (`secrets`: `X_env` / `X_file` for every
+//! secret field), region roles (`roles`) and the startup checks
+//! (`validate`, `strict_config`) live in the submodules; see
+//! `docs/configuration.md`.
+
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+
+mod auth;
+mod load;
+mod roles;
+mod secrets;
+mod validate;
+
+pub use auth::{AuthSettings, HydraSettings, SimpleJwtSettings, REGION_SCOPE_PLACEHOLDER};
+pub use load::ConfigFile;
+pub use roles::{MasterRole, RegionRoles, ServeRole};
+pub use validate::{ConfigProblem, Program};
 
 /// Re-exported from `sekai-core`, where every role shares it.
 pub use sekai_core::{ProtocolFamily, ServerRegion};
@@ -118,6 +135,134 @@ fn addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
         wild.ip().is_unspecified() && (wild.is_ipv6() || other.is_ipv4())
     };
     a.ip() == b.ip() || covers(a, b) || covers(b, a)
+}
+
+/// How the public API authenticates its callers (`auth`; `docs/auth.md`).
+/// Two schemes, each switched on its own: simple JWT (`x-haruki-sekai-token`,
+/// the users database) and Hydra OAuth2 access tokens (`Authorization:
+/// Bearer`). Both off is open mode. A file without this section runs exactly
+/// as before: simple JWT on when the users database and the signing key are
+/// both set, open otherwise. Resolved by [`Config::auth_settings`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub simple_jwt: SimpleJwtConfig,
+    #[serde(default)]
+    pub hydra: HydraConfig,
+}
+
+/// `auth.simple_jwt`: the `x-haruki-sekai-token` JWT (HS256, signed with
+/// `backend.sekai_user_jwt_signing_key`), granted per server by the users
+/// database (`database`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SimpleJwtConfig {
+    /// `true`: on, and a missing signing key or users database stops the
+    /// start. `false`: off. Absent: on exactly when `database.enabled` and
+    /// the signing key are both set (the behaviour before this setting).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `auth.hydra`: JWT access tokens of an Ory Hydra (or any OAuth2 server
+/// publishing a JWKS), validated locally against its signing keys.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HydraConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The `iss` the tokens carry, compared exactly (Hydra's
+    /// `urls.self.issuer`, usually with a trailing `/`). Required.
+    #[serde(default)]
+    pub issuer: String,
+    /// Where the signing keys are published. Empty: the issuer (without a
+    /// trailing `/`) + `/.well-known/jwks.json`.
+    #[serde(default)]
+    pub jwks_url: String,
+    /// Accepted audiences: a token must name at least one of them in `aud`.
+    /// Empty: `aud` is not checked (then `required_scopes` or
+    /// `region_scope_template` must restrict the tokens).
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub audience: Vec<String>,
+    /// Scopes every token must carry (`scp` list or `scope` string).
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    pub required_scopes: Vec<String>,
+    /// A scope a token must carry for the region it calls, `{region}`
+    /// replaced by the region's lower-case code (`sekai:{region}` →
+    /// `sekai:jp`). Empty: a token with the required scopes may call every
+    /// region.
+    #[serde(default)]
+    pub region_scope_template: String,
+    /// Signature algorithms accepted (asymmetric only). Default RS256, ES256.
+    #[serde(default = "default_hydra_algorithms")]
+    pub algorithms: Vec<String>,
+    /// Last fetched key set on disk: loaded at startup, so a restart while
+    /// the issuer is unreachable keeps validating tokens. Empty: no disk
+    /// cache.
+    #[serde(default = "default_hydra_jwks_cache_path")]
+    pub jwks_cache_path: String,
+    /// Seconds between two scheduled key fetches.
+    #[serde(default = "default_hydra_jwks_refresh_secs")]
+    pub jwks_refresh_secs: u64,
+    /// Least seconds between two fetches a token with an unknown key id
+    /// triggers (key rotation); also the retry interval while no key set is
+    /// loaded.
+    #[serde(default = "default_hydra_jwks_min_refresh_secs")]
+    pub jwks_min_refresh_secs: u64,
+    /// Bound of one key fetch, in seconds.
+    #[serde(default = "default_hydra_jwks_timeout_secs")]
+    pub jwks_timeout_secs: u64,
+}
+
+impl Default for HydraConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: String::new(),
+            jwks_url: String::new(),
+            audience: Vec::new(),
+            required_scopes: Vec::new(),
+            region_scope_template: String::new(),
+            algorithms: default_hydra_algorithms(),
+            jwks_cache_path: default_hydra_jwks_cache_path(),
+            jwks_refresh_secs: default_hydra_jwks_refresh_secs(),
+            jwks_min_refresh_secs: default_hydra_jwks_min_refresh_secs(),
+            jwks_timeout_secs: default_hydra_jwks_timeout_secs(),
+        }
+    }
+}
+
+fn default_hydra_algorithms() -> Vec<String> {
+    vec!["RS256".to_string(), "ES256".to_string()]
+}
+fn default_hydra_jwks_cache_path() -> String {
+    "Data/auth/hydra_jwks.json".to_string()
+}
+fn default_hydra_jwks_refresh_secs() -> u64 {
+    300
+}
+fn default_hydra_jwks_min_refresh_secs() -> u64 {
+    30
+}
+fn default_hydra_jwks_timeout_secs() -> u64 {
+    5
+}
+
+/// A list setting that also takes a single string (`audience: "api"`).
+fn deserialize_one_or_many<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(value)) if value.is_empty() => Vec::new(),
+        Some(OneOrMany::One(value)) => vec![value],
+        Some(OneOrMany::Many(values)) => values,
+    })
 }
 
 fn default_host() -> String {
@@ -526,15 +671,70 @@ pub enum AccountProviderConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "ExternalAccountProviderFields")]
 pub struct ExternalAccountProviderConfig {
     pub base_url: String,
     pub group: String,
+    /// Environment variable holding the provider's project token. Set this
+    /// or `token_file`, not both; a block with neither key does not parse
+    /// (as when `token_env` was the only, required, key).
     pub token_env: String,
+    /// File holding the project token (trailing line breaks dropped), as an
+    /// alternative to `token_env`.
+    pub token_file: String,
     pub account_keys: Vec<String>,
+    /// Keys of the block no setting reads. serde_ignored cannot see into the
+    /// internally tagged `account_provider`, so the block collects them and
+    /// the loader reports them as unknown keys.
+    pub unknown_keys: Vec<String>,
+}
+
+/// The `kind: external` block as written.
+#[derive(Deserialize)]
+struct ExternalAccountProviderFields {
+    base_url: String,
+    group: String,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    token_file: Option<String>,
+    account_keys: Vec<String>,
+    #[serde(flatten)]
+    unknown: secrets::Raw,
+}
+
+impl TryFrom<ExternalAccountProviderFields> for ExternalAccountProviderConfig {
+    type Error = &'static str;
+
+    fn try_from(fields: ExternalAccountProviderFields) -> Result<Self, Self::Error> {
+        if fields.token_env.is_none() && fields.token_file.is_none() {
+            return Err("account_provider (kind: external) needs token_env or token_file");
+        }
+        Ok(Self {
+            base_url: fields.base_url,
+            group: fields.group,
+            token_env: fields.token_env.unwrap_or_default(),
+            token_file: fields.token_file.unwrap_or_default(),
+            account_keys: fields.account_keys,
+            unknown_keys: fields.unknown.into_keys(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
+    /// Declared serving role (`account`, `standby`, `router_only`, `none`).
+    /// Absent: inferred from `enabled`, `account_sync.receive`,
+    /// `account_provider` and `upstreams`, which still decide what the node
+    /// does; a declared role that disagrees with them is a config problem.
+    #[serde(default)]
+    pub serve: Option<ServeRole>,
+    /// Declared master role (`owner`, `syncer`, `remote_producer`, `none`).
+    /// Absent: inferred from `enable_master_updater`, `master_updater_cron`,
+    /// `master_sync.source_url` and `master_remote_source.url`, which still
+    /// decide; a declared role that disagrees is a config problem.
+    #[serde(default)]
+    pub master: Option<MasterRole>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -871,6 +1071,8 @@ pub struct AllowShrinkConfig {
 pub struct IngestTargetConfig {
     /// Key of this target's state rows in its database; never reuse or rename.
     pub name: String,
+    /// The target database (or `dsn_env` / `dsn_file`); empty refuses to start.
+    #[serde(default)]
     pub dsn: String,
     #[serde(default = "default_ingest_regions")]
     pub regions: Vec<ServerRegion>,
@@ -976,7 +1178,9 @@ pub struct EgressRelayConfig {
     /// Listen address. Bind the node's private (VPN) address, never 0.0.0.0.
     pub listen: String,
     /// Shared secret. The account node carries it as the password of the
-    /// route URL: `http://relay:<token>@<listen>`.
+    /// route URL: `http://relay:<token>@<listen>`. Required (or `token_env` /
+    /// `token_file`); empty refuses to start.
+    #[serde(default)]
     pub token: String,
     /// Hosts a tunnel may target, i.e. the regions' game API hosts. An entry
     /// without a port means port 443.
@@ -986,6 +1190,11 @@ pub struct EgressRelayConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// Refuse to start when the startup checks (`Config::validate`) find a
+    /// problem. Off (default): every problem is logged as a warning and the
+    /// binary starts as before.
+    #[serde(default)]
+    pub strict_config: bool,
     #[serde(default)]
     pub proxy: String,
     #[serde(default)]
@@ -995,6 +1204,10 @@ pub struct Config {
     #[serde(default)]
     pub redis: RedisConfig,
     pub backend: BackendConfig,
+    /// How the public API authenticates callers (`docs/auth.md`). Absent:
+    /// as before this setting (see [`AuthConfig`]).
+    #[serde(default)]
+    pub auth: AuthConfig,
     #[serde(default)]
     pub database: DatabaseConfig,
     #[serde(default)]
@@ -1101,12 +1314,6 @@ impl Config {
             }
         }
         found
-    }
-
-    /// Load the file `CONFIG_PATH` names (default `haruki-sekai-configs.yaml`
-    /// in the working directory; `sekai_http::bootstrap::load_config`).
-    pub fn load() -> anyhow::Result<Self> {
-        sekai_http::bootstrap::load_config()
     }
 }
 

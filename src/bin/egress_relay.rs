@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tracing::info;
 
-use haruki_sekai_api::config::Config;
+use haruki_sekai_api::config::{Config, Program};
 use haruki_sekai_api::relay::{self, Relay};
 
 #[global_allocator]
@@ -15,12 +15,14 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Config::load()?;
-    sekai_http::logging::init(&config.backend.log_level);
+    let file = Config::load_file(Program::Relay)?;
+    sekai_http::logging::init(&file.config.backend.log_level);
     info!(
         "Haruki Egress Relay v{} starting",
         env!("CARGO_PKG_VERSION")
     );
+    file.startup_check(Program::Relay)?;
+    let config = file.config;
     let Some(relay_config) = config.egress_relay.clone() else {
         anyhow::bail!("the config has no `egress_relay` section");
     };

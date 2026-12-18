@@ -1,0 +1,18 @@
+# Production-shaped config of the registry-driven ingest (master_ingest),
+# reconstructed from the 2026-12-17 production audit with placeholder values.
+# Config::validate must find no problem here.
+backend: {}
+ingest:
+  registry_url: "http://100.64.0.9:9998"
+  listen: "100.64.0.1:9997"
+  webhook_token: "ingest-webhook-token"
+  reconcile_cron: "0 */5 * * * *"
+  parse_concurrency: 2
+  targets:
+    - name: main
+      dsn: "postgres://haruki:password@127.0.0.1:5432/haruki_sekai"
+      regions: [jp, en, tw, kr, cn]
+      tables: all
+      required_tables: default
+      raw: false
+      create_tables: false

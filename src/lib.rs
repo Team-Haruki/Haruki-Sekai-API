@@ -1,4 +1,5 @@
 pub mod api;
+pub mod auth;
 pub mod client;
 pub mod config;
 pub mod crypto;
@@ -61,7 +62,12 @@ pub struct AppState {
     /// Empty when Redis is disabled, or until a Redis that was down at
     /// startup answers (`RedisSlot::is_pending`, `/health` degraded).
     pub redis: crate::db::RedisSlot,
+    /// `backend.sekai_user_jwt_signing_key` when set. Kept for library
+    /// users; the API authenticates with `auth`.
     pub jwt_secret: Option<String>,
+    /// The public API's authentication (`crate::auth`): the schemes that are
+    /// on. The default is open mode.
+    pub auth: Arc<crate::auth::Auth>,
     pub coalescer: Arc<RequestCoalescer>,
 }
 
