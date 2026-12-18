@@ -120,7 +120,9 @@ async fn updater_for(case: &Case, region: ServerRegion, root: &Path) -> MasterUp
     config.account_dir = root.join("accounts").to_string_lossy().into_owned();
     config.version_path = root.join("version.json").to_string_lossy().into_owned();
     config.nuverse_schema_bundle_path = case.schema_bundle.clone();
-    std::fs::create_dir_all(&config.account_dir).unwrap();
+    tokio::fs::create_dir_all(&config.account_dir)
+        .await
+        .unwrap();
     let schema = if case.schema_bundle.is_empty() {
         None
     } else {
@@ -160,14 +162,15 @@ async fn updater_for(case: &Case, region: ServerRegion, root: &Path) -> MasterUp
 /// Decode one case; returns its problems (empty = byte-identical).
 async fn run_case(case_dir: &Path) -> Vec<String> {
     let case: Case = serde_json::from_slice(
-        &std::fs::read(case_dir.join("case.json"))
+        &tokio::fs::read(case_dir.join("case.json"))
+            .await
             .unwrap_or_else(|e| panic!("{}/case.json: {e}", case_dir.display())),
     )
     .unwrap_or_else(|e| panic!("{}/case.json: {e}", case_dir.display()));
     let region: ServerRegion = case.region.parse().unwrap();
     let root = std::env::temp_dir().join(format!("haruki_master_fixture_{}", uuid::Uuid::new_v4()));
     let out = root.join("master");
-    std::fs::create_dir_all(&out).unwrap();
+    tokio::fs::create_dir_all(&out).await.unwrap();
     let updater = updater_for(&case, region, &root).await;
     let mut produced = BTreeSet::new();
     let mut problems = Vec::new();
@@ -202,8 +205,8 @@ async fn run_case(case_dir: &Path) -> Vec<String> {
     }
     let mut compared = BTreeMap::new();
     for name in written.intersection(&expected) {
-        let actual = std::fs::read(out.join(name)).unwrap();
-        let wanted = std::fs::read(expected_dir.join(name)).unwrap();
+        let actual = tokio::fs::read(out.join(name)).await.unwrap();
+        let wanted = tokio::fs::read(expected_dir.join(name)).await.unwrap();
         compared.insert(name.clone(), actual == wanted);
         if actual != wanted {
             problems.push(format!("{name}: {}", first_difference(&actual, &wanted)));
@@ -238,7 +241,7 @@ async fn run_case(case_dir: &Path) -> Vec<String> {
         compared.values().filter(|same| **same).count(),
         common.len()
     );
-    let _ = std::fs::remove_dir_all(root);
+    let _ = tokio::fs::remove_dir_all(root).await;
     problems
 }
 
