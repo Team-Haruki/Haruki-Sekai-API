@@ -474,8 +474,9 @@ servers:
 # The `egress_relay` role (binary `egress_relay`, same image): lends this
 # node's IP to an account node's `servers.<region>.egress` route. CONNECT only,
 # to the listed hosts only, for callers that present the token. Bind the
-# private (VPN) address. A relay node needs nothing else from this file
-# (`backend: {}` is enough).
+# private (VPN) address; in a container listen on "0.0.0.0:9996" and publish
+# the port on the private address only. A relay node needs nothing else from
+# this file (`backend: {}` is enough).
 # egress_relay:
 #   listen: "<private-ip>:9996"
 #   token: ""

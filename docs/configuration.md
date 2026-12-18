@@ -163,7 +163,9 @@ Checks per binary:
   `servers.<region>.master_dir` or `version_path`
 - **egress_relay**: no `egress_relay` section; a `listen` that is not an `ip:port` on a private
   address (loopback, RFC 1918, 100.64.0.0/10 tailnet, link-local, IPv6 ULA); an empty `token` or
-  `allow_hosts`
+  `allow_hosts`. In a container (`/.dockerenv` or `/run/.containerenv` exists) `0.0.0.0` / `::`
+  is accepted: there the runtime's port mapping decides the address, so publish the port on a
+  private address only (`<private ip>:9996:9996`); the relay logs that reminder at start
 
 Private means loopback, RFC 1918, CGNAT 100.64.0.0/10 (tailnet), link-local and IPv6 unique-local
 (fc00::/7, tailnet) addresses.

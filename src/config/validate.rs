@@ -93,6 +93,15 @@ impl Config {
     /// Every problem `program` would run into with this config, in a stable
     /// order. Empty for a sound config.
     pub fn validate(&self, program: Program) -> Vec<ConfigProblem> {
+        self.validate_for(program, false)
+    }
+
+    /// [`validate`](Self::validate) for a process that may run in a
+    /// container. In one, the egress relay listening on the unspecified
+    /// address (`0.0.0.0` / `::`) is the normal setup: the container
+    /// runtime publishes the port, and that is where it must be bound to a
+    /// private address, so it is not a problem of this config.
+    pub fn validate_for(&self, program: Program, in_container: bool) -> Vec<ConfigProblem> {
         let mut problems = Problems::default();
         match program {
             Program::Api => {
@@ -118,7 +127,7 @@ impl Config {
                 }
             }
             Program::Ingest => self.check_ingest(&mut problems),
-            Program::Relay => self.check_relay(&mut problems),
+            Program::Relay => self.check_relay(in_container, &mut problems),
         }
         problems.0
     }
@@ -259,7 +268,26 @@ impl Config {
         }
     }
 
-    fn check_relay(&self, problems: &mut Problems) {
+    /// The start-up reminder for a relay that listens on the unspecified
+    /// address inside a container, where the port mapping decides who can
+    /// reach it.
+    fn relay_container_reminder(&self, in_container: bool) -> Option<String> {
+        let addr = self
+            .egress_relay
+            .as_ref()?
+            .listen
+            .trim()
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|addr| in_container && addr.ip().is_unspecified())?;
+        Some(format!(
+            "egress_relay listens on {addr} inside a container: publish its port on a private \
+             (VPN) address only, for example <private ip>:{port}:{port}",
+            port = addr.port()
+        ))
+    }
+
+    fn check_relay(&self, in_container: bool, problems: &mut Problems) {
         let Some(relay) = &self.egress_relay else {
             problems.push(
                 "egress_relay",
@@ -272,6 +300,7 @@ impl Config {
                 "egress_relay.listen",
                 format!("'{}' is not an ip:port address: {e}", relay.listen),
             ),
+            Ok(addr) if in_container && addr.ip().is_unspecified() => {}
             Ok(addr) if !is_private_ip(addr.ip()) => problems.push(
                 "egress_relay.listen",
                 format!(
@@ -593,6 +622,12 @@ fn cleartext_public_host(url: &str) -> Option<String> {
 
 /// Loopback, RFC 1918, CGNAT (100.64.0.0/10, tailnet addresses), link-local,
 /// IPv6 unique local (fc00::/7, tailnet) and link-local addresses.
+/// Whether this process runs in a container (Docker's `/.dockerenv`,
+/// Podman's `/run/.containerenv`), looking under `root`.
+fn running_in_container(root: &std::path::Path) -> bool {
+    root.join(".dockerenv").exists() || root.join("run/.containerenv").exists()
+}
+
 pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -646,7 +681,13 @@ impl ConfigFile {
         for deprecated in self.config.deprecations(program) {
             warn!("Deprecated: {}", deprecated);
         }
-        let problems = self.config.validate(program);
+        let in_container = running_in_container(std::path::Path::new("/"));
+        if program == Program::Relay {
+            if let Some(reminder) = self.config.relay_container_reminder(in_container) {
+                info!("{}", reminder);
+            }
+        }
+        let problems = self.config.validate_for(program, in_container);
         if problems.is_empty() {
             return Ok(());
         }
