@@ -56,7 +56,7 @@ breaks, e.g. a Docker or Kubernetes secret). Rules:
   | `haruki-sekai-api` | `registry`, `ingest`, `egress_relay` |
   | `master_registry` | `backend.sekai_user_jwt_signing_key`, `database`, `redis`, `asset_updater_servers`, `ingest`, `egress_relay`; per region the AES keys, `upstreams`, `egress`, `account_sync`, `master_remote_source` |
   | `master_ingest` | everything but `ingest`, `backend.internal_token`, `backend.internal_tokens.metrics` and `master_database.dsn` |
-  | `egress_relay` | everything but `egress_relay` |
+  | `egress_relay` | everything but `egress_relay` (`backend.internal_tokens.metrics`, its `/metrics` token, is used when it resolves; unresolved it is only a warning and `/metrics` answers 404) |
 
   Tools that load the file without a binary role (`run_ingest`, `bench_profile`) need every
   indirection to resolve.
@@ -149,6 +149,10 @@ Checks per binary:
   - an external account provider on a region that does not support one, without a valid
     `base_url`, a `group`, distinct nonempty `account_keys`, or exactly one of `token_env` /
     `token_file`
+  - `nuverse_schema_bundles_dir` on JP/EN (ignored: CP regions restore nothing with a bundle);
+    on TW/KR/CN regions that load their bundle (a client or a remote producer), a bundles
+    directory (that key, or a `nuverse_schema_bundle_path` naming a directory) that cannot be
+    read or holds no bundle set (the region would not start; [nuverse-schema-guide.md](nuverse-schema-guide.md))
   - a node-to-node URL (upstreams, egress routes, account and master sync peers, remote source)
     that is `http://` to a public IP literal: its token travels in clear (host names are not
     judged)

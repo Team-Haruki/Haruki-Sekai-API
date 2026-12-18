@@ -52,11 +52,13 @@ impl SekaiClient {
         params: Option<&HashMap<String, String>>,
         restore: bool,
     ) -> Result<(JsonValue, u16), AppError> {
-        let (mut json_value, upstream_status) = RecoveryDriver::new(self, session, Decoded)
+        let ((mut json_value, upstream_status), sent) = RecoveryDriver::new(self, session, Decoded)
             .run(method, path, body, params)
             .await?;
         if restore && self.protocol().uses_schema_bundle() {
-            let schema = self.ctx.schema_for_api().await;
+            // The body is in the data version the answered request was sent
+            // with, whatever the region sends by now.
+            let schema = self.ctx.schema_for_api(sent.data_version.as_deref()).await;
             json_value = self
                 .protocol()
                 .restore_api(schema.as_deref(), path, json_value)?;
@@ -134,5 +136,6 @@ impl SekaiClient {
         RecoveryDriver::new(self, session, Raw(timeouts))
             .run::<()>(reqwest::Method::GET, path, None, None)
             .await
+            .map(|(response, _sent)| response)
     }
 }

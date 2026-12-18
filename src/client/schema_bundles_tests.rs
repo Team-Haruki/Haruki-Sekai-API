@@ -350,7 +350,10 @@ fn a_set_that_cannot_be_loaded_is_passed_over_for_the_next() {
         ),
         1
     );
-    assert!(schema.retry.lock().is_some_and(|(key, _)| key == (6, 5)));
+    assert!(schema
+        .retry
+        .lock()
+        .is_some_and(|(key, _)| key == Some((6, 5))));
     // Unknown version: the newest that loads.
     let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), None).unwrap();
     assert_eq!(restored_field(&schema.store()), "b");
@@ -437,7 +440,7 @@ async fn a_new_major_minor_reselects_and_a_failure_keeps_the_loaded_bundle() {
     assert_eq!(reloads("failed"), 1);
     // Repaired, and the minute is over: the 6.6 set.
     write_schema_set(&dir, "6.6.0", "6.6.0", "cn", "c");
-    *schema.retry.lock() = Some(((6, 6), Instant::now()));
+    *schema.retry.lock() = Some((Some((6, 6)), Instant::now()));
     assert_eq!(
         restored_field(&schema.store_for(Some("6.6.0.1")).await),
         "c"
@@ -483,25 +486,201 @@ async fn a_switch_drops_only_the_bundle_that_schema_replaced() {
 }
 
 #[tokio::test]
-async fn requests_do_not_wait_for_a_reselection_in_flight() {
+async fn requests_wait_for_a_reselection_in_flight() {
     let dir = temp_dir();
     write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
     write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
     let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.0.0.48")).unwrap();
-    // Another caller is reselecting: this one gets the loaded bundle at once.
+    // Another caller is reselecting: a 6.4 response waits for it instead of
+    // being restored with the loaded 6.0 bundle.
     let in_flight = schema.reselect.try_lock().unwrap();
-    let restored = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        schema.store_for(Some("6.4.0.1")),
-    )
-    .await
-    .expect("store_for queued behind the reselection");
-    assert_eq!(restored_field(&restored), "a");
+    let waiting = tokio::spawn({
+        let schema = schema.clone();
+        async move { restored_field(&schema.store_for(Some("6.4.0.1")).await) }
+    });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished(), "store_for did not wait");
     drop(in_flight);
+    assert_eq!(waiting.await.unwrap(), "b");
+    // A caller of the version the selection is for never waits.
+    let in_flight = schema.reselect.try_lock().unwrap();
     assert_eq!(
-        restored_field(&schema.store_for(Some("6.4.0.1")).await),
+        restored_field(&schema.store_for(Some("6.4.0.2")).await),
         "b"
     );
+    drop(in_flight);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_response_restores_with_the_set_of_the_version_it_was_sent_with() {
+    let capture = testing::capture();
+    let reloads = || {
+        ["kept", "switched", "failed"]
+            .into_iter()
+            .map(|result| {
+                capture.counter(
+                    names::NUVERSE_SCHEMA_RELOADS,
+                    &[("region", "cn"), ("result", result)],
+                )
+            })
+            .sum::<u64>()
+    };
+    let stale = || capture.gauge(names::NUVERSE_SCHEMA_STALE, &[("region", "cn")]);
+    let dir = temp_dir();
+    write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
+    write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.0.0.48")).unwrap();
+    let live = parking_lot::Mutex::new(Some("6.4.0.1".to_string()));
+    let now = || live.lock().clone();
+    // A login moved the region to 6.4 while a 6.0 request was in flight.
+    // The 6.4 answer switches the region; the 6.0 one is still restored
+    // with the 6.0 set (the bundle the switch replaced, without a scan:
+    // its directory is gone).
+    assert_eq!(
+        restored_field(&schema.store_for_response(Some("6.4.0.1"), &now).await),
+        "b"
+    );
+    assert_eq!(reloads(), 1);
+    std::fs::remove_dir_all(dir.join("6.0.0")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            restored_field(&schema.store_for_response(Some("6.0.0.48"), &now).await),
+            "a"
+        );
+    }
+    // The region's selection and verdict stay with what it sends now.
+    assert_eq!(restored_field(&schema.store()), "b");
+    assert_eq!(reloads(), 1);
+    assert_eq!(stale(), Some(0.0));
+
+    // The region moves on to 6.6, whose set is broken: it is kept on 6.4
+    // for 6.6 (stale, retried later) and its 6.6 answers restore with that.
+    // A 6.5 answer still in flight gets the set loaded for its version.
+    std::fs::write(write_schema_set(&dir, "6.6.0", "6.6.0", "cn", "d"), "{").unwrap();
+    *live.lock() = Some("6.6.0.1".to_string());
+    assert_eq!(
+        restored_field(&schema.store_for_response(Some("6.6.0.1"), &now).await),
+        "b"
+    );
+    assert!(schema
+        .retry
+        .lock()
+        .is_some_and(|(key, _)| key == Some((6, 6))));
+    assert_eq!(stale(), Some(1.0));
+    write_schema_set(&dir, "6.5.0", "6.5.0", "cn", "c");
+    assert_eq!(
+        restored_field(&schema.store_for_response(Some("6.5.0.3"), &now).await),
+        "c"
+    );
+    assert_eq!(restored_field(&schema.store()), "b");
+    // No set loads at all for an answer's version: the region's bundle.
+    std::fs::remove_dir_all(dir.join("6.4.0")).unwrap();
+    std::fs::remove_dir_all(dir.join("6.5.0")).unwrap();
+    assert_eq!(
+        restored_field(&schema.store_for_response(Some("6.9.0.1"), &now).await),
+        "b"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_master_decode_retries_a_second_best_choice_when_it_is_due() {
+    let dir = temp_dir();
+    write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
+    let broken = write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    std::fs::write(&broken, "{").unwrap();
+    // 6.4 data, the 6.4 set broken: the region starts on 6.0 for 6.4.
+    let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.4.0.1")).unwrap();
+    assert_eq!(restored_field(&schema.store()), "a");
+    assert_eq!(
+        restored_field(&schema.store_for_master(Some("6.4.0.2")).await),
+        "a"
+    );
+    // Repaired: the 6.0 choice is reused until its retry is due, then the
+    // master decodes with the repaired set (the region's selection is the
+    // API path's to retry).
+    write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    assert_eq!(
+        restored_field(&schema.store_for_master(Some("6.4.0.2")).await),
+        "a"
+    );
+    *schema.retry.lock() = Some((Some((6, 4)), Instant::now()));
+    for _ in 0..2 {
+        assert_eq!(
+            restored_field(&schema.store_for_master(Some("6.4.0.2")).await),
+            "b"
+        );
+    }
+    assert_eq!(restored_field(&schema.store()), "a");
+    // The API path's retry switches the region; it shares the loaded set.
+    let master = schema.store_for_master(Some("6.4.0.2")).await;
+    assert!(Arc::ptr_eq(
+        &schema.store_for(Some("6.4.0.2")).await,
+        &master
+    ));
+    assert!(schema.retry.lock().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_fallback_chosen_without_a_data_version_is_retried() {
+    let dir = temp_dir();
+    write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
+    let broken = write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    std::fs::write(&broken, "{").unwrap();
+    let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), None).unwrap();
+    assert_eq!(restored_field(&schema.store()), "a");
+    assert!(schema.retry.lock().is_some_and(|(key, _)| key.is_none()));
+    // Still no data version: kept until the retry is due, then rescanned.
+    write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    assert_eq!(restored_field(&schema.store_for(None).await), "a");
+    *schema.retry.lock() = Some((None, Instant::now()));
+    assert_eq!(restored_field(&schema.store_for(None).await), "b");
+    assert!(schema.retry.lock().is_none());
+    // Every set gone when the data moves: the loaded bundle stays, and the
+    // version waits for its retry.
+    std::fs::remove_dir_all(dir.join("6.0.0")).unwrap();
+    std::fs::remove_dir_all(dir.join("6.4.0")).unwrap();
+    assert_eq!(
+        restored_field(&schema.store_for(Some("7.0.0.1")).await),
+        "b"
+    );
+    assert!(schema
+        .retry
+        .lock()
+        .is_some_and(|(key, _)| key == Some((7, 0))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_staleness_verdict_is_made_from_the_current_selection() {
+    let capture = testing::capture();
+    let stale = || capture.gauge(names::NUVERSE_SCHEMA_STALE, &[("region", "cn")]);
+    let dir = temp_dir();
+    write_schema_set(&dir, "6.0.0", "6.0.0", "cn", "a");
+    write_schema_set(&dir, "6.4.0", "6.4.0", "cn", "b");
+    let schema = RegionSchema::open_dir(ServerRegion::Cn, dir.clone(), Some("6.0.0.48")).unwrap();
+    assert_eq!(stale(), Some(0.0));
+    // A reselection swaps the selection after another caller read the old
+    // one: a verdict takes the selection and the live version when it is
+    // made, never a copy taken before.
+    let next = choose(&dir, ServerRegion::Cn, Some((6, 4))).result.unwrap();
+    *schema.selected.write() = next;
+    schema.observe(&|| Some("6.5.0.1".to_string()));
+    assert_eq!(stale(), Some(1.0));
+    schema.observe(&|| Some("6.4.0.1".to_string()));
+    assert_eq!(stale(), Some(0.0));
+    // A 6.0 answer restores with the 6.0 set, but the verdict is about the
+    // region's selection (6.4) against what it sends (6.5).
+    let live = || Some("6.5.0.1".to_string());
+    assert_eq!(
+        restored_field(&schema.store_for_response(Some("6.0.0.48"), &live).await),
+        "a"
+    );
+    assert_eq!(stale(), Some(1.0));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -566,7 +745,14 @@ async fn the_region_context_restores_with_the_bundle_of_the_version_it_sends() {
     )
     .unwrap();
     assert_eq!(ctx.identity_data_version().as_deref(), Some("6.0.0.48"));
-    assert_eq!(restored_field(&ctx.schema_for_api().await.unwrap()), "a");
+    assert_eq!(
+        restored_field(
+            &ctx.schema_for_api(ctx.identity_data_version().as_deref())
+                .await
+                .unwrap()
+        ),
+        "a"
+    );
 
     // A master of 6.4 data being produced decodes with the 6.4 set, but the
     // region's choice and verdict stay with the version it sends (no
@@ -588,7 +774,14 @@ async fn the_region_context_restores_with_the_bundle_of_the_version_it_sends() {
             restored_field(&ctx.schema_for_master("6.4.0.2").await.unwrap()),
             "b"
         );
-        assert_eq!(restored_field(&ctx.schema_for_api().await.unwrap()), "a");
+        assert_eq!(
+            restored_field(
+                &ctx.schema_for_api(ctx.identity_data_version().as_deref())
+                    .await
+                    .unwrap()
+            ),
+            "a"
+        );
     }
     assert_eq!(restored_field(&ctx.schema().unwrap()), "a");
     assert_eq!(reloads(), 0);
@@ -606,8 +799,26 @@ async fn the_region_context_restores_with_the_bundle_of_the_version_it_sends() {
         }))
         .await
         .unwrap();
-    assert_eq!(restored_field(&ctx.schema_for_api().await.unwrap()), "b");
+    assert_eq!(
+        restored_field(
+            &ctx.schema_for_api(ctx.identity_data_version().as_deref())
+                .await
+                .unwrap()
+        ),
+        "b"
+    );
     assert_eq!(restored_field(&ctx.schema().unwrap()), "b");
+    assert_eq!(reloads(), 1);
+    // An answer to a request sent before the login is in 6.0 data.
+    assert_eq!(
+        restored_field(&ctx.schema_for_api(Some("6.0.0.48")).await.unwrap()),
+        "a"
+    );
+    // A request sent without a data version: the region's bundle.
+    assert_eq!(
+        restored_field(&ctx.schema_for_api(Some("")).await.unwrap()),
+        "b"
+    );
     assert_eq!(reloads(), 1);
     // A master of the version now selected: the loaded bundle; another
     // version: its set, the region staying on 6.4.
@@ -652,7 +863,12 @@ async fn the_app_version_never_chooses_or_judges_a_bundle() {
     // X-App-Version 4.2.0 is sent, no data version: the newest set, kept.
     assert_eq!(ctx.identity_data_version(), None);
     let loaded = ctx.schema().unwrap();
-    assert!(Arc::ptr_eq(&ctx.schema_for_api().await.unwrap(), &loaded));
+    assert!(Arc::ptr_eq(
+        &ctx.schema_for_api(ctx.identity_data_version().as_deref())
+            .await
+            .unwrap(),
+        &loaded
+    ));
     assert_eq!(
         ctx.region_schema().unwrap().game_version().as_deref(),
         Some("6.4.0")

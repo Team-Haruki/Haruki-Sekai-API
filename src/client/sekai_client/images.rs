@@ -27,7 +27,13 @@ impl SekaiClient {
         let session = self.get_session().ok_or(AppError::NoClientAvailable)?;
         let path_clean = relative_path.trim_start_matches('/');
         let (resp, _sent) = {
-            let _image_slot = session.lock_image().await;
+            let _image_slot = crate::telemetry::timed_lock(
+                self.region,
+                crate::telemetry::AccountLock::Image,
+                crate::telemetry::LockPurpose::Image,
+                session.lock_image(),
+            )
+            .await;
             self.send_api::<()>(
                 &session,
                 reqwest::Method::GET,

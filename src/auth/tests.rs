@@ -821,6 +821,8 @@ async fn authorize(
 
 #[tokio::test]
 async fn every_combination_of_schemes_dispatches_by_header() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
     let issuer = issuer_with(&[rsa_a()]).await;
     let good_simple = simple_token(SIMPLE_KEY);
     let bad_simple = simple_token("wrong-key");
@@ -847,6 +849,11 @@ async fn every_combination_of_schemes_dispatches_by_header() {
             .await
             .unwrap(),
         "<open>"
+    );
+    assert_eq!(
+        capture.counter(names::AUTH_REQUESTS, &[]),
+        0,
+        "open mode counts nothing"
     );
 
     // Simple JWT only: the Authorization header is not even looked at.
@@ -940,6 +947,22 @@ async fn every_combination_of_schemes_dispatches_by_header() {
             .unwrap_err(),
         (StatusCode::UNAUTHORIZED, "Invalid token header".to_string())
     );
+
+    // Every verdict above, by scheme and fixed reason.
+    let count = |method, result, reason| {
+        capture.counter(
+            names::AUTH_REQUESTS,
+            &[("method", method), ("result", result), ("reason", reason)],
+        )
+    };
+    assert_eq!(count("simple_jwt", "accepted", "ok"), 3);
+    assert_eq!(count("hydra", "accepted", "ok"), 3);
+    assert_eq!(count("simple_jwt", "rejected", "invalid_token"), 2);
+    assert_eq!(count("hydra", "rejected", "invalid_token"), 2);
+    assert_eq!(count("none", "rejected", "missing_token"), 3);
+    assert_eq!(count("hydra", "rejected", "unsupported_scheme"), 4);
+    assert_eq!(count("hydra", "rejected", "invalid_header"), 1);
+    assert_eq!(capture.counter(names::AUTH_REQUESTS, &[]), 18);
 }
 
 // A library user that fills `AppState::auth` with a default, or builds an

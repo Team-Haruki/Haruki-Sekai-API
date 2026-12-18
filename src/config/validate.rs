@@ -421,6 +421,7 @@ fn check_region_api(region: ServerRegion, server: &ServerConfig, problems: &mut 
     // remote-account producer takes over when the region's client fails to
     // start (`collect_initialized_clients` leaves the region out).
 
+    check_schema_bundles(region, &base, server, problems);
     if server.enabled {
         check_client(region, &base, server, problems);
     } else if server.runs_remote_producer() {
@@ -445,6 +446,60 @@ fn check_region_api(region: ServerRegion, server: &ServerConfig, problems: &mut 
         format!("{base}.master_remote_source.url"),
         &server.master_remote_source.url,
     );
+}
+
+/// `nuverse_schema_bundles_dir`: ignored on a CP region (it restores
+/// nothing); on a Nuverse region that loads its bundle (a client, or a
+/// remote-account producer) a directory that cannot be read or holds no
+/// bundle set keeps the region from starting. A `nuverse_schema_bundle_path`
+/// naming a directory is checked the same way. Only the layout is checked
+/// (`scan_bundles`); a set whose bundle does not parse is passed over at
+/// start.
+fn check_schema_bundles(
+    region: ServerRegion,
+    base: &str,
+    server: &ServerConfig,
+    problems: &mut Problems,
+) {
+    let path = format!("{base}.nuverse_schema_bundles_dir");
+    if !crate::client::protocol::for_region(region).uses_schema_bundle() {
+        if !server.nuverse_schema_bundles_dir.is_empty() {
+            problems.push(
+                path,
+                format!(
+                    "is ignored: {} answers with keyed data and restores nothing with a Nuverse                      schema bundle",
+                    region.as_str()
+                ),
+            );
+        }
+        return;
+    }
+    if !(server.enabled || server.runs_remote_producer()) {
+        return;
+    }
+    let (path, dir) = if !server.nuverse_schema_bundles_dir.is_empty() {
+        (path, server.nuverse_schema_bundles_dir.as_str())
+    } else if std::path::Path::new(&server.nuverse_schema_bundle_path).is_dir() {
+        (
+            format!("{base}.nuverse_schema_bundle_path"),
+            server.nuverse_schema_bundle_path.as_str(),
+        )
+    } else {
+        return;
+    };
+    match crate::client::schema_bundles::scan_bundles(std::path::Path::new(dir)) {
+        Err(e) => problems.push(path, format!("{e}: the region does not start")),
+        Ok(sets) if sets.is_empty() => problems.push(
+            path,
+            format!(
+                "holds no bundle set (<name>/{} with a numeric gameVersion + {}): the region \
+                 does not start",
+                crate::client::schema_bundles::MANIFEST_FILE,
+                crate::client::schema_bundles::BUNDLE_FILE
+            ),
+        ),
+        Ok(_) => {}
+    }
 }
 
 /// A region with `master_sync.source_url` (API and registry alike).

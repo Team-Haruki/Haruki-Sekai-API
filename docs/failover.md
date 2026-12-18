@@ -49,6 +49,12 @@ egress_relay:
     - "<the region's game API host>"
 ```
 
+For Prometheus, add `backend: {internal_tokens: {metrics: "<scrape token>"}}`: the relay
+then answers `GET /metrics` with that bearer on the same listener (tunnels by result, open
+tunnels, dial times, bytes; `docs/metrics.md`). Without it, or when its `metrics_env` /
+`metrics_file` does not resolve (a warning, not a startup error), it answers 404. Neither
+`backend.internal_token` nor the relay token opens it.
+
 How the master decides:
 
 1. Logins fail on the active route for two accounts in a row (or game calls get no HTTP

@@ -241,6 +241,8 @@ pub(super) fn reads(program: Program, path: &str) -> bool {
                         | "master_database.dsn"
                 )
         }
+        // `backend.internal_tokens.metrics` (its `/metrics`) is used when it
+        // resolves but not required: unresolved, `/metrics` answers 404.
         Program::Relay => section == "egress_relay",
     }
 }
@@ -842,6 +844,27 @@ registry: {token_env: REGISTRY_TOKEN}
         assert_eq!(file.unresolved_secrets.len(), 1);
         assert!(file.unresolved_secrets[0].contains("set only one of"));
         assert_eq!(file.config.backend.internal_token, "");
+        // The relay's metrics token is best effort: resolved when it can be,
+        // a warning (and /metrics 404) when it cannot, never a load error.
+        let relay = "egress_relay: {listen: '10.0.0.1:9996', token: r, allow_hosts: [h]}\n";
+        let file = load_for(
+            Some(Program::Relay),
+            &format!("backend: {{internal_tokens: {{metrics_env: M}}}}\n{relay}"),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(file.unresolved_secrets.len(), 1);
+        assert_eq!(file.config.backend.internal_tokens.metrics, "");
+        let file = load_for(
+            Some(Program::Relay),
+            &format!("backend: {{internal_tokens: {{metrics_env: M}}}}\n{relay}"),
+            &[("M", "scrape")],
+            &[],
+        )
+        .unwrap();
+        assert!(file.unresolved_secrets.is_empty());
+        assert_eq!(file.config.backend.internal_tokens.metrics, "scrape");
     }
 
     #[test]

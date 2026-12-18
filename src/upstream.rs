@@ -247,9 +247,10 @@ enum TargetKind {
 
 struct Target {
     name: String,
-    /// Name in metrics and `/health`: the configured name, `local`, or
-    /// `upstream<n>` (1-based list position) for an unnamed upstream, whose
-    /// `name` is its URL.
+    /// Name in metrics and `/health`, unique within the router: `local`,
+    /// else the configured name, or `upstream<n>` (1-based list position)
+    /// for an unnamed upstream (whose `name` is its URL) or one whose name
+    /// is taken ([`target_labels`]).
     label: String,
     priority: i32,
     kind: TargetKind,
@@ -307,6 +308,42 @@ fn breaker_gauge(state: &str) -> f64 {
     }
 }
 
+/// The label of the local target; never given to a remote one.
+const LOCAL_LABEL: &str = "local";
+
+/// The metrics and `/health` label of each upstream (in list order),
+/// unique within the router and, when the router has a local target
+/// (`has_local`), never `local`: the configured name when it is free, else `upstream<n>` (`n`: the 1-based list position), else
+/// `upstream<n>_<k>` with the smallest free `k` from 2. Configured names are
+/// claimed first (the first of a repeated name keeps it), so a generated
+/// label never takes a name the config gives. An entry with an empty url
+/// (skipped by the router) still gets one, so positions stay stable.
+fn target_labels(upstreams: &[UpstreamConfig], has_local: bool) -> Vec<String> {
+    let mut taken = std::collections::HashSet::new();
+    if has_local {
+        taken.insert(LOCAL_LABEL.to_string());
+    }
+    let mut labels: Vec<Option<String>> = upstreams
+        .iter()
+        .map(|up| (!up.name.is_empty() && taken.insert(up.name.clone())).then(|| up.name.clone()))
+        .collect();
+    for (position, label) in (1..).zip(labels.iter_mut()) {
+        if label.is_some() {
+            continue;
+        }
+        let base = format!("upstream{position}");
+        let mut candidate = base.clone();
+        let mut k = 2;
+        while taken.contains(&candidate) {
+            candidate = format!("{base}_{k}");
+            k += 1;
+        }
+        taken.insert(candidate.clone());
+        *label = Some(candidate);
+    }
+    labels.into_iter().flatten().collect()
+}
+
 /// Ordered set of targets serving one region's game API calls.
 pub struct RegionRouter {
     region: ServerRegion,
@@ -330,14 +367,15 @@ impl RegionRouter {
         // Local goes first so a stable sort keeps it ahead of equal-priority remotes.
         if let Some((client, priority)) = local {
             targets.push(Target {
-                name: "local".to_string(),
-                label: "local".to_string(),
+                name: LOCAL_LABEL.to_string(),
+                label: LOCAL_LABEL.to_string(),
                 priority,
                 kind: TargetKind::Local(client),
                 breaker: CircuitBreaker::new(),
             });
         }
-        for (position, up) in upstreams.iter().enumerate() {
+        let labels = target_labels(upstreams, !targets.is_empty());
+        for ((up, label), position) in upstreams.iter().zip(labels).zip(1..) {
             if up.url.is_empty() {
                 warn!(
                     "{} Skipping upstream with empty url",
@@ -345,26 +383,27 @@ impl RegionRouter {
                 );
                 continue;
             }
+            if !up.name.is_empty() && up.name != label {
+                warn!(
+                    "{} Upstream #{} is named {:?}, which another target already uses; \
+                     it shows as {:?} in metrics and /health",
+                    region.as_str().to_uppercase(),
+                    position,
+                    up.name,
+                    label
+                );
+            }
             let name = if up.name.is_empty() {
                 up.url.clone()
             } else {
                 up.name.clone()
             };
-            let label = if up.name.is_empty() {
-                format!("upstream{}", position + 1)
-            } else {
-                up.name.clone()
-            };
             targets.push(Target {
-                name,
+                name: name.clone(),
                 label,
                 priority: up.priority,
                 kind: TargetKind::Remote(RemoteUpstream {
-                    name: if up.name.is_empty() {
-                        up.url.clone()
-                    } else {
-                        up.name.clone()
-                    },
+                    name,
                     client: sekai_internal::InternalClient::new(
                         internal_http.clone(),
                         &up.url,
@@ -810,6 +849,59 @@ mod tests {
         let router = RegionRouter::new(ServerRegion::Cn, None, &ups, http).unwrap();
         let names: Vec<_> = router.targets.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["b", "a"]);
+    }
+
+    // Labels are unique and never `local` for a remote: configured names
+    // first, then `upstream<n>` (or `upstream<n>_<k>`) for the unnamed and
+    // the clashing ones; without a clash they are what they always were.
+    #[test]
+    fn target_labels_are_unique() {
+        let up = |name: &str, url: &str| UpstreamConfig {
+            url: url.into(),
+            token: String::new(),
+            priority: 0,
+            name: name.into(),
+        };
+        let labels = |ups: &[UpstreamConfig]| target_labels(ups, true);
+        assert_eq!(
+            labels(&[up("a", "http://a"), up("", "http://b")]),
+            ["a", "upstream2"]
+        );
+        assert_eq!(
+            labels(&[
+                up("", "http://a"),
+                up("upstream1", "http://b"),
+                up("local", "http://c"),
+                up("upstream1", "http://d"),
+                up("", ""),
+                up("upstream3", "http://f"),
+            ]),
+            [
+                "upstream1_2",
+                "upstream1",
+                "upstream3_2",
+                "upstream4",
+                "upstream5",
+                "upstream3",
+            ]
+        );
+
+        let http = reqwest::Client::new();
+        let ups = [
+            up("local", "http://a"),
+            up("", "http://b"),
+            up("upstream2", "http://c"),
+        ];
+        // Without a local target, an upstream may keep the name `local`.
+        let router = RegionRouter::new(ServerRegion::Cn, None, &ups, http).unwrap();
+        let status: Vec<_> = router.status().into_iter().map(|t| t.name).collect();
+        assert_eq!(status, ["local", "upstream2_2", "upstream2"]);
+        let names: Vec<_> = router.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["local", "http://b", "upstream2"],
+            "logs keep the config"
+        );
     }
 
     /// One value of every `AppError` variant. The match below has no

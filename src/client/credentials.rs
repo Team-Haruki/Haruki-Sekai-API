@@ -525,7 +525,13 @@ impl CredentialSource for ProviderSource {
             };
             // The read runs outside the API lock so slow Provider reads do not
             // block game traffic. A recovery read may have won in the meantime.
-            let _guard = session.lock_api().await;
+            let _guard = crate::telemetry::timed_lock(
+                self.region,
+                crate::telemetry::AccountLock::Api,
+                crate::telemetry::LockPurpose::Credential,
+                session.lock_api(),
+            )
+            .await;
             let mut state = account.state.lock();
             if state.revision == revision && state.replace(credential) {
                 session.invalidate();
