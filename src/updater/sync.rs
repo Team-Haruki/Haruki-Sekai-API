@@ -1118,6 +1118,11 @@ mod tests {
         assert!(!restarted.sync_once().await.unwrap());
         assert!(!restarted.git_state().unwrap().ok, "offline is not healthy");
         std::fs::rename(&offline, &remote).unwrap();
+        // The failed reconcile backs off: the next tick does not push yet.
+        assert!(!restarted.sync_once().await.unwrap());
+        assert!(!restarted.git_state().unwrap().ok);
+        assert_eq!(restarted.publisher.git_failures(), 1);
+        restarted.publisher.expire_git_backoff();
         assert!(!restarted.sync_once().await.unwrap());
         assert!(restarted.git_state().unwrap().ok);
         assert!(!restarted.git_push_pending());

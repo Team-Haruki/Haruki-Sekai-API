@@ -849,7 +849,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   outcome is recorded (`GitPushState`). Git pushes after a published version; the syncer's
   git stage (`git_reconcile`, on for both) also pushes while a push is pending (none succeeded
   in this process: once after a start, then after a failure, at the same version) and, on the
-  syncer, after an export change
+  syncer, after an export change. After a failed push such a reconcile waits out a backoff
+  (1 min doubling to 30 min, reset by a successful push); a new version or export change is
+  pushed at once
 - On an asset version change the updater calls every `asset_updater_servers` entry whose
   `regions` list is empty or contains the region, in the background
   (`master/asset_updater.rs`): the download and publish never wait for it (a busy updater

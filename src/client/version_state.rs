@@ -914,6 +914,41 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // The snapshot is written before the version file: a snapshot that
+    // cannot be written leaves the version file, the headers and the applied
+    // state as they were (a `Persist` error means nothing was written), and
+    // the retry publishes both.
+    #[tokio::test]
+    async fn a_failed_snapshot_publishes_nothing() {
+        let (state, root) = temp_state(ServerRegion::Tw);
+        state.load().await.unwrap();
+        let before = std::fs::read(state.path()).unwrap();
+        let snapshot = root.join("2.0.0.5.json");
+        std::fs::create_dir_all(snapshot.join("blocker")).unwrap();
+        let event = || VersionEvent::PublishedAdopting {
+            version: published("2.0.0.5", "2.0.0.6", 6),
+            identity: identity("6.6.0", "owner-hash"),
+            source: "owner",
+        };
+        let error = state.apply(event()).await;
+        assert!(matches!(error, Err(VersionError::Persist(_))));
+        assert_eq!(std::fs::read(state.path()).unwrap(), before);
+        assert_eq!(sent(&state), some(["6.5.0", "h1", "d1", "a1"]));
+        assert_eq!(state.current().data_version, "d1");
+
+        std::fs::remove_dir_all(&snapshot).unwrap();
+        state.apply(event()).await.unwrap();
+        assert_eq!(
+            sent(&state),
+            some(["6.6.0", "owner-hash", "2.0.0.5", "2.0.0.6"])
+        );
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            std::fs::read(state.path()).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn an_adoption_into_a_missing_or_corrupt_file_takes_the_peer_identity() {
         let root =

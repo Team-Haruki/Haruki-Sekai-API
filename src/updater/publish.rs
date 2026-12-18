@@ -31,9 +31,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use super::git::GitHelper;
 use super::prune::{prune_stale_master_files_of, PrunePolicy};
@@ -430,6 +431,48 @@ pub(crate) struct GitStep {
     helper: Option<GitHelper>,
     reconcile: bool,
     state: parking_lot::Mutex<Option<GitPushState>>,
+    /// After failed pushes: how many in a row, and when a reconcile (a push
+    /// without a new version or export change) may run again.
+    backoff: parking_lot::Mutex<GitBackoff>,
+}
+
+/// The wait before the first reconcile after a failed push, doubled per
+/// failure up to [`GIT_RECONCILE_BACKOFF_MAX`]. A dead remote then costs a
+/// fetch and a push (each up to the git timeout, under the region's update
+/// or sync lock) every half hour instead of on every check.
+const GIT_RECONCILE_BACKOFF_BASE: Duration = Duration::from_secs(60);
+const GIT_RECONCILE_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Default)]
+struct GitBackoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl GitBackoff {
+    /// The wait after `failures` failed pushes in a row.
+    fn wait(failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(16);
+        GIT_RECONCILE_BACKOFF_BASE
+            .saturating_mul(1u32 << doublings)
+            .min(GIT_RECONCILE_BACKOFF_MAX)
+    }
+
+    fn record(&mut self, ok: bool, now: Instant) {
+        if ok {
+            *self = Self::default();
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            self.until = Some(now + Self::wait(self.failures));
+        }
+    }
+
+    /// The time left before the next reconcile, `None` when it may run.
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
 }
 
 impl GitStep {
@@ -441,6 +484,7 @@ impl GitStep {
     }
 
     fn record(&self, ok: bool, reason: Option<GitPushFailure>) {
+        self.backoff.lock().record(ok, Instant::now());
         *self.state.lock() = Some(GitPushState {
             ok,
             at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -500,10 +544,24 @@ impl PublishStep for GitStep {
             let Some(helper) = self.helper.clone() else {
                 return Ok(());
             };
-            let due = publication.published.is_some()
-                || (self.reconcile && (publication.exports_changed || self.pending()));
-            if !due {
+            // New content (a version, an export change) is pushed at once; a
+            // reconcile of a pending push waits out the backoff of the
+            // failures before it.
+            let news =
+                publication.published.is_some() || (self.reconcile && publication.exports_changed);
+            let reconcile = self.reconcile && self.pending();
+            if !news && !reconcile {
                 return Ok(());
+            }
+            if !news {
+                if let Some(left) = self.backoff.lock().remaining(Instant::now()) {
+                    debug!(
+                        "{} Git mirror still pending; next reconcile in {} s",
+                        target.region_upper(),
+                        left.as_secs()
+                    );
+                    return Ok(());
+                }
             }
             let data_version = match &publication.published {
                 Some(version) => version.data_version.clone(),
@@ -609,6 +667,7 @@ impl MasterPublisher {
                 helper: config.git,
                 reconcile: config.git_reconcile,
                 state: parking_lot::Mutex::new(None),
+                backoff: parking_lot::Mutex::new(GitBackoff::default()),
             },
             notify: NotifyStep {
                 http: config.notify_http,
@@ -657,6 +716,18 @@ impl MasterPublisher {
     /// Whether git is on and no push succeeded in this process yet.
     pub(crate) fn git_push_pending(&self) -> bool {
         self.git.pending()
+    }
+
+    /// End the reconcile backoff now, as if it had run out.
+    #[cfg(test)]
+    pub(crate) fn expire_git_backoff(&self) {
+        self.git.backoff.lock().until = None;
+    }
+
+    /// Failed pushes in a row (the reconcile backoff's count).
+    #[cfg(test)]
+    pub(crate) fn git_failures(&self) -> u32 {
+        self.git.backoff.lock().failures
     }
 }
 
@@ -810,6 +881,64 @@ mod tests {
         };
         publisher.run(&mut publication).await.unwrap();
         assert_eq!(publication.published.unwrap().app_version, "6.1.0");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_reconcile_backoff_doubles_to_a_cap_and_resets_on_success() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(GitBackoff::wait(1), minute);
+        assert_eq!(GitBackoff::wait(2), 2 * minute);
+        assert_eq!(GitBackoff::wait(5), 16 * minute);
+        assert_eq!(GitBackoff::wait(6), 30 * minute);
+        assert_eq!(GitBackoff::wait(u32::MAX), 30 * minute);
+
+        let now = Instant::now();
+        let mut backoff = GitBackoff::default();
+        assert_eq!(backoff.remaining(now), None);
+        backoff.record(false, now);
+        backoff.record(false, now);
+        assert_eq!(backoff.failures, 2);
+        assert_eq!(backoff.remaining(now), Some(2 * minute));
+        assert_eq!(backoff.remaining(now + 2 * minute), None, "run out");
+        backoff.record(true, now);
+        assert_eq!(backoff.failures, 0);
+        assert_eq!(backoff.remaining(now), None);
+    }
+
+    /// After a failed push, a reconcile (no version, no export change) waits
+    /// out the backoff; a new version is pushed at once.
+    #[tokio::test]
+    async fn a_failed_push_backs_off_reconciles_but_not_new_versions() {
+        let root = temp_dir();
+        let git = GitHelper::new(
+            &crate::config::GitConfig {
+                enabled: true,
+                ..serde_yaml::from_str("{}").unwrap()
+            },
+            None,
+        );
+        let syncer = publisher(&root, PublishRole::Syncer, Some(git));
+        // No master directory: every push fails before git runs.
+        std::fs::remove_dir_all(root.join("master")).unwrap();
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 1);
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 1, "backing off");
+        let mut publication = Publication {
+            version: Some(VersionUpdate {
+                adopt: None,
+                version: version("2"),
+            }),
+            ..Publication::default()
+        };
+        syncer.run(&mut publication).await.unwrap();
+        assert_eq!(syncer.git_failures(), 2, "a new version is not held back");
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 2);
+        syncer.expire_git_backoff();
+        syncer.run(&mut Publication::default()).await.unwrap();
+        assert_eq!(syncer.git_failures(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 

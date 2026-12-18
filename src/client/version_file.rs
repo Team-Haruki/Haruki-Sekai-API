@@ -227,7 +227,9 @@ fn adopt_into(
 }
 
 /// Merge `version` into the on-disk version file at `path` and write it
-/// atomically, plus a `<dataVersion>.json` snapshot next to it. `VersionState`
+/// atomically, plus a `<dataVersion>.json` snapshot next to it (written
+/// first: an error leaves the version file as it was, so `VersionState`
+/// reports `Persist` truthfully and nothing is half published). `VersionState`
 /// calls it under the region's version lock (`VersionEvent::Published`: the
 /// master updater's own download, the master syncer's pulled bundle).
 ///
@@ -257,7 +259,6 @@ pub(crate) async fn persist_version_file(
     let merged_version = merge_version_state(region, pin_patch_to_zero, &mut existing, version);
     let json = sonic_rs::to_string_pretty(&existing)
         .map_err(|e| crate::error::AppError::ParseError(e.to_string()))?;
-    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
     // The versioned snapshot filename embeds a server-supplied string; refuse
     // anything that could escape the version directory.
     if is_safe_path_component(&merged_version.data_version) {
@@ -271,6 +272,7 @@ pub(crate) async fn persist_version_file(
             merged_version.data_version
         );
     }
+    sekai_core::fs::write_file_atomic(Path::new(path), json.as_bytes()).await?;
     Ok(merged_version)
 }
 

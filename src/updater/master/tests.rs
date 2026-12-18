@@ -1953,6 +1953,14 @@ async fn the_producer_reconciles_git_without_a_new_version() {
     let state = updater.publisher.git_state().expect("a push was attempted");
     assert!(!state.ok);
     assert!(updater.publisher.git_push_pending());
+    assert_eq!(updater.publisher.git_failures(), 1);
+    // A failed reconcile backs off: the next check does not push again
+    // until the backoff runs out.
+    updater.check_update().await;
+    assert_eq!(updater.publisher.git_failures(), 1);
+    updater.publisher.expire_git_backoff();
+    updater.check_update().await;
+    assert_eq!(updater.publisher.git_failures(), 2);
     server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
