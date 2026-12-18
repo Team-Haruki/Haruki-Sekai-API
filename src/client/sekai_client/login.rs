@@ -32,6 +32,22 @@ pub(super) enum LoginCause {
 /// The `kind` label of a relogin the budget refused.
 const THROTTLED_RELOGIN: &str = "relogin";
 
+/// The status table of a login by credential ([`LoginStyle::Credential`], a
+/// Provider account), checked before the body is read; the one exception
+/// to `recovery::classify_status` (docs/failover.md, "Provider logins").
+/// Only a 200 is a login (its body is then read as any login's); 426 and
+/// 503 keep their meaning; every other status, whatever its content type,
+/// is `InvalidHttpStatus` with that status, which the source classifies
+/// (`classify_login_failure`: 403/500 may be a replaced credential).
+pub(super) fn credential_login_status(status: u16) -> Result<(), AppError> {
+    match status {
+        200 => Ok(()),
+        426 => Err(AppError::UpgradeRequired),
+        503 => Err(AppError::UnderMaintenance),
+        status => Err(AppError::InvalidHttpStatus(status)),
+    }
+}
+
 impl SekaiClient {
     /// Log `session` in through the active egress route (an account load:
     /// the login budget does not ration it).
@@ -162,11 +178,26 @@ impl SekaiClient {
         &self,
         api: &ApiGuard<'_>,
     ) -> Result<LoginResponse, AppError> {
-        let session = api.session();
-        if let Err(gated) = self.egress.check_gate() {
+        self.probe_gate()?;
+        self.probe_login_through_gate(api).await
+    }
+
+    /// The login gate's verdict on a version-check login: a closed gate
+    /// refuses it (counted as `gated`) with the error it closed on; once its
+    /// backoff has run out, letting the check through re-arms it.
+    fn probe_gate(&self) -> Result<(), AppError> {
+        self.egress.check_gate().inspect_err(|_| {
             telemetry::version_probe_login(self.region, "gated");
-            return Err(gated);
-        }
+        })
+    }
+
+    /// [`Self::probe_login_locked`] after the gate let it through: the
+    /// login is sent.
+    async fn probe_login_through_gate(
+        &self,
+        api: &ApiGuard<'_>,
+    ) -> Result<LoginResponse, AppError> {
+        let session = api.session();
         let (epoch, route) = self.egress.active_route();
         let mut result = self.login_rereading_credential(api, route).await;
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
@@ -228,9 +259,14 @@ impl SekaiClient {
     /// could fail to cure), and a relogin refused with 426 again fails the
     /// check at once instead of waiting for an app update: the next check
     /// comes within a minute.
+    ///
+    /// A gate that refuses the check fails it at once, whatever error the gate
+    /// closed on: no login was sent, so a gate closed on a 426 is not a 426
+    /// to recover from (the version file is not re-read).
     pub async fn probe_login(&self, session: &AccountSession) -> Result<LoginResponse, AppError> {
         let api = session.lock_api().await;
-        let login = match self.probe_login_locked(&api).await {
+        self.probe_gate()?;
+        let login = match self.probe_login_through_gate(&api).await {
             Err(AppError::UpgradeRequired) => {
                 warn!(
                     "{} Server upgrade required during the version-check login, refreshing version...",
@@ -341,12 +377,7 @@ impl SekaiClient {
             .await
             .map_err(SendFailure::into_app_error)?;
         let credential_session_token = if by_credential {
-            match resp.status().as_u16() {
-                200 => {}
-                426 => return Err(AppError::UpgradeRequired),
-                503 => return Err(AppError::UnderMaintenance),
-                status => return Err(AppError::InvalidHttpStatus(status)),
-            }
+            credential_login_status(resp.status().as_u16())?;
             resp.headers()
                 .get("x-session-token")
                 .and_then(|value| value.to_str().ok())

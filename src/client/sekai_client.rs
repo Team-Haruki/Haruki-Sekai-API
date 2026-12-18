@@ -87,6 +87,9 @@ pub struct SekaiClient {
     /// an app version update ([`recovery::UPGRADE_RETRY_WAIT`]; tests
     /// shorten it).
     upgrade_retry_wait: Duration,
+    /// How long the body of a rejection is read for its error message
+    /// ([`recovery::REJECTION_BODY_WAIT`]; tests shorten it).
+    rejection_body_wait: Duration,
 }
 
 /// Bound on a CP image fetch's response headers. The fetch holds the
@@ -268,6 +271,7 @@ impl SekaiClient {
             cookie_lock: tokio::sync::Mutex::new(()),
             image_header_timeout: IMAGE_HEADER_TIMEOUT,
             upgrade_retry_wait: recovery::UPGRADE_RETRY_WAIT,
+            rejection_body_wait: recovery::REJECTION_BODY_WAIT,
         };
         Ok(client)
     }

@@ -140,6 +140,28 @@ servers:
   second gets its burst out and is then held to that rate. The gate is checked first: a
   login refused by the closed gate takes no token.
 
+### Provider logins
+
+Every game response is classified by one status table (`classify_status` in
+`src/client/sekai_client/recovery.rs`): 200/400/404/409 octet-stream are answers, 403/426
+octet-stream and an XML 403 are recovered, 503 is maintenance, a status the game never sends
+(a proxy's 502/504/429) is a target fault, anything else is `Unknown`. A login of an account
+from the external account provider (`account_provider: external`, Nuverse regions only) is the
+one exception. It sends no session token, takes its token from the response, and checks the
+status first, whatever the content type:
+
+| Status | Result | What happens next |
+|---|---|---|
+| 200 | the login; its body is then read like any login's (a 200 that is not octet-stream is `Unknown`) | the token is the body's `sessionToken`, else the `x-session-token` header; neither is `UpstreamData` |
+| 426 | `UpgradeRequired` | a failed login like a file account's 426; the caller's 426 recovery re-reads the version file and logs in once more |
+| 503 | `UnderMaintenance` | not a route or account fault: no failure streak, no standby probe, no deferral |
+| 403, 500 | `InvalidHttpStatus(<status>)`, a credential rejection | the account is re-read from the provider and, when its fingerprint changed, logged in once more; still rejected, it is deferred for a poll interval. With standby routes the failure also counts toward the route's failure streak (as a Provider login failure) |
+| anything else (400, 404, 409, 502, ...) | `InvalidHttpStatus(<status>)`, a route failure | the failure streak and the standby probes, as a file account's failed login |
+
+`InvalidHttpStatus` is a target fault: a region router fails over on it. The table is
+`credential_login_status` in `src/client/sekai_client/login.rs`; the 403/500 rule is
+`ProviderSource::classify_login_failure` in `src/client/credentials.rs`.
+
 ### Operating it
 
 ```bash

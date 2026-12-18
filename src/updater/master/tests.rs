@@ -1124,6 +1124,62 @@ async fn downloads_and_restores_nuverse_master() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The Nuverse master download as the CDN sees it (method, path, headers;
+/// `test_support::describe_request`). It goes through the region's default
+/// HTTP client, not the game transport: no identity, session or configured
+/// game headers. A change here is a change to what the CDN sees. (The CP
+/// master split is pinned with the CP client's golden transcript,
+/// `client::sekai_client::tests::protocol_wire`.)
+const NUVERSE_MASTER_TRANSCRIPT: &str = "GET /master-data-160.info
+  accept-encoding: zstd,gzip,br
+  accept: */*
+  body: -";
+
+#[tokio::test]
+async fn the_nuverse_master_download_matches_the_golden_transcript() {
+    let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+    let body = cryptor
+        .pack(&serde_json::json!({"cards": [{"id": 1}]}))
+        .unwrap();
+    let transcript = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let app = Router::new().fallback({
+        let transcript = transcript.clone();
+        move |method: axum::http::Method,
+              uri: axum::http::Uri,
+              headers: axum::http::HeaderMap,
+              request: axum::body::Bytes| {
+            let transcript = transcript.clone();
+            let body = body.clone();
+            async move {
+                transcript
+                    .lock()
+                    .push(crate::test_support::describe_request(
+                        &method, &uri, &headers, &request,
+                    ));
+                Response::builder()
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        }
+    });
+    let url = crate::test_support::serve(app).await;
+    let root = temp_dir();
+    let updater = make_updater_with(ServerRegion::Tw, &root, |config| {
+        config.nuverse_master_data_url = url.clone();
+        config
+            .headers
+            .insert("X-Game-Only".to_string(), "never on the CDN".to_string());
+    })
+    .await;
+    let mut login = login_response();
+    login.cdn_version = 160;
+    updater.update_master_data(&NoSplits, &login).await.unwrap();
+    assert!(root.join("master/cards.json").exists());
+    assert_eq!(transcript.lock().join("\n\n"), NUVERSE_MASTER_TRANSCRIPT);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn a_nuverse_master_restores_with_the_bundle_of_its_own_data_version() {
     use crate::test_support::{restored_field, write_schema_set};

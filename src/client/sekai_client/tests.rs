@@ -3682,6 +3682,174 @@ async fn a_relogin_into_maintenance_reports_maintenance_on_both_paths() {
     }
 }
 
+// The relogin after the 426 recovery's wait for an app update runs into
+// maintenance: maintenance, on both paths (`retry_upgrade_login`), not the
+// `UpgradeRequired` a router would fail over on.
+#[tokio::test]
+async fn a_relogin_after_the_app_update_wait_into_maintenance_reports_maintenance() {
+    for raw in [false, true] {
+        let game = spawn_route(200, 426).await;
+        let (mut client, root) = make_client(ServerRegion::En, &game.url).await;
+        client.upgrade_retry_wait = Duration::from_millis(200);
+        write_accounts(&root, &["10"]);
+        client.reload_accounts().await.unwrap();
+
+        // The relogin is refused with 426; maintenance starts during the
+        // wait.
+        game.set_login_status(426);
+        let maintenance = async {
+            while game.logins() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            game.set_login_status(503);
+        };
+        let (result, ()) = tokio::join!(call_path(&client, raw), maintenance);
+        assert!(
+            matches!(result, Err(AppError::UnderMaintenance)),
+            "raw={raw}: {result:?}"
+        );
+        assert_eq!(game.logins(), 3, "refused relogin + one after the wait");
+        assert!(!client.egress.is_gated(), "maintenance closes no gate");
+        game.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A game host whose every answer has `status` / `content_type` and a body
+/// that breaks off after its first chunk (`broken`) or stalls there.
+async fn spawn_unreadable_body(status: u16, content_type: &'static str, broken: bool) -> String {
+    use futures::StreamExt;
+    let app = Router::new().fallback(move || async move {
+        let chunks = futures::stream::iter(0..2).then(move |i| async move {
+            if i == 0 {
+                return Ok(bytes::Bytes::from_static(b"partial"));
+            }
+            // Long enough for the headers and the first chunk to go out.
+            let pause = if broken { 200 } else { 60_000 };
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            Err(std::io::Error::other("connection lost"))
+        });
+        AxumResponse::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .body(Body::from_stream(chunks))
+            .unwrap()
+    });
+    spawn_app(app).await.0
+}
+
+// A rejection whose body cannot be read ends as its status says, on both
+// paths: the decoded path used to read the body first and turn a failed
+// read into a `NetworkError` (a target fault, so a 503 failed over), while
+// the raw path classified the status. A stalled body is given up after the
+// rejection bound, not the request's total.
+#[tokio::test]
+async fn rejections_with_unreadable_bodies_end_alike_on_both_paths() {
+    let octet = "application/octet-stream";
+    let cases = [
+        (503, octet, "under_maintenance"),
+        (403, octet, "session_error"),
+        (426, octet, "upgrade_required"),
+        (500, "text/plain", "unknown:500:"),
+        (403, "text/html", "unknown:403:"),
+    ];
+    for broken in [true, false] {
+        for (status, content_type, expected) in cases {
+            let url = spawn_unreadable_body(status, content_type, broken).await;
+            for raw in [false, true] {
+                let (mut client, root) = make_client(ServerRegion::En, &url).await;
+                client.upgrade_retry_wait = Duration::from_millis(10);
+                client.rejection_body_wait = Duration::from_millis(300);
+                client.sessions.write().push(session(ServerRegion::En, "1"));
+                let started = std::time::Instant::now();
+                let result = call_path(&client, raw).await;
+                assert_eq!(
+                    outcome(&result),
+                    expected,
+                    "{status} {content_type} raw={raw} broken={broken}: {result:?}"
+                );
+                assert!(started.elapsed() < Duration::from_secs(20), "bounded");
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+    // An answer whose body breaks off has nothing to decode: a network
+    // error on the decoded path (the raw path hands the body on unread).
+    let url = spawn_unreadable_body(200, octet, true).await;
+    let (client, root) = make_client(ServerRegion::En, &url).await;
+    client.sessions.write().push(session(ServerRegion::En, "1"));
+    assert!(matches!(
+        call_path(&client, false).await,
+        Err(AppError::NetworkError(_))
+    ));
+    assert_eq!(call_path(&client, true).await.unwrap(), 200);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// Behind a gate closed on a 426 the version check fails at once: it sends
+// no login, is counted once as `gated`, and does not re-read the version
+// file (no login was refused, so there is no 426 to recover from).
+#[tokio::test]
+async fn a_version_check_behind_a_gate_closed_on_426_reads_nothing() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let game = spawn_route(426, 200).await;
+    let (client, root) = make_client(ServerRegion::En, &game.url).await;
+    // The identity is applied before the gate closes (a new one reopens it).
+    client.refresh_version().await.unwrap();
+    write_accounts(&root, &["10", "11"]);
+    client.reload_accounts().await.unwrap();
+    assert!(client.egress.is_gated(), "uniform 426 closes the gate");
+    let logins = game.logins();
+    std::fs::write(
+        root.join("version.json"),
+        r#"{"appVersion":"9.9.9","appHash":"new","dataVersion":"data","assetVersion":"asset"}"#,
+    )
+    .unwrap();
+
+    let session = client.get_session().unwrap();
+    assert!(matches!(
+        client.probe_login(&session).await,
+        Err(AppError::UpgradeRequired)
+    ));
+    assert_eq!(game.logins(), logins, "no login behind the gate");
+    assert_eq!(
+        capture.counter(
+            names::VERSION_PROBE_LOGINS,
+            &[("region", "en"), ("result", "gated")]
+        ),
+        1,
+        "one refusal, not a second one after a re-read"
+    );
+    assert_eq!(
+        client.wire_header("X-App-Version").as_deref(),
+        Some("6.0.2"),
+        "the version file was not re-read"
+    );
+    game.task.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn credential_logins_check_their_status_first() {
+    use super::login::credential_login_status;
+    assert!(credential_login_status(200).is_ok());
+    assert!(matches!(
+        credential_login_status(426),
+        Err(AppError::UpgradeRequired)
+    ));
+    assert!(matches!(
+        credential_login_status(503),
+        Err(AppError::UnderMaintenance)
+    ));
+    for status in [400, 403, 404, 409, 500, 502] {
+        assert!(
+            matches!(credential_login_status(status), Err(AppError::InvalidHttpStatus(s)) if s == status),
+            "{status}"
+        );
+    }
+}
+
 #[test]
 fn account_watcher_helpers_classify_and_debounce_events() {
     assert!(is_account_change(&notify::EventKind::Create(
