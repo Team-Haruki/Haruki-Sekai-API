@@ -152,7 +152,8 @@ pub fn ent_index_name(schema_name: &str, columns: &[String]) -> String {
     if name.len() <= MAX_IDENTIFIER {
         return name;
     }
-    let digest = Md5::digest(name.as_bytes());
+    // Not a security use: Ent/Atlas name long indexes with this MD5, and the DDL must match them.
+    let digest = Md5::digest(name.as_bytes()); // NOSONAR
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("{}_{hex}", &name[..MAX_IDENTIFIER - 1 - hex.len()])
 }
