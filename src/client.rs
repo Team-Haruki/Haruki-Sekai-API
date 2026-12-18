@@ -7,8 +7,13 @@ pub mod nuverse_schema;
 pub mod sekai_client;
 mod session;
 mod token_utils;
+pub(crate) mod version_file;
+pub mod version_state;
 
 #[cfg(test)]
 pub(crate) use account::{AccountType, SekaiAccountCP};
 pub use sekai_client::{LoginResponse, RawTimeouts, SekaiClient};
 pub use session::AccountSession;
+pub use version_state::{
+    Applied, DataVersions, IdentityHeaders, VersionError, VersionEvent, VersionState,
+};

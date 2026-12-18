@@ -106,8 +106,14 @@ src/
                              standby probe, login gate, failback
     account.rs             – CP and Nuverse account types, SekaiAccount trait
     session.rs             – AccountSession with per-account API locking
-    helper.rs              – CookieHelper, VersionHelper, response body streaming; re-exports
+    helper.rs              – CookieHelper, VersionHelper (standalone file reader kept for lib
+                             users; unused by the service), response body streaming; re-exports
                              the version types and AppError wrappers of the version comparison
+    version_state.rs       – VersionState: the single owner of a region's version identity
+                             (file, applied state, typed IdentityHeaders on a watch channel);
+                             `apply(VersionEvent)` = persist → apply → notify
+    version_file.rs        – The version-file writes VersionState performs (app identity,
+                             forward-only adoption + adopt_decision, version merge + snapshot)
     token_utils.rs         – JWT / Nuverse token user ID extraction
     nuverse_schema.rs      – Schema-bundle-driven array→dict restoration for Nuverse servers
     housing.rs             – MySekai housing thumbnail URL normalisation shared by the
@@ -243,6 +249,42 @@ shares. Rules:
 4. Receive encrypted response → AES decrypt → MessagePack → JSON
 5. Return ordered JSON to API caller
 
+### Version Identity (`client/version_state.rs`)
+A region's version identity is the version file (`servers.<region>.version_path`), the state
+last applied from it and the identity request headers (`X-App-Version`, `X-App-Hash`,
+`X-Data-Version`, `X-Asset-Version`). One `VersionState` per region and node owns all three
+(`AppState::version_states`; a served region's is its client's, a remote-account producer's
+headless client shares the region's, a registry or peer-only region has a standalone one).
+Nothing else writes the file or the identity headers. Rules:
+
+- Every writer calls `VersionState::apply(VersionEvent)`: persist (under the region's version
+  lock), apply (applied state + headers), notify (the headers' watch channel; a new applied
+  app identity resets the attached client's login gate). Events and their writers:
+  - `Pushed(AppIdentity)`: `POST /internal/app-identity`, the registry's `PUT /v1/app`
+    (`MasterSyncer::store_app_identity`). Unconditional, a downgrade included; the only way
+    an appVersion goes back. The file must exist
+  - `OwnerAdopt { identity, source }`: a remote-account producer taking its account node's
+    identity, a syncer taking its owner's. Forward only (`version_file::adopt_decision`)
+  - `LoginSupplied(DataVersions)`: a login / the Nuverse login metadata (426 recoveries, the
+    producer's version check, the provider path). Headers only: never the file, the applied
+    state or the app identity (a game server's appVersion is never adopted)
+  - `FileReread(VersionInfo)` (`reread()`, `SekaiClient::refresh_version`): 426 recoveries,
+    and a file another process wrote (the standby's external version writer). The app
+    identity follows the file; the data/asset headers only when the file's values differ
+    from the ones last applied
+  - `Published(VersionInfo)`: the producer's and the syncer's new master version, merged into
+    the file (on-disk app identity wins unless empty) with a `<dataVersion>.json` snapshot
+- `apply` returns `Applied { file_changed, identity_changed, version }`; a failure is
+  `VersionError::Persist` (nothing written) or `VersionError::Apply` (written, not read back:
+  a caller with a client surfaces it, `/internal/app-identity` as "header refresh failed")
+- The client sends the identity headers from the state; `SekaiClient::headers` holds only the
+  configured headers and the JP cookie (a configured identity header moves into the state at
+  construction and is replaced by the first apply). Read them with `identity_headers()` /
+  `wire_header(name)`, the applied state with `version()`
+- A state belongs to one client (`SekaiClient::with_version_state`; a second attach fails).
+  Never hold its lock outside `VersionState`
+- File formats are unchanged; `VersionHelper` is a standalone reader kept for library users
+
 ### Egress Failover (`client/egress.rs`)
 Accounts, sessions and keys live on one node; `servers.<region>.egress` lists the ways
 out to the game server (direct, or an HTTP CONNECT proxy on another node), first =
@@ -257,17 +299,17 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   backoff, 30 s doubling to 5 min) and rests the standbys for 30 min
 - A relogin that succeeds but is followed by the same rejection is futile: a request
   relogins at most once per error kind, and repeated futility closes the gate until a
-  game call works. `apply_version` with a new app identity and `reload_accounts` reset
+  game call works. A new applied app identity (`VersionState`) and `reload_accounts` reset
   the gate, so a pushed app identity recovers at once
 - After a 426 relogin, `adopt_login_versions` reads the new data/asset versions (Nuverse
   6.4+ logins carry none, so from the login metadata endpoint). Without it a data update
   loops: 426, relogin, 426. That loop (about five logins a second) is what got an egress
   IP refused on 2026-11-12
 - Recoveries re-read the version file on every 426, and the file lags a data update by
-  minutes. `apply_version` therefore moves the data/asset headers only when the file's
-  values changed since they were last applied (`applied_version`; `VersionHelper::load`
-  already stores what it reads, so it cannot be the "before" side). Never let a file
-  re-read take back versions a login supplied
+  minutes. Applying the file (`VersionState`) therefore moves the data/asset headers only
+  when the file's values changed since they were last applied (the applied state, which
+  only an apply sets; `read_file` changes nothing). Never let a file re-read take back
+  versions a login supplied
 - A recovery gets the `Sent` snapshot of the failed call (token and data version, read
   under the api lock in `send_api`). If either has changed since, another request did the
   work and the call just retries. Only a relogin the request itself performed can count
@@ -402,9 +444,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   still lists every bundle file, so pruning is unaffected.
   `master_sync.compress_bundle: false` asks the owner for an uncompressed bundle
   (same host or network). A syncer on a node that also serves the region applies the
-  merged version with `apply_version` under the version lock, exactly like the producer's
-  `save_and_apply_version`: the data/asset headers must follow a sync, not only the
-  in-memory version
+  merged version through the region's `VersionState` (`VersionEvent::Published`), exactly
+  like the producer's `save_and_apply_version`: the data/asset headers must follow a
+  sync, not only the in-memory version
 - Remote-account master production: a node with `master_remote_source.url` runs
   the region's master pipeline locally but borrows a peer's accounts for the
   login probe and (CP) the encrypted master-split fetch, relayed as untouched
@@ -424,8 +466,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `servers.<region>.pin_app_version_patch_to_zero` is an opt-in escape hatch,
   off by default for every region, that makes the region's appVersion
   `major.minor.0` everywhere it is stored or sent: the version file
-  (`persist_app_identity`, `persist_version_file`), the login headers
-  (`SekaiClient::normalize_app_version`), synced owner identities and the
+  (`version_file::persist_app_identity`, `persist_version_file`), the login headers
+  (`VersionState`'s apply), synced owner identities and the
   registry's `GET`/`PUT /v1/app/{region}`. All go through
   `helper::effective_app_version(pin, version)`; never zero a patch elsewhere
 

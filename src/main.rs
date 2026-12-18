@@ -6,7 +6,7 @@ use tracing::{error, info, warn};
 
 use haruki_sekai_api::api::{create_internal_router, create_router};
 use haruki_sekai_api::client::nuverse_schema::NuverseSchemaStore;
-use haruki_sekai_api::client::SekaiClient;
+use haruki_sekai_api::client::{SekaiClient, VersionState};
 use haruki_sekai_api::config::{Config, ServerRegion};
 use haruki_sekai_api::db;
 use haruki_sekai_api::error::AppError;
@@ -77,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
         &state.clients,
         &state.config,
         state.master_db.clone(),
-        &state.version_locks,
+        &state.version_states,
         &state.syncers,
     )
     .await
@@ -156,23 +156,30 @@ async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
         master_db_pending,
     } = db::connect_dependencies(&config).await?;
     let jwt_secret = nonempty_string(&config.backend.sekai_user_jwt_signing_key);
-    let version_locks: HashMap<_, _> = config
+    // One version identity per region: a served region's is its client's.
+    let version_states: HashMap<_, _> = config
         .servers
-        .keys()
-        .map(|region| (*region, Arc::new(tokio::sync::Mutex::new(()))))
+        .iter()
+        .map(|(region, server)| {
+            let state = match clients.get(region) {
+                Some(client) => client.version_state().clone(),
+                None => Arc::new(VersionState::for_server(*region, server)),
+            };
+            (*region, state)
+        })
         .collect();
     let syncers = haruki_sekai_api::updater::sync::build_syncers(
         &config,
         &clients,
         master_db.clone(),
-        &version_locks,
+        &version_states,
     );
     Ok(AppState {
         config,
         clients,
         routers,
         syncers,
-        version_locks,
+        version_states,
         db,
         master_db,
         master_db_pending,

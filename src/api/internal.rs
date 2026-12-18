@@ -24,7 +24,7 @@ use axum::{
 };
 use serde_json::Value as JsonValue;
 
-use crate::client::SekaiClient;
+use crate::client::{SekaiClient, VersionError, VersionEvent};
 use crate::config::ServerRegion;
 use crate::error::AppError;
 use crate::upstream::{
@@ -327,7 +327,7 @@ pub async fn post_login_probe(
         Ok(login) => {
             // Report the identity this login actually used (post-426 refresh
             // included), not whatever the caller has on disk.
-            let app = client.version_helper.get();
+            let app = client.version();
             LoginProbeResponse {
                 ok: true,
                 kind: None,
@@ -388,34 +388,27 @@ pub async fn post_app_identity(
             "appVersion or appHash is required".to_string(),
         )));
     }
-    let lock = state
-        .version_locks
-        .get(&region)
-        .cloned()
-        .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
-    let changed = {
-        let _guard = lock.lock().await;
-        match crate::updater::master::persist_app_identity(
-            config.pin_app_version_patch_to_zero,
-            &config.version_path,
-            &app,
-        )
-        .await
-        {
-            Ok(changed) => changed,
-            Err(e) => return envelope_response(&error_envelope(&e)),
-        }
+    let Some(version_state) = state.version_state(region) else {
+        return envelope_response(&error_envelope(&AppError::NotFound(format!(
+            "region {} not configured",
+            req.server
+        ))));
     };
-    // The file is written; a failed header reload must still surface so the
-    // (idempotent) push is retried rather than recorded as delivered while
-    // the running client keeps logging in with the old identity.
-    if let Some(client) = state.clients.get(&region) {
-        if let Err(e) = client.refresh_version().await {
+    // Written unconditionally (a downgrade included), then applied.
+    let changed = match version_state.apply(VersionEvent::Pushed(app)).await {
+        Ok(applied) => applied.file_changed,
+        Err(VersionError::Persist(e)) => return envelope_response(&error_envelope(&e)),
+        // The file is written; a failed header reload must still surface so
+        // the (idempotent) push is retried rather than recorded as delivered
+        // while the running client keeps logging in with the old identity.
+        Err(VersionError::Apply { error, .. }) if state.clients.contains_key(&region) => {
             return envelope_response(&error_envelope(&AppError::Internal(format!(
-                "app identity written but header refresh failed: {e}"
+                "app identity written but header refresh failed: {error}"
             ))));
         }
-    }
+        // No client logs in with it; the read below reports the file.
+        Err(VersionError::Apply { file_changed, .. }) => file_changed,
+    };
     let current: sekai_core::version::VersionInfo = match tokio::fs::read(&config.version_path)
         .await
         .map_err(|e| AppError::IoError(format!("version file: {e}")))
@@ -840,7 +833,7 @@ mod tests {
             clients,
             routers: HashMap::new(),
             syncers: HashMap::new(),
-            version_locks: HashMap::new(),
+            version_states: HashMap::new(),
             db: None,
             master_db: None,
             master_db_pending: Default::default(),
@@ -1375,7 +1368,7 @@ mod tests {
             clients: HashMap::from([(ServerRegion::Cn, Arc::new(client))]),
             routers: HashMap::new(),
             syncers: HashMap::new(),
-            version_locks: HashMap::new(),
+            version_states: HashMap::new(),
             db: None,
             master_db: None,
             master_db_pending: Default::default(),
@@ -1435,7 +1428,7 @@ mod tests {
         let root = temp_dir();
         let (state, server) = initialized_state(&root).await;
         let jp = state.clients.get(&ServerRegion::Jp).unwrap().clone();
-        assert_eq!(jp.version_helper.get().app_version, "1");
+        assert_eq!(jp.version().app_version, "1");
 
         let call = |server: &str, version: &str, hash: &str| {
             post_app_identity(
@@ -1457,8 +1450,8 @@ mod tests {
         assert_eq!(on_disk["appHash"], "new-hash");
         assert_eq!(on_disk["dataVersion"], "d", "other fields untouched");
         // The running client reloaded its headers without a restart.
-        assert_eq!(jp.version_helper.get().app_version, "2.0.0");
-        assert_eq!(jp.version_helper.get().app_hash, "new-hash");
+        assert_eq!(jp.version().app_version, "2.0.0");
+        assert_eq!(jp.version().app_hash, "new-hash");
 
         // Same identity again: no change; partial updates keep the other field.
         assert_eq!(

@@ -48,9 +48,11 @@ pub struct AppState {
     /// Per-region master-data syncers (regions with master_sync.source_url),
     /// triggered by the owner's webhook and the fallback poll.
     pub syncers: HashMap<crate::config::ServerRegion, Arc<crate::updater::sync::MasterSyncer>>,
-    /// Per-region locks serializing version-file writers (master updater,
-    /// app-hash updater, master syncer). Shared with the scheduler.
-    pub version_locks: HashMap<crate::config::ServerRegion, Arc<tokio::sync::Mutex<()>>>,
+    /// Per-region version identity (`client::VersionState`), one per
+    /// configured region: the region's client's own state when it has one.
+    /// Every version-file writer (master updater, master syncer, app-identity
+    /// push) goes through it. Shared with the scheduler and the syncers.
+    pub version_states: HashMap<crate::config::ServerRegion, Arc<crate::client::VersionState>>,
     pub db: Option<DatabaseConnection>,
     pub master_db: Option<DatabaseConnection>,
     /// Set while a configured master database that was down at startup has
@@ -61,4 +63,24 @@ pub struct AppState {
     pub redis: crate::db::RedisSlot,
     pub jwt_secret: Option<String>,
     pub coalescer: Arc<RequestCoalescer>,
+}
+
+impl AppState {
+    /// The version state of `region` (configured in `servers`): the shared
+    /// one, else the region's client's, else a fresh one on its config.
+    pub fn version_state(
+        &self,
+        region: crate::config::ServerRegion,
+    ) -> Option<Arc<crate::client::VersionState>> {
+        if let Some(state) = self.version_states.get(&region) {
+            return Some(state.clone());
+        }
+        if let Some(client) = self.clients.get(&region) {
+            return Some(client.version_state().clone());
+        }
+        self.config
+            .servers
+            .get(&region)
+            .map(|server| Arc::new(crate::client::VersionState::for_server(region, server)))
+    }
 }

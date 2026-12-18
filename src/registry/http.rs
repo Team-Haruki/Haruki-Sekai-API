@@ -2262,8 +2262,8 @@ mod tests {
                 token: "sub-token".to_string(),
             },
         ];
-        let version_locks = HashMap::new();
-        let syncers = build_syncers(&config, &HashMap::new(), None, &version_locks);
+        let version_states = HashMap::new();
+        let syncers = build_syncers(&config, &HashMap::new(), None, &version_states);
         assert!(syncers.contains_key(&ServerRegion::Jp));
         let registry = Arc::new(Registry::new(Arc::new(config), syncers));
         let (base, server) = serve(router(registry.clone())).await;

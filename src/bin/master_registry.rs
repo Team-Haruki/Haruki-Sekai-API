@@ -36,12 +36,19 @@ async fn main() -> anyhow::Result<()> {
     // A master database that is down at startup is not fatal: the pool
     // reconnects on use and a failed in-sync ingest is retried.
     let (master_db, _) = db::connect_master_db(&config.master_database).await?;
-    let version_locks: HashMap<_, _> = config
+    let version_states: HashMap<_, _> = config
         .servers
-        .keys()
-        .map(|region| (*region, Arc::new(tokio::sync::Mutex::new(()))))
+        .iter()
+        .map(|(region, server)| {
+            (
+                *region,
+                Arc::new(haruki_sekai_api::client::VersionState::for_server(
+                    *region, server,
+                )),
+            )
+        })
         .collect();
-    let syncers = build_syncers(&config, &HashMap::new(), master_db, &version_locks);
+    let syncers = build_syncers(&config, &HashMap::new(), master_db, &version_states);
     let mut state = if config.registry.state_dsn.trim().is_empty() {
         info!("Registry state: files under {}", config.registry.state_dir);
         RegistryState::new(&config.registry.state_dir)

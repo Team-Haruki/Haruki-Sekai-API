@@ -21,34 +21,39 @@ use sekai_crypto::SekaiCryptor;
 use super::account::{AccountType, SekaiAccount, SekaiAccountCP, SekaiAccountNuverse};
 use super::account_provider::{AccountProvider, ProviderCredential, POLL_INTERVAL};
 use super::egress::{EgressPool, EgressRoute, Evaluation, FailureKind};
-use super::helper::{CookieHelper, VersionHelper};
+use super::helper::CookieHelper;
 use super::nuverse_schema::NuverseSchemaStore;
 use super::session::AccountSession;
 use super::token_utils;
-use sekai_core::version::{effective_app_version, VersionInfo};
+use super::version_state::{
+    DataVersions, IdentityHeaders, VersionState, APP_HASH_HEADER, APP_VERSION_HEADER,
+};
+use sekai_core::version::VersionInfo;
 
 pub struct SekaiClient {
     pub region: ServerRegion,
     pub config: ServerConfig,
     pub cookie_helper: Option<Arc<CookieHelper>>,
-    pub version_helper: Arc<VersionHelper>,
     pub nuverse_schema_store: Option<Arc<NuverseSchemaStore>>,
     pub proxy: Option<String>,
     pub cryptor: SekaiCryptor,
+    /// Request headers other than the identity ones: the region's configured
+    /// `headers` and the JP `Cookie`. The identity headers (`X-App-Version`,
+    /// `X-App-Hash`, `X-Data-Version`, `X-Asset-Version`) are owned by
+    /// [`Self::version_state`] and added to every request from there.
     pub headers: Arc<Mutex<HashMap<String, String>>>,
     /// The node's default HTTP client (top-level `proxy`), used for traffic
     /// that is not the game API: CDN master downloads, public thumbnails.
     pub http_client: Client,
     /// Routes to the game API host; requests go out through the active one.
-    pub egress: EgressPool,
+    pub egress: Arc<EgressPool>,
 
+    /// The region's version identity: version file, applied state and the
+    /// identity headers. Every version write goes through it.
+    version_state: Arc<VersionState>,
     sessions: Arc<RwLock<Vec<Arc<AccountSession>>>>,
     account_provider: Option<AccountProvider>,
     session_index: AtomicUsize,
-    /// The version-file state last put into the headers. `VersionHelper`
-    /// cannot serve as the "before" side of a comparison: `load()` already
-    /// stores what it read.
-    applied_version: Mutex<VersionInfo>,
     /// Signalled after every account reload; the account pusher
     /// (`updater::account_sync`) waits on it.
     accounts_changed: tokio::sync::Notify,
@@ -160,12 +165,37 @@ impl SekaiClient {
         http_client: Client,
         nuverse_schema_store: Option<Arc<NuverseSchemaStore>>,
     ) -> Result<Self, AppError> {
+        let version_state = Arc::new(VersionState::for_server(region, &config));
+        Self::with_version_state(
+            region,
+            config,
+            proxy,
+            jp_cookie_url,
+            http_client,
+            nuverse_schema_store,
+            version_state,
+        )
+        .await
+    }
+
+    /// [`Self::new`] on an existing [`VersionState`] for the region (one per
+    /// region and node, shared with the region's updaters and `/internal`).
+    /// The state resets this client's login gate on a new app identity, so it
+    /// must not belong to another client yet.
+    pub async fn with_version_state(
+        region: ServerRegion,
+        config: ServerConfig,
+        proxy: Option<String>,
+        jp_cookie_url: Option<String>,
+        http_client: Client,
+        nuverse_schema_store: Option<Arc<NuverseSchemaStore>>,
+        version_state: Arc<VersionState>,
+    ) -> Result<Self, AppError> {
         let cryptor = SekaiCryptor::from_hex(&config.aes_key_hex, &config.aes_iv_hex)?;
         let mut headers = HashMap::new();
         for (k, v) in &config.headers {
             headers.insert(k.clone(), v.clone());
         }
-        let version_helper = Arc::new(VersionHelper::new(&config.version_path));
         let cookie_helper = if region == ServerRegion::Jp && config.require_cookies {
             jp_cookie_url
                 .filter(|url| !url.is_empty())
@@ -173,7 +203,7 @@ impl SekaiClient {
         } else {
             None
         };
-        let egress = Self::build_egress_pool(region, &config, &http_client)?;
+        let egress = Arc::new(Self::build_egress_pool(region, &config, &http_client)?);
         let (account_provider, sessions) = match &config.account_provider {
             AccountProviderConfig::Local => (None, Vec::new()),
             AccountProviderConfig::External(provider) => (
@@ -185,21 +215,28 @@ impl SekaiClient {
                     .collect(),
             ),
         };
+        // Last, once nothing else can fail: the state is bound to this client.
+        if !version_state.attach_gate(egress.clone()) {
+            return Err(AppError::Internal(format!(
+                "{} version state already belongs to another client",
+                region.as_str()
+            )));
+        }
+        version_state.take_configured_headers(&mut headers);
         let client = Self {
             region,
             config,
             cookie_helper,
-            version_helper,
             nuverse_schema_store,
             proxy,
             cryptor,
             headers: Arc::new(Mutex::new(headers)),
             http_client,
             egress,
+            version_state,
             sessions: Arc::new(RwLock::new(sessions)),
             account_provider,
             session_index: AtomicUsize::new(0),
-            applied_version: Mutex::new(VersionInfo::default()),
             accounts_changed: tokio::sync::Notify::new(),
             cookie_lock: tokio::sync::Mutex::new(()),
         };
@@ -253,11 +290,7 @@ impl SekaiClient {
                 ),
             }
         }
-        let mut version = self.version_helper.load().await?;
-        self.normalize_app_version(&mut version);
-        self.version_helper.update(version.clone());
-        self.update_version_headers(&version, true);
-        *self.applied_version.lock() = version;
+        self.version_state.load().await?;
         if self.config.account_sync.receive && !self.config.account_dir.is_empty() {
             // The directory may not exist before the first push, and the
             // account watcher only starts on an existing directory.
@@ -266,43 +299,34 @@ impl SekaiClient {
         self.reload_accounts().await
     }
 
-    fn normalize_app_version(&self, version: &mut VersionInfo) {
-        let effective = effective_app_version(
-            self.config.pin_app_version_patch_to_zero,
-            &version.app_version,
-        );
-        if effective != version.app_version {
-            info!(
-                "{} Normalized appVersion {} to {}",
-                self.region.as_str().to_uppercase(),
-                version.app_version,
-                effective
-            );
-            version.app_version = effective;
-        }
+    /// The region's version identity (`VersionState`): every version write
+    /// goes through its `apply`.
+    pub fn version_state(&self) -> &Arc<VersionState> {
+        &self.version_state
     }
 
-    /// Put a version-file state into the request headers. The app identity
-    /// always follows the file. The data/asset versions follow it only when
-    /// `data_too` is set (the file's values are new) or the header is missing:
-    /// a login may have supplied newer ones than a file the master pipeline
-    /// has not caught up on yet, and those must not be taken back.
-    fn update_version_headers(&self, version: &VersionInfo, data_too: bool) {
-        let mut headers = self.headers.lock();
-        headers.insert("X-App-Version".to_string(), version.app_version.clone());
-        headers.insert("X-App-Hash".to_string(), version.app_hash.clone());
-        for (name, value) in [
-            ("X-Data-Version", &version.data_version),
-            ("X-Asset-Version", &version.asset_version),
-        ] {
-            if data_too || !headers.contains_key(name) {
-                headers.insert(name.to_string(), value.clone());
-            }
-        }
+    /// The version-file state last applied (what the client logs in with,
+    /// apart from login-supplied data/asset versions).
+    pub fn version(&self) -> VersionInfo {
+        self.version_state.current()
+    }
+
+    /// The identity headers as they are sent now.
+    pub fn identity_headers(&self) -> IdentityHeaders {
+        self.version_state.headers()
+    }
+
+    /// A request header as the next game call sends it: an identity header
+    /// from the version state, anything else from [`Self::headers`].
+    pub fn wire_header(&self, name: &str) -> Option<String> {
+        let identity = self
+            .version_state
+            .with_headers(|headers| headers.get(name).map(str::to_string));
+        identity.or_else(|| self.headers.lock().get(name).cloned())
     }
 
     fn data_version_header(&self) -> Option<String> {
-        self.headers.lock().get("X-Data-Version").cloned()
+        self.version_state.data_version_header()
     }
 
     /// Snapshot what the next call on `session` will be sent with.
@@ -313,51 +337,23 @@ impl SekaiClient {
         }
     }
 
-    /// Login metadata only ever moves the data/asset version headers. The app
-    /// identity (`X-App-Version`, `X-App-Hash`) comes solely from the version
-    /// file, which only the app-identity push and the registry write: an
-    /// appVersion reported by a game server is never adopted.
+    /// Login metadata only ever moves the data/asset version headers
+    /// (`VersionEvent::LoginSupplied`). The app identity (`X-App-Version`,
+    /// `X-App-Hash`) comes solely from the version file, which only the
+    /// app-identity push and the registry write: an appVersion reported by a
+    /// game server is never adopted.
     fn update_version_headers_from_login(&self, login: &LoginResponse) {
-        let mut headers = self.headers.lock();
-        if !login.data_version.is_empty() {
-            headers.insert("X-Data-Version".to_string(), login.data_version.clone());
-        }
-        if !login.asset_version.is_empty() {
-            headers.insert("X-Asset-Version".to_string(), login.asset_version.clone());
-        }
-        info!(
-            "{} Updated version headers from login: dataVersion={}, assetVersion={}",
-            self.region.as_str().to_uppercase(),
-            login.data_version,
-            login.asset_version
-        );
+        self.version_state.apply_login_supplied(&DataVersions {
+            data_version: login.data_version.clone(),
+            asset_version: login.asset_version.clone(),
+        });
     }
 
+    /// Re-read the version file and apply it (`VersionEvent::FileReread`):
+    /// the app identity follows the file, the data/asset headers only when
+    /// the file's values changed since they were last applied.
     pub async fn refresh_version(&self) -> Result<(), AppError> {
-        let version = self.version_helper.load().await?;
-        self.apply_version(version);
-        Ok(())
-    }
-
-    /// Make `version` (as just written to the version file) the in-memory
-    /// state and the login headers, so the next request uses it.
-    pub fn apply_version(&self, mut version: VersionInfo) {
-        self.normalize_app_version(&mut version);
-        let previous = std::mem::replace(&mut *self.applied_version.lock(), version.clone());
-        if previous.app_version != version.app_version || previous.app_hash != version.app_hash {
-            // A new app identity invalidates whatever the login gate concluded
-            // about the old one.
-            self.egress.reset_gate();
-        }
-        // Recoveries re-read the file on every 426. While the file still says
-        // what it said last time, its data/asset versions are not news, and
-        // re-applying them would undo the versions another request's relogin
-        // just put in the headers (which restarts the 426/relogin cycle for
-        // every call in flight).
-        let data_changed = previous.data_version != version.data_version
-            || previous.asset_version != version.asset_version;
-        self.version_helper.update(version.clone());
-        self.update_version_headers(&version, data_changed);
+        self.version_state.reread().await.map(|_| ())
     }
 
     pub async fn refresh_cookies(&self) -> Result<(), AppError> {
@@ -920,6 +916,11 @@ impl SekaiClient {
         session_token: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let mut req = http.request(method, url);
+        req = self.version_state.with_headers(|identity| {
+            identity
+                .iter()
+                .fold(req, |req, (name, value)| req.header(name, value))
+        });
         let headers = self.headers.lock();
         for (k, v) in headers.iter() {
             if !k.eq_ignore_ascii_case("x-request-id")
@@ -1773,7 +1774,19 @@ impl SekaiClient {
         let (epoch, http) = self.egress.active();
         let token = session.get_session_token();
         let mut req = http.post(&url);
-        let metadata_headers: Vec<(String, String)> = {
+        // Without X-Data-Version / X-Asset-Version: the endpoint reports the
+        // current ones, it must not be told the old ones.
+        let mut metadata_headers: Vec<(String, String)> =
+            self.version_state.with_headers(|identity| {
+                [
+                    (APP_VERSION_HEADER, &identity.app_version),
+                    (APP_HASH_HEADER, &identity.app_hash),
+                ]
+                .into_iter()
+                .filter_map(|(name, value)| value.clone().map(|value| (name.to_string(), value)))
+                .collect()
+            });
+        metadata_headers.extend({
             let headers = self.headers.lock();
             headers
                 .iter()
@@ -1784,8 +1797,8 @@ impl SekaiClient {
                     )
                 })
                 .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        };
+                .collect::<Vec<_>>()
+        });
         for (key, value) in metadata_headers {
             if session.provider().is_none() || !key.eq_ignore_ascii_case("device_id") {
                 req = req.header(key, value);
@@ -3134,7 +3147,7 @@ mod tests {
         let (mut client, root) =
             make_provider_client(region, "http://game.test", &provider_url, &["one"]).await;
         let primary_http = SekaiClient::build_egress_http_client(&primary_url).unwrap();
-        client.egress = EgressPool::new(
+        client.egress = Arc::new(EgressPool::new(
             region,
             vec![
                 EgressRoute {
@@ -3147,7 +3160,7 @@ mod tests {
                 },
             ],
             crate::config::EgressFailback::Auto,
-        );
+        ));
         client.init().await.unwrap();
         let session = client.get_session().unwrap();
         client.login(&session).await.unwrap();
@@ -3278,12 +3291,12 @@ mod tests {
         assert!(SekaiClient::build_http_client(Some("://bad proxy")).is_err());
         assert!(SekaiClient::load_nuverse_schema_store("/missing/schema.json").is_err());
 
-        let (mut client, root) = make_client(ServerRegion::Cn, "http://127.0.0.1:1").await;
+        let (client, root) = make_client(ServerRegion::Cn, "http://127.0.0.1:1").await;
         assert_eq!(client.region, ServerRegion::Cn);
         assert_eq!(client.headers.lock().get("X-Test").unwrap(), "yes");
         client.init().await.unwrap();
-        assert_eq!(client.version_helper.get().app_version, "6.0.2");
-        assert_eq!(client.headers.lock().get("X-App-Version").unwrap(), "6.0.2");
+        assert_eq!(client.version().app_version, "6.0.2");
+        assert_eq!(client.wire_header("X-App-Version").unwrap(), "6.0.2");
 
         std::fs::write(
             &client.config.version_path,
@@ -3292,13 +3305,25 @@ mod tests {
         .unwrap();
         // By default the version file's patch release is sent as is.
         client.refresh_version().await.unwrap();
-        assert_eq!(client.headers.lock().get("X-App-Version").unwrap(), "6.1.9");
-        assert_eq!(client.version_helper.get().app_version, "6.1.9");
-        // The opt-in pin cuts it to major.minor.0.
-        client.config.pin_app_version_patch_to_zero = true;
-        client.refresh_version().await.unwrap();
-        assert_eq!(client.headers.lock().get("X-App-Version").unwrap(), "6.1.0");
-        assert_eq!(client.version_helper.get().app_version, "6.1.0");
+        assert_eq!(client.wire_header("X-App-Version").unwrap(), "6.1.9");
+        assert_eq!(client.version().app_version, "6.1.9");
+        // The opt-in pin cuts it to major.minor.0 (a region's version state
+        // takes the pin from its config).
+        let mut pinned_config = client.config.clone();
+        pinned_config.pin_app_version_patch_to_zero = true;
+        let pinned = SekaiClient::new(
+            ServerRegion::Cn,
+            pinned_config,
+            None,
+            None,
+            SekaiClient::build_http_client(None).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        pinned.refresh_version().await.unwrap();
+        assert_eq!(pinned.wire_header("X-App-Version").unwrap(), "6.1.0");
+        assert_eq!(pinned.version().app_version, "6.1.0");
         client.refresh_cookies().await.unwrap();
         Arc::new(client).start_file_watcher().unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -3653,11 +3678,166 @@ mod tests {
         .unwrap();
         client.refresh_version().await.unwrap();
         assert!(!client.egress.is_gated(), "a new identity resets the gate");
-        assert_eq!(client.headers.lock()["X-App-Version"], "6.1.0");
+        assert_eq!(client.wire_header("X-App-Version").unwrap(), "6.1.0");
         client.get_game_api(PROFILE, None).await.unwrap();
         assert_eq!(client.egress.active_name(), "primary");
         primary.task.abort();
         standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A pushed identity reaches the gate through the region's version state,
+    // which `/internal/app-identity` and the registry's syncer write through
+    // without touching the client.
+    #[tokio::test]
+    async fn a_pushed_identity_reopens_the_login_gate() {
+        use crate::client::VersionEvent;
+        let primary = spawn_route(426, 200).await;
+        let standby = spawn_route(426, 200).await;
+        let (client, root) =
+            make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+        write_accounts(&root, &["10", "11"]);
+        client.init().await.unwrap();
+        assert!(client.egress.is_gated());
+
+        let same = crate::updater::master::AppIdentity {
+            app_version: "6.0.2".to_string(),
+            app_hash: "hash".to_string(),
+        };
+        let state = client.version_state().clone();
+        state.apply(VersionEvent::Pushed(same)).await.unwrap();
+        assert!(
+            client.egress.is_gated(),
+            "the same identity changes nothing"
+        );
+
+        primary.set_login_status(200);
+        let older = crate::updater::master::AppIdentity {
+            app_version: "6.0.1".to_string(),
+            app_hash: "hash".to_string(),
+        };
+        let applied = state.apply(VersionEvent::Pushed(older)).await.unwrap();
+        assert!(applied.identity_changed);
+        assert!(
+            !client.egress.is_gated(),
+            "a pushed downgrade resets the gate"
+        );
+        client.get_game_api(PROFILE, None).await.unwrap();
+        primary.task.abort();
+        standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // What a game call sends follows every version event, through the one
+    // owner (`VersionState`): start-up, an app-identity push (a downgrade
+    // included), a relogin's versions, a re-read of a file another process
+    // wrote (the standby's external version writer), a published master
+    // version. Each identity header goes out exactly once, a configured one
+    // included.
+    #[tokio::test]
+    async fn game_calls_carry_the_identity_of_every_version_event() {
+        use crate::client::{DataVersions, VersionEvent};
+        type Seen = Arc<Mutex<Vec<[String; 4]>>>;
+        let seen: Seen = Arc::default();
+        let app = {
+            let seen = seen.clone();
+            Router::new().fallback(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                    let response = if uri.path() == "/api/user/auth" {
+                        scripted(200, json!({"sessionToken": "token"}))
+                    } else {
+                        let one = |name: &str| {
+                            let values: Vec<_> = headers.get_all(name).iter().collect();
+                            assert_eq!(values.len(), 1, "{name} sent once");
+                            values[0].to_str().unwrap().to_string()
+                        };
+                        seen.lock().push([
+                            one("x-app-version"),
+                            one("x-app-hash"),
+                            one("x-data-version"),
+                            one("x-asset-version"),
+                        ]);
+                        scripted(200, json!({"result": "ok"}))
+                    };
+                    async move { response }
+                },
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = temp_dir("identity");
+        let mut server_config = config(&url, &root);
+        server_config
+            .headers
+            .insert("X-App-Version".to_string(), "configured".to_string());
+        let client = SekaiClient::new(
+            ServerRegion::Cn,
+            server_config,
+            None,
+            None,
+            SekaiClient::build_http_client(None).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.wire_header("X-App-Version").unwrap(), "configured");
+        assert!(!client.headers.lock().contains_key("X-App-Version"));
+        assert_eq!(client.wire_header("X-Test").unwrap(), "yes");
+        std::fs::write(
+            root.join("accounts/account.json"),
+            r#"{"userId":12,"deviceId":"d","accessToken":"a"}"#,
+        )
+        .unwrap();
+        client.init().await.unwrap();
+        let call = || async {
+            client.get_game_api(PROFILE, None).await.unwrap();
+            seen.lock().last().cloned().unwrap()
+        };
+        let expect = |values: [&str; 4]| values.map(str::to_string);
+        assert_eq!(call().await, expect(["6.0.2", "hash", "data", "asset"]));
+
+        let state = client.version_state();
+        let pushed = crate::updater::master::AppIdentity {
+            app_version: "6.0.1".to_string(),
+            app_hash: "pushed".to_string(),
+        };
+        state.apply(VersionEvent::Pushed(pushed)).await.unwrap();
+        assert_eq!(call().await, expect(["6.0.1", "pushed", "data", "asset"]));
+
+        state
+            .apply(VersionEvent::LoginSupplied(DataVersions {
+                data_version: "d2".to_string(),
+                asset_version: "a2".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(call().await, expect(["6.0.1", "pushed", "d2", "a2"]));
+        client.refresh_version().await.unwrap();
+        assert_eq!(call().await, expect(["6.0.1", "pushed", "d2", "a2"]));
+
+        std::fs::write(
+            root.join("version.json"),
+            r#"{"appVersion":"6.2.0","appHash":"ext","dataVersion":"d3","assetVersion":"a3"}"#,
+        )
+        .unwrap();
+        client.refresh_version().await.unwrap();
+        assert_eq!(call().await, expect(["6.2.0", "ext", "d3", "a3"]));
+
+        state
+            .apply(VersionEvent::Published(VersionInfo {
+                app_version: "1.0.0".to_string(),
+                app_hash: "ignored".to_string(),
+                data_version: "d4".to_string(),
+                asset_version: "a4".to_string(),
+                asset_hash: String::new(),
+                cdn_version: 4,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(call().await, expect(["6.2.0", "ext", "d4", "a4"]));
+        assert_eq!(client.version().cdn_version, 4);
+        server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3702,12 +3882,12 @@ mod tests {
         .unwrap();
         client.init().await.unwrap();
         assert_eq!(logins.load(Ordering::SeqCst), 1);
-        assert_eq!(client.headers.lock()["X-Data-Version"], "data");
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "data");
 
         let (value, status) = client.get_game_api(PROFILE, None).await.unwrap();
         assert_eq!((status, &value["result"]), (200, &json!("ok")));
         assert_eq!(logins.load(Ordering::SeqCst), 2, "one relogin, not a loop");
-        assert_eq!(client.headers.lock()["X-Data-Version"], "new");
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "new");
         assert!(!client.egress.is_gated());
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
@@ -3778,7 +3958,7 @@ mod tests {
         // The version file still holds the old data version. Re-reading it
         // (every later 426 recovery does) must not take the headers back.
         client.refresh_version().await.unwrap();
-        assert_eq!(client.headers.lock()["X-Data-Version"], "new");
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "new");
         client.get_game_api(PROFILE, None).await.unwrap();
         assert_eq!(logins.load(Ordering::SeqCst) - 3, relogins);
 
@@ -3789,7 +3969,7 @@ mod tests {
         )
         .unwrap();
         client.refresh_version().await.unwrap();
-        assert_eq!(client.headers.lock()["X-Data-Version"], "newer");
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "newer");
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4690,7 +4870,7 @@ mod tests {
                 account.get_session_token().as_deref(),
                 Some("metadata-token")
             );
-            assert_eq!(client.headers.lock()["X-Data-Version"], "6.4.0.2");
+            assert_eq!(client.wire_header("X-Data-Version").unwrap(), "6.4.0.2");
             std::fs::remove_dir_all(root).unwrap();
         }
         server.abort();
@@ -4746,11 +4926,11 @@ mod tests {
             }
             let parsed: LoginResponse = serde_json::from_value(reply.clone()).unwrap();
             client.update_version_headers_from_login(&parsed);
-            let headers = client.headers.lock().clone();
-            assert_eq!(headers["X-App-Version"], "6.0.2", "{region:?}");
-            assert_eq!(headers["X-App-Hash"], "hash", "{region:?}");
-            assert_eq!(headers["X-Data-Version"], "d9", "{region:?}");
-            assert_eq!(client.version_helper.get().app_version, "6.0.2");
+            let headers = client.identity_headers();
+            assert_eq!(headers.get("X-App-Version").unwrap(), "6.0.2", "{region:?}");
+            assert_eq!(headers.get("X-App-Hash").unwrap(), "hash", "{region:?}");
+            assert_eq!(headers.get("X-Data-Version").unwrap(), "d9", "{region:?}");
+            assert_eq!(client.version().app_version, "6.0.2");
             assert_eq!(
                 std::fs::read(&client.config.version_path).unwrap(),
                 file_before
@@ -4798,7 +4978,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(metadata.data_version, "d2");
-        assert_eq!(cn.headers.lock().get("X-Data-Version").unwrap(), "d2");
+        assert_eq!(cn.wire_header("X-Data-Version").unwrap(), "d2");
         login_server.abort();
 
         let (game_url, game_server) = spawn_server(StaticResponse {
@@ -5003,10 +5183,7 @@ mod tests {
             .recover_upgrade(&account, &client.sent(&account))
             .await
             .unwrap());
-        assert_eq!(
-            client.headers.lock().get("X-Data-Version").unwrap(),
-            "new-data"
-        );
+        assert_eq!(client.wire_header("X-Data-Version").unwrap(), "new-data");
         // The headers moved on since a call was sent: its 426 needs no login.
         let behind = Sent {
             token: account.get_session_token(),

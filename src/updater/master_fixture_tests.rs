@@ -154,7 +154,6 @@ async fn updater_for(case: &Case, region: ServerRegion, root: &Path) -> MasterUp
         Vec::new(),
         None,
         crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
-        Arc::new(tokio::sync::Mutex::new(())),
         None,
     )
 }
