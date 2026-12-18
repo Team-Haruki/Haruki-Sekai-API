@@ -68,6 +68,9 @@ pub(super) struct AssetUpdaterNotifier {
     servers: Vec<AssetUpdaterInfo>,
     http: reqwest::Client,
     running: parking_lot::Mutex<Option<Running>>,
+    /// The wait before a busy 409 is retried
+    /// (`ASSET_UPDATER_CONFLICT_RETRY_DELAY_SECS`).
+    conflict_retry_delay: Duration,
 }
 
 impl AssetUpdaterNotifier {
@@ -81,7 +84,15 @@ impl AssetUpdaterNotifier {
             servers,
             http,
             running: parking_lot::Mutex::new(None),
+            conflict_retry_delay: Duration::from_secs(ASSET_UPDATER_CONFLICT_RETRY_DELAY_SECS),
         }
+    }
+
+    /// The same notifier with busy 409s retried after `delay`.
+    #[cfg(test)]
+    pub(super) fn with_conflict_retry_delay(mut self, delay: Duration) -> Self {
+        self.conflict_retry_delay = delay;
+        self
     }
 
     fn targets(&self) -> Vec<&AssetUpdaterInfo> {
@@ -211,10 +222,9 @@ impl AssetUpdaterNotifier {
                     endpoint,
                     conflict_retries,
                     ASSET_UPDATER_MAX_CONFLICT_RETRIES,
-                    ASSET_UPDATER_CONFLICT_RETRY_DELAY_SECS
+                    self.conflict_retry_delay.as_secs()
                 );
-                tokio::time::sleep(Duration::from_secs(ASSET_UPDATER_CONFLICT_RETRY_DELAY_SECS))
-                    .await;
+                tokio::time::sleep(self.conflict_retry_delay).await;
                 continue;
             }
             if !resp.status().is_success() {

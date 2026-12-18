@@ -187,7 +187,9 @@ fn read_whole_table<R: Read>(
 /// a raw table of the same name regardless of payload order. Row tables are
 /// pretty-printed incrementally in the exact `sonic_rs::to_string_pretty`
 /// layout so the git mirror sees no formatting churn. Files are written via
-/// temp+rename so readers never observe a partial table.
+/// temp+rename so readers never observe a partial table, and a table whose
+/// bytes did not change is left in place (its mtime stays, so git and the
+/// digest caches need not re-hash it).
 pub struct MasterTableWriter<'a> {
     master_dir: &'a Path,
     region_upper: String,
@@ -195,8 +197,10 @@ pub struct MasterTableWriter<'a> {
     derived: HashSet<String>,
     open: Option<RowFile>,
     written: usize,
+    unchanged: usize,
     skipped: usize,
-    /// File names (`<table>.json`) this writer put in place.
+    /// File names (`<table>.json`) this writer put in place (unchanged ones
+    /// included).
     produced: HashSet<String>,
 }
 
@@ -221,13 +225,28 @@ impl<'a> MasterTableWriter<'a> {
             derived: HashSet::new(),
             open: None,
             written: 0,
+            unchanged: 0,
             skipped: 0,
             produced: HashSet::new(),
         }
     }
 
+    /// Files written with new bytes.
     pub fn written(&self) -> usize {
         self.written
+    }
+
+    /// Files whose bytes were already in place (left untouched).
+    pub fn unchanged(&self) -> usize {
+        self.unchanged
+    }
+
+    fn count_put(&mut self, changed: bool) {
+        if changed {
+            self.written += 1;
+        } else {
+            self.unchanged += 1;
+        }
     }
 
     pub fn skipped(&self) -> usize {
@@ -257,8 +276,8 @@ impl<'a> MasterTableWriter<'a> {
 
     fn write_whole(&mut self, key: &str, value: &JsonValue) -> Result<(), AppError> {
         self.check_key(key)?;
-        write_master_table(self.master_dir, key, value)?;
-        self.written += 1;
+        let changed = write_master_table(self.master_dir, key, value)?;
+        self.count_put(changed);
         self.produced.insert(format!("{}.json", key));
         Ok(())
     }
@@ -277,7 +296,7 @@ impl<'a> MasterTableWriter<'a> {
         let tmp = self
             .master_dir
             .join(format!(".{}.{}.tmp", key, uuid::Uuid::new_v4()));
-        let result = (|| -> Result<(), AppError> {
+        let result = (|| -> Result<bool, AppError> {
             let mut writer =
                 std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp)?);
             writer.write_all(b"[")?;
@@ -291,8 +310,8 @@ impl<'a> MasterTableWriter<'a> {
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        result?;
-        self.written += 1;
+        let changed = result?;
+        self.count_put(changed);
         self.produced.insert(format!("{}.json", key));
         Ok(())
     }
@@ -318,21 +337,71 @@ fn write_row(
     Ok(())
 }
 
-/// Close a row table and rename it into place.
+/// Close a row table and put it in place ([`put_in_place`]). Returns
+/// whether the target's bytes changed.
 fn finish_rows(
     mut writer: std::io::BufWriter<std::fs::File>,
     rows: usize,
     tmp: &Path,
     target: &Path,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     if rows > 0 {
         writer.write_all(b"\n")?;
     }
     writer.write_all(b"]")?;
     writer.flush()?;
     drop(writer);
+    put_in_place(tmp, target)
+}
+
+/// Move the finished temp file `tmp` onto `target`, unless `target` already
+/// holds exactly its bytes: then `tmp` is removed and `target` (its mtime
+/// included) is left alone. Either way `target` ends with `tmp`'s bytes.
+/// Returns whether `target` changed.
+fn put_in_place(tmp: &Path, target: &Path) -> Result<bool, AppError> {
+    if same_contents(tmp, target) {
+        std::fs::remove_file(tmp)?;
+        return Ok(false);
+    }
     std::fs::rename(tmp, target)?;
-    Ok(())
+    Ok(true)
+}
+
+/// Whether `target` is a regular file with exactly the bytes of `tmp`. Sizes
+/// are compared first, then the bytes in chunks. Any error counts as
+/// "different" (the caller then writes, as it always used to).
+fn same_contents(tmp: &Path, target: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(tmp_meta), Ok(target_meta)) =
+        (std::fs::metadata(tmp), std::fs::symlink_metadata(target))
+    else {
+        return false;
+    };
+    if !target_meta.is_file() || tmp_meta.len() != target_meta.len() {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (std::fs::File::open(tmp), std::fs::File::open(target)) else {
+        return false;
+    };
+    let mut a = std::io::BufReader::with_capacity(256 * 1024, a);
+    let mut b = std::io::BufReader::with_capacity(256 * 1024, b);
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    loop {
+        let n = match a.read(&mut buf_a) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            // The sizes matched, so `target` must be at its end too.
+            return matches!(b.read(&mut buf_b[..1]), Ok(0));
+        }
+        if b.read_exact(&mut buf_b[..n]).is_err() || buf_a[..n] != buf_b[..n] {
+            return false;
+        }
+    }
 }
 
 impl Drop for MasterTableWriter<'_> {
@@ -407,8 +476,8 @@ impl MasterSink for MasterTableWriter<'_> {
         if result.is_err() {
             let _ = std::fs::remove_file(&open.tmp);
         }
-        result?;
-        self.written += 1;
+        let changed = result?;
+        self.count_put(changed);
         self.produced.insert(format!("{}.json", key));
         Ok(())
     }
@@ -433,11 +502,17 @@ impl MasterSink for MasterTableWriter<'_> {
 }
 
 /// Pretty-print one whole table to `<master_dir>/<key>.json` through a
-/// buffered writer (no intermediate String) and rename it into place.
-pub fn write_master_table(master_dir: &Path, key: &str, value: &JsonValue) -> Result<(), AppError> {
+/// buffered writer (no intermediate String) and put it in place, unless the
+/// file already holds exactly these bytes (left untouched). Returns whether
+/// the file changed.
+pub fn write_master_table(
+    master_dir: &Path,
+    key: &str,
+    value: &JsonValue,
+) -> Result<bool, AppError> {
     let target = master_dir.join(format!("{}.json", key));
     let tmp = master_dir.join(format!(".{}.{}.tmp", key, uuid::Uuid::new_v4()));
-    let result = (|| -> Result<(), AppError> {
+    let result = (|| -> Result<bool, AppError> {
         // sonic_rs's BufferedWriter forwards every token to the inner writer,
         // so the file itself must be buffered or a 50 MB table costs millions
         // of write syscalls.
@@ -447,8 +522,7 @@ pub fn write_master_table(master_dir: &Path, key: &str, value: &JsonValue) -> Re
             .map_err(|e| AppError::ParseError(format!("serialize {}: {}", key, e)))?;
         writer.flush()?;
         drop(writer);
-        std::fs::rename(&tmp, &target)?;
-        Ok(())
+        put_in_place(&tmp, &target)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -773,6 +847,104 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .ends_with(".tmp")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A re-dump leaves every table whose bytes did not change untouched
+    /// (mtime included) and still lists it as produced; a changed table is
+    /// replaced. Row, whole and derived tables alike, and no temp file is
+    /// left behind.
+    #[test]
+    fn a_re_dump_rewrites_only_changed_tables() {
+        let root = temp_dir();
+        let store =
+            NuverseSchemaStore::from_slice(br#"{"schemas": [], "master": {}, "api": []}"#).unwrap();
+        let dump = |rows: JsonValue| {
+            let payload = rmp_serde::to_vec(&json!({
+                "rowTable": rows,
+                "objectTable": {"k": 1},
+                "compactWidgets": {"id": [1, 2], "name": ["one", "two"]},
+            }))
+            .unwrap();
+            let mut writer = MasterTableWriter::new(&root, "CN", Some(&store));
+            walk_master_payload(std::io::Cursor::new(payload), &mut writer).unwrap();
+            let mut produced: Vec<String> = writer.take_produced().into_iter().collect();
+            produced.sort();
+            (writer.written(), writer.unchanged(), produced)
+        };
+        let names = [
+            "compactWidgets.json",
+            "objectTable.json",
+            "rowTable.json",
+            "widgets.json",
+        ];
+        let (written, unchanged, produced) = dump(json!([{"id": 1}]));
+        assert_eq!((written, unchanged), (4, 0));
+        assert_eq!(produced, names);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let mtime = |name: &str| {
+            std::fs::metadata(root.join(name))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        for name in names {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let before: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| std::fs::read(root.join(name)).unwrap())
+            .collect();
+
+        let (written, unchanged, produced) = dump(json!([{"id": 1}]));
+        assert_eq!((written, unchanged), (0, 4));
+        assert_eq!(produced, names, "unchanged tables are still produced");
+        for (name, bytes) in names.iter().zip(&before) {
+            assert_eq!(mtime(name), old, "{name} untouched");
+            assert_eq!(&std::fs::read(root.join(name)).unwrap(), bytes);
+        }
+
+        let (written, unchanged, _) = dump(json!([{"id": 1}, {"id": 2}]));
+        assert_eq!((written, unchanged), (1, 3));
+        assert_ne!(mtime("rowTable.json"), old, "the changed table is replaced");
+        assert_eq!(
+            std::fs::read_to_string(root.join("rowTable.json")).unwrap(),
+            sonic_rs::to_string_pretty(&json!([{"id": 1}, {"id": 2}])).unwrap()
+        );
+        assert_eq!(mtime("objectTable.json"), old);
+        assert!(std::fs::read_dir(&root).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_contents_compares_size_bytes_and_file_type() {
+        let root = temp_dir();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let a = write("a", &big);
+        let b = write("b", &big);
+        assert!(same_contents(&a, &b));
+        let mut flipped = big.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let c = write("c", &flipped);
+        assert!(!same_contents(&a, &c), "same size, last byte differs");
+        let d = write("d", &big[..big.len() - 1]);
+        assert!(!same_contents(&a, &d), "size differs");
+        assert!(!same_contents(&a, &root.join("missing")));
+        assert!(!same_contents(&a, &root), "not a regular file");
         std::fs::remove_dir_all(root).unwrap();
     }
 

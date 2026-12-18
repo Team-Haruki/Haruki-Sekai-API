@@ -13,10 +13,10 @@
 //!    keyed by the dump's version)
 //! 3. [`PublishStage::Ingest`]: the in-sync DB ingest (`master_database`);
 //!    never fails the run, a failure is retried on the next trigger
-//! 4. [`PublishStage::Version`]: forward-only adoption of the owner's (or the
-//!    account node's) app identity, then the new master version through the
-//!    region's `VersionState` (`VersionEvent::Published`: file, snapshot,
-//!    request headers)
+//! 4. [`PublishStage::Version`]: the new master version through the region's
+//!    `VersionState` (`VersionEvent::Published`: file, snapshot, request
+//!    headers), with the forward-only adoption of the owner's (or the account
+//!    node's) app identity in the same write (`VersionEvent::PublishedAdopting`)
 //! 5. [`PublishStage::Git`]: stage, commit and push the master directory
 //! 6. [`PublishStage::Notify`]: webhook the region's `master_sync.notify` peers
 //!    (the producer, on new master data)
@@ -37,7 +37,7 @@ use tracing::{error, info};
 
 use super::git::GitHelper;
 use super::prune::{prune_stale_master_files_of, PrunePolicy};
-use crate::client::{VersionError, VersionEvent, VersionState};
+use crate::client::{VersionEvent, VersionState};
 use crate::config::{MasterSyncPeer, ServerRegion};
 use crate::error::AppError;
 use sekai_core::version::{AppIdentity, VersionInfo};
@@ -86,17 +86,14 @@ impl PublishStage {
     }
 }
 
-/// A peer identity adopted (forward only) before the version is published,
-/// so the version file and its snapshot carry the app identity the master
-/// was produced with.
+/// A peer identity adopted (forward only) with the version it publishes, so
+/// the version file and its snapshot carry the app identity the master was
+/// produced with (`VersionEvent::PublishedAdopting`).
 #[derive(Debug, Clone)]
 pub(crate) struct AdoptIdentity {
     pub identity: AppIdentity,
-    /// `VersionEvent::OwnerAdopt`'s source: `"owner"`, `"account node"`.
+    /// The peer, in the log: `"owner"`, `"account node"`.
     pub source: &'static str,
-    /// Adopt only into an existing version file (the syncer leaves a missing
-    /// file to the version merge, which takes the owner's identity as is).
-    pub require_file: bool,
 }
 
 /// The version a publication records.
@@ -343,8 +340,9 @@ impl PublishStep for IngestStep {
     }
 }
 
-/// The new master version through the region's `VersionState`, after the
-/// forward-only adoption of a peer's app identity.
+/// The new master version through the region's `VersionState`, with the
+/// forward-only adoption of a peer's app identity in the same write and
+/// apply: an adopted identity never goes live without its version.
 pub(crate) struct VersionStep;
 
 impl PublishStep for VersionStep {
@@ -361,52 +359,25 @@ impl PublishStep for VersionStep {
             let Some(update) = publication.version.take() else {
                 return Ok(());
             };
-            if let Some(adopt) = update.adopt {
-                adopt_identity(target, adopt).await?;
-            }
             // Serving requests need the published data/asset headers too,
             // not only a new app identity, or every call goes out with the
             // old data version and the game answers 426 until a relogin
             // supplies the new one.
-            let merged = target
-                .version_state
-                .apply(VersionEvent::Published(update.version))
-                .await?
-                .version;
+            let event = match update.adopt {
+                // The on-disk values otherwise win the merge (they belong to
+                // the app-identity push), so the peer's identity is an
+                // explicit, forward-only override.
+                Some(adopt) if adopt.identity.is_known() => VersionEvent::PublishedAdopting {
+                    version: update.version,
+                    identity: adopt.identity,
+                    source: adopt.source,
+                },
+                _ => VersionEvent::Published(update.version),
+            };
+            let merged = target.version_state.apply(event).await?.version;
             publication.published = Some(merged);
             Ok(())
         })
-    }
-}
-
-/// Record a peer's app identity before the version merge
-/// (`VersionEvent::OwnerAdopt`), so the committed snapshot carries the
-/// appVersion/appHash the master was produced with. The on-disk values
-/// otherwise win the merge (they are owned by the app-identity push), so this
-/// is an explicit override, and only forward (`version_file::adopt_decision`).
-/// A written file that was not read back is applied by the version save right
-/// after it.
-async fn adopt_identity(target: &PublishTarget, adopt: AdoptIdentity) -> Result<(), AppError> {
-    if !adopt.identity.is_known() {
-        return Ok(());
-    }
-    if adopt.require_file
-        && !tokio::fs::try_exists(&target.version_path)
-            .await
-            .unwrap_or(false)
-    {
-        return Ok(());
-    }
-    match target
-        .version_state
-        .apply(VersionEvent::OwnerAdopt {
-            identity: adopt.identity,
-            source: adopt.source,
-        })
-        .await
-    {
-        Ok(_) | Err(VersionError::Apply { .. }) => Ok(()),
-        Err(VersionError::Persist(e)) => Err(e),
     }
 }
 
@@ -451,9 +422,10 @@ impl GitPushFailure {
 
 /// Git publication of the master directory (`GitHelper`: wall-clock timeout,
 /// fetch before commit). Pushes after a published version; with `reconcile`
-/// (the syncer) also after an export change and while a push is pending (none
-/// succeeded in this process yet), so a failed push is retried at the same
-/// version and a restarted node reconciles its worktree once.
+/// (the producer and the syncer) also after an export change and while a
+/// push is pending (none succeeded in this process yet), so a failed push is
+/// retried at the same version and a restarted node reconciles its worktree
+/// once.
 pub(crate) struct GitStep {
     helper: Option<GitHelper>,
     reconcile: bool,
@@ -535,7 +507,17 @@ impl PublishStep for GitStep {
             }
             let data_version = match &publication.published {
                 Some(version) => version.data_version.clone(),
-                None => publication.current_data_version.clone(),
+                None => {
+                    if self.pending() {
+                        // The version is saved before pushing: after a crash
+                        // or a failed push the commit may still be local.
+                        info!(
+                            "{} Reconciling git mirror at the current version...",
+                            target.region_upper()
+                        );
+                    }
+                    publication.current_data_version.clone()
+                }
             };
             self.push(target, helper, data_version).await;
             Ok(())
@@ -802,7 +784,6 @@ mod tests {
                 adopt: Some(AdoptIdentity {
                     identity: identity("6.1.0"),
                     source: "account node",
-                    require_file: false,
                 }),
                 version: version("2"),
             }),
@@ -822,7 +803,6 @@ mod tests {
                 adopt: Some(AdoptIdentity {
                     identity: identity("6.0.1"),
                     source: "owner",
-                    require_file: true,
                 }),
                 version: version("3"),
             }),

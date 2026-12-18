@@ -109,8 +109,10 @@ impl MasterUpdater {
             db,
             ingest_concurrency,
             git: git_helper,
-            // A failed push is retried with the next version save, as before.
-            git_reconcile: false,
+            // Like the syncer: a push that failed (or a commit a previous
+            // process left unpushed) is retried at the same version on the
+            // next check, not only with the next version save.
+            git_reconcile: true,
             notify_http: http_client.clone(),
             notify: config.master_sync.notify.clone(),
         });
@@ -299,13 +301,12 @@ impl MasterUpdater {
         let wrote_files = produced.is_some();
         let mut publication = Publication {
             produced,
-            dump: dump_version(login_response),
+            dump: dump_version(self.ctx.protocol().master_source(), login_response),
             version: need_version_save.then(|| VersionUpdate {
                 // The account node's identity, before the merge (forward only).
                 adopt: remote_app.map(|app| AdoptIdentity {
                     identity: app.clone(),
                     source: "account node",
-                    require_file: false,
                 }),
                 // The on-disk app identity wins the merge: it belongs to the
                 // app-identity push, and this copy may be minutes stale.

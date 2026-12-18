@@ -128,17 +128,10 @@ impl MasterSyncer {
         let retry_ingest = !need && self.publisher.ingest_failed();
         if !need && !retry_ingest {
             self.follow_owner_app_identity(&remote).await?;
-            // The version is saved before pushing. After a crash the commit may
-            // still be local, even though the in-memory failure state was lost.
-            // Reconcile once after every start, then retry failures on each tick
-            // (the git stage pushes while pending, or after an export change).
-            if self.git_push_pending() {
-                info!(
-                    "{} Reconciling git mirror at the current version...",
-                    self.region.as_str().to_uppercase()
-                );
-            }
-            // No new files: only the export backfill and git run.
+            // No new files: only the export backfill and git run. The git
+            // stage reconciles once after every start, then retries failures
+            // on each tick (it pushes while pending, or after an export
+            // change).
             let mut publication = Publication {
                 current_data_version: local.data_version,
                 ..Publication::default()
@@ -177,19 +170,19 @@ impl MasterSyncer {
             produced: Some(produced),
             version: Some(VersionUpdate {
                 // The owner's appVersion/appHash (what its accounts logged in
-                // with) replace this node's before the merge, which otherwise
-                // lets on-disk values win; forward only, like every peer
-                // adoption.
+                // with) replace this node's in the same write as the version
+                // (the merge otherwise lets on-disk values win); forward
+                // only, like every peer adoption. A served region's headers
+                // take both at once (`VersionEvent::PublishedAdopting`).
                 adopt: Some(AdoptIdentity {
                     identity: AppIdentity {
                         app_version: version.app_version.clone(),
                         app_hash: version.app_hash.clone(),
                     },
                     source: "owner",
-                    require_file: true,
                 }),
                 // Like the producer: serving requests get the synced
-                // data/asset headers too (`VersionEvent::Published`).
+                // data/asset headers too.
                 version,
             }),
             current_data_version: local.data_version,
@@ -586,7 +579,7 @@ pub fn build_syncers(
             .get(region)
             .cloned()
             .or_else(|| clients.get(region).map(|c| c.version_state().clone()))
-            .unwrap_or_else(|| Arc::new(VersionState::for_server(*region, server_config)));
+            .unwrap_or_else(|| VersionState::shared(*region, server_config));
         syncers.insert(
             *region,
             Arc::new(MasterSyncer::new(

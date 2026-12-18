@@ -78,7 +78,9 @@ pub struct AppState {
 
 impl AppState {
     /// The version state of `region` (configured in `servers`): the shared
-    /// one, else the region's client's, else a fresh one on its config.
+    /// one, else the region's client's, else the process-wide one of its
+    /// version file (`VersionState::shared`: the same instance on every
+    /// call, so writes through it are serialized).
     pub fn version_state(
         &self,
         region: crate::config::ServerRegion,
@@ -92,6 +94,6 @@ impl AppState {
         self.config
             .servers
             .get(&region)
-            .map(|server| Arc::new(crate::client::VersionState::for_server(region, server)))
+            .map(|server| crate::client::VersionState::shared(region, server))
     }
 }
