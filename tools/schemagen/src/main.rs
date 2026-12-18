@@ -29,11 +29,20 @@ const DDL: &str = "docs/migrations/master_tables.sql";
 struct Generated {
     files: Vec<(String, String)>,
     tables: usize,
-    skipped: Vec<String>,
 }
 
 fn generate(root: &Path) -> Result<Generated, Vec<String>> {
     let (models, skipped) = models::read_models(&root.join(MODELS_DIR)).map_err(|e| vec![e])?;
+    // A model file that defines no table would silently leave its table out
+    // of every output: refuse it like any other inconsistency.
+    if !skipped.is_empty() {
+        return Err(skipped
+            .into_iter()
+            .map(|file| {
+                format!("{MODELS_DIR}/{file}: not a model (every file there defines a table)")
+            })
+            .collect());
+    }
     let overrides = overrides::Overrides::load(&root.join(OVERRIDES)).map_err(|e| vec![e])?;
     let tables = catalog::build(&models, &overrides)?;
     let mut files = vec![(SCHEMA_INFO.to_string(), emit::schema_info_json(&tables))];
@@ -47,29 +56,38 @@ fn generate(root: &Path) -> Result<Generated, Vec<String>> {
     Ok(Generated {
         files,
         tables: tables.len(),
-        skipped,
     })
 }
 
-/// Ent files on disk that are not generated any more.
-fn stale_ent_files(root: &Path, generated: &Generated) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root.join(ENT_DIR)) else {
-        return Vec::new();
+/// Ent files on disk that are not generated any more (none when the
+/// directory does not exist yet). An unreadable directory or entry is an
+/// error: a stale file it hides would stay in Haruki-Cloud's copy.
+fn stale_ent_files(root: &Path, generated: &Generated) -> Result<Vec<String>, String> {
+    let dir = root.join(ENT_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("reading {ENT_DIR}: {e}")),
     };
-    let mut stale: Vec<String> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|name| name.ends_with(".go"))
-        .map(|name| format!("{ENT_DIR}/{name}"))
-        .filter(|path| !generated.files.iter().any(|(p, _)| p == path))
-        .collect();
+    let mut stale = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading {ENT_DIR}: {e}"))?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| format!("{ENT_DIR}: file name {name:?} is not UTF-8"))?;
+        let path = format!("{ENT_DIR}/{name}");
+        if name.ends_with(".go") && !generated.files.iter().any(|(p, _)| *p == path) {
+            stale.push(path);
+        }
+    }
     stale.sort();
-    stale
+    Ok(stale)
 }
 
 /// Generated files whose content on disk differs (or is missing), and stale
 /// Ent files.
-fn differences(root: &Path, generated: &Generated) -> Vec<String> {
+fn differences(root: &Path, generated: &Generated) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = generated
         .files
         .iter()
@@ -79,11 +97,11 @@ fn differences(root: &Path, generated: &Generated) -> Vec<String> {
         .map(|(path, _)| format!("differs: {path}"))
         .collect();
     out.extend(
-        stale_ent_files(root, generated)
+        stale_ent_files(root, generated)?
             .into_iter()
             .map(|p| format!("stale: {p}")),
     );
-    out
+    Ok(out)
 }
 
 fn write(root: &Path, generated: &Generated) -> Result<usize, String> {
@@ -101,7 +119,7 @@ fn write(root: &Path, generated: &Generated) -> Result<usize, String> {
         println!("wrote {path}");
         changed += 1;
     }
-    for path in stale_ent_files(root, generated) {
+    for path in stale_ent_files(root, generated)? {
         std::fs::remove_file(root.join(&path)).map_err(|e| format!("removing {path}: {e}"))?;
         println!("removed {path}");
         changed += 1;
@@ -142,11 +160,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    for skipped in &generated.skipped {
-        eprintln!("skipped: {skipped}");
-    }
     if check {
-        let differences = differences(&root, &generated);
+        let differences = match differences(&root, &generated) {
+            Ok(differences) => differences,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
         if differences.is_empty() {
             println!(
                 "{} tables: every generated file is up to date",
@@ -188,8 +209,94 @@ mod tests {
     #[test]
     fn committed_outputs_are_up_to_date() {
         let generated = generate(&repo()).unwrap_or_else(|p| panic!("{p:#?}"));
-        assert_eq!(differences(&repo(), &generated), Vec::<String>::new());
-        assert!(generated.skipped.is_empty(), "{:?}", generated.skipped);
+        assert_eq!(differences(&repo(), &generated), Ok(Vec::new()));
+    }
+
+    /// A scratch repository: the given model files, overrides and Ent files.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str, models: &[(&str, &str)], overrides: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "schemagen-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join(MODELS_DIR)).unwrap();
+            std::fs::create_dir_all(root.join("tools/schemagen")).unwrap();
+            for (file, source) in models {
+                std::fs::write(root.join(MODELS_DIR).join(file), source).unwrap();
+            }
+            std::fs::write(root.join(OVERRIDES), overrides).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CARD_MODEL: &str = "pub type Card = Vec<CardElement>;\n\
+                              pub struct CardElement {\n    pub id: Option<i64>,\n}\n";
+
+    /// A model file that defines no table fails the run instead of leaving
+    /// its table out with exit status 0.
+    #[test]
+    fn a_file_that_is_not_a_model_is_an_error() {
+        let scratch = Scratch::new(
+            "skipped",
+            &[
+                ("cards.rs", CARD_MODEL),
+                ("helpers.rs", "pub struct Helper {}\n"),
+            ],
+            "file_stems: {cards: cards}\n",
+        );
+        let problems = generate(&scratch.0)
+            .err()
+            .expect("a skipped model must fail");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("src/models/helpers.rs (no pub type alias found): not a model"),
+            "{problems:?}"
+        );
+    }
+
+    /// Writing creates the outputs, removes stale Ent files, and an
+    /// unreadable Ent directory is an error rather than "nothing stale".
+    #[test]
+    fn stale_ent_files_are_removed_and_scan_errors_reported() {
+        let scratch = Scratch::new(
+            "stale",
+            &[("cards.rs", CARD_MODEL)],
+            "file_stems: {cards: cards}\n",
+        );
+        let root = &scratch.0;
+        let generated = generate(root).unwrap();
+        // No Ent directory yet: nothing is stale, everything differs.
+        let missing = differences(root, &generated).unwrap();
+        assert_eq!(missing.len(), generated.files.len(), "{missing:?}");
+        assert_eq!(write(root, &generated), Ok(generated.files.len()));
+        std::fs::write(root.join(ENT_DIR).join("gone.go"), "package schema\n").unwrap();
+        std::fs::write(root.join(ENT_DIR).join("notes.txt"), "kept").unwrap();
+        assert_eq!(
+            differences(root, &generated),
+            Ok(vec![format!("stale: {ENT_DIR}/gone.go")])
+        );
+        assert_eq!(write(root, &generated), Ok(1));
+        assert_eq!(differences(root, &generated), Ok(Vec::new()));
+        assert!(root.join(ENT_DIR).join("notes.txt").exists());
+
+        std::fs::remove_dir_all(root.join(ENT_DIR)).unwrap();
+        std::fs::write(root.join(ENT_DIR), "not a directory").unwrap();
+        let error = differences(root, &generated).unwrap_err();
+        assert!(
+            error.starts_with(&format!("reading {ENT_DIR}: ")),
+            "{error}"
+        );
+        assert!(write(root, &generated).is_err());
     }
 
     /// `tools/ent_generator`'s plural rule (verbatim, as the oracle) names
@@ -233,23 +340,75 @@ mod tests {
         // And the ingest reaches each table from its model's alias.
         let overrides = overrides::Overrides::load(&repo().join(OVERRIDES)).unwrap();
         let tables = catalog::build(&models, &overrides).unwrap();
+        assert_eq!(
+            alias_resolution_problems(&models, &overrides, &tables),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Tables the ingest does not reach from their model's alias. A table
+    /// renamed in `table_names` is reached through its `file_stems` entry
+    /// (checked by the catalog), not its alias, so it is left out.
+    fn alias_resolution_problems(
+        models: &[models::Model],
+        overrides: &overrides::Overrides,
+        tables: &[catalog::Table],
+    ) -> Vec<String> {
         let mut lookup = HashMap::new();
-        for table in &tables {
+        for table in tables {
             for key in sekai_schema::naming::table_lookup_keys(&table.name) {
                 lookup.insert(key, table.name.clone());
             }
         }
-        for model in &models {
+        let mut problems = Vec::new();
+        for table in tables {
+            let model = models
+                .iter()
+                .find(|m| m.file_stem == table.model_file)
+                .expect("every table comes from a model");
+            if overrides.table_names.contains_key(&model.alias) {
+                continue;
+            }
             let resolved = sekai_schema::naming::resolve_stem(&model.alias, |k| {
                 lookup.get(k).map(String::as_str)
             });
-            assert_eq!(
-                resolved,
-                Some(sekai_schema::naming::pluralize(&model.alias).as_str()),
-                "{}",
-                model.alias
-            );
+            if resolved != Some(table.name.as_str()) {
+                problems.push(format!("{} resolves to {resolved:?}", model.alias));
+            }
         }
+        problems
+    }
+
+    /// A `table_names` override does not break the alias check, which still
+    /// covers every other table.
+    #[test]
+    fn alias_resolution_skips_renamed_tables() {
+        let models = [
+            models::parse_model("cards", CARD_MODEL).unwrap(),
+            models::parse_model(
+                "foos",
+                "pub type Foo = Vec<FooElement>;\npub struct FooElement {\n    pub id: Option<i64>,\n}\n",
+            )
+            .unwrap(),
+        ];
+        let overrides = overrides::Overrides::parse(
+            "file_stems: {cards: cards, bars: bars}\ntable_names: {foo: bars}\n",
+        )
+        .unwrap();
+        let tables = catalog::build(&models, &overrides).unwrap();
+        assert_eq!(tables[1].name, "bars");
+        assert_eq!(
+            alias_resolution_problems(&models, &overrides, &tables),
+            Vec::<String>::new()
+        );
+        // Without the skip the renamed table would be reported; a table the
+        // ingest really cannot reach from its alias still is.
+        let mut renamed = tables.clone();
+        renamed[0].name = "decks".to_string();
+        assert_eq!(
+            alias_resolution_problems(&models, &overrides, &renamed),
+            ["card resolves to None"]
+        );
     }
 
     /// The explicit file stems are the real ones (registry manifests, the
