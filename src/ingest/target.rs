@@ -351,6 +351,9 @@ impl Target {
             }
             shape.columns.insert(column, row.try_get("", "d")?);
         }
+        // Valid indexes only: a concurrent build in progress (or one that
+        // failed) is not an ON CONFLICT arbiter yet, so upserting against it
+        // would fail; the table is deleted and inserted until it is valid.
         let rows = self
             .db
             .query_all_raw(stmt(
@@ -360,6 +363,7 @@ impl Target {
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
                  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) \
                  WHERE n.nspname = current_schema() AND i.indisunique AND i.indimmediate \
+                   AND i.indisvalid \
                    AND i.indpred IS NULL AND i.indexprs IS NULL \
                  GROUP BY c.relname, i.indexrelid",
                 vec![],

@@ -162,11 +162,19 @@ fn check_tables(tables: &[Table], overrides: &Overrides, problems: &mut Vec<Stri
     for table in tables {
         for (column, _) in &table.columns {
             if !is_plain_identifier(column) {
-                problems.push(format!("{}: column {column:?} needs quoting", table.name));
+                problems.push(format!(
+                    "{}: column {column:?} is not a lowercase ASCII identifier of at most \
+                     {MAX_IDENTIFIER} bytes",
+                    table.name
+                ));
             }
         }
         if !is_plain_identifier(&table.name) {
-            problems.push(format!("table name {:?} needs quoting", table.name));
+            problems.push(format!(
+                "table name {:?} is not a lowercase ASCII identifier of at most \
+                 {MAX_IDENTIFIER} bytes",
+                table.name
+            ));
         }
         for key in table.unique_key_columns() {
             for column in key.iter().filter(|c| !table.has_column(c)) {
@@ -218,20 +226,21 @@ fn check_tables(tables: &[Table], overrides: &Overrides, problems: &mut Vec<Stri
     }
 }
 
-/// Lowercase ASCII identifier PostgreSQL takes unquoted (and not one of its
-/// reserved words a master column could plausibly be called).
+/// PostgreSQL's identifier limit (NAMEDATALEN - 1): a longer name is cut
+/// silently, so the database would hold another name than the schema.
+const MAX_IDENTIFIER: usize = 63;
+
+/// A lowercase ASCII identifier PostgreSQL keeps as it is. Keywords are
+/// fine: every generated statement quotes its identifiers (the DDL, the
+/// ingest's SQL, Ent), and a column's name is its JSON key's, which cannot be
+/// renamed. Quoting is also why case matters: `"Name"` is not `name`.
 fn is_plain_identifier(name: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "all", "and", "any", "array", "as", "case", "check", "column", "default", "desc", "do",
-        "end", "from", "group", "limit", "offset", "on", "order", "table", "to", "union", "user",
-        "where",
-    ];
     let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+    name.len() <= MAX_IDENTIFIER
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !RESERVED.contains(&name)
 }
 
 #[cfg(test)]
@@ -373,5 +382,26 @@ mod tests {
                 .any(|p| p.contains("both register the stem key \"xe\"")),
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn keywords_are_names_but_case_and_length_are_checked() {
+        for name in ["select", "order", "user", "window", "left", "level", "_x1"] {
+            assert!(is_plain_identifier(name), "{name}");
+        }
+        let long = "a".repeat(MAX_IDENTIFIER + 1);
+        for name in ["Name", "1st", "", "a-b", "a b", "\"q\"", long.as_str()] {
+            assert!(!is_plain_identifier(name), "{name}");
+        }
+        assert!(is_plain_identifier(&"a".repeat(MAX_IDENTIFIER)));
+        let models = [model(
+            "picks",
+            "pick",
+            &["select:string", "Bad:int64"],
+            false,
+        )];
+        let problems = build(&models, &overrides("file_stems: {picks: picks}\n")).unwrap_err();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("column \"Bad\""), "{problems:?}");
     }
 }
