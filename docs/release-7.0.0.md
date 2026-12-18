@@ -527,8 +527,13 @@ master_ingest：
 
 ## 8. 已知限制与未处理的问题
 
-- 真实 master payload 的字节对比 harness 从未在真实数据上运行过，fixture 是私有的，
-  需要采集（见 7.1）。目前只有合成 case 和单元测试保证输出字节不变。
+- 真实 master payload 的字节对比 harness 已在 CP 区服的真实数据上通过：JP 7.2.0.11
+  （424 个文件）和 EN 6.1.51.20（417 个文件）与 6.35.0 写出的目录逐字节一致，contentHash
+  与 registry 一致。Nuverse 区服（TW/KR/CN）还没有采集真实 case。
+- **目录模式（`nuverse_schema_bundles_dir`）先不要开启。** 它在并发切换 bundle 时有已知问题
+  （API 响应可能用错 bundle 还原、修复后的 bundle 不会被 master 解码重新选中等），见 #202。
+  固定文件模式（所有现有部署）只有一个 bundle，不受影响。
+- 其余 review 发现（包括 CodeRabbit 在 PR 上的意见）统一记在 #202。
 - C# Nuverse schema 生成器（`tools/nuverse_schema_generator`）在这次改动后从未编译或运行过，
   构建机上没有 .NET SDK。首次 `dotnet run` 时需要用已提交的 bundle 核对输出。
 - session token 只保存在内存里，主控重启必然全量登录。登录预算耗尽不会告知对端；
@@ -816,7 +821,8 @@ digest becomes `:7.0.0`, `:7.0` and `:latest`.
 
 ### Known limitations
 
-- The master byte-equality harness has not yet been run on real payloads.
+- The master byte-equality harness passed on real CP payloads: JP 7.2.0.11 (424 files) and EN 6.1.51.20 (417 files) are byte-identical to what 6.35.0 wrote, with matching contentHash. No real Nuverse (TW/KR/CN) case has been captured yet.
+- **Keep directory mode (`nuverse_schema_bundles_dir`) off.** It has known races when it switches bundles (an API response can be restored with the wrong bundle; a repaired bundle is not re-picked for master decodes); see #202. Fixed-file mode, used by every existing deployment, has a single bundle and is not affected.
 - The C# Nuverse schema generator has not been compiled since its changes.
 - Session tokens live in memory only.
-- Several review minors remain open; they are listed in section 8 of the Chinese text.
+- Several review minors remain open; they are listed in section 8 of the Chinese text and in #202.
