@@ -119,6 +119,22 @@ impl PublishRetry {
     }
 }
 
+/// Set `haruki_sekai_registry_last_publish_timestamp_seconds` from a
+/// recorded `current` (its `generatedAt`, the time it was published).
+fn record_last_publish(region: ServerRegion, current: &MasterManifest) {
+    match chrono::DateTime::parse_from_rfc3339(&current.generated_at) {
+        Ok(at) => {
+            crate::telemetry::registry_last_publish(region, at.timestamp_millis() as f64 / 1000.0)
+        }
+        Err(e) => warn!(
+            "{} Recorded current has an unreadable generatedAt {:?}: {}",
+            region.as_str().to_uppercase(),
+            current.generated_at,
+            e
+        ),
+    }
+}
+
 impl Registry {
     /// A registry on file-backed state under `registry.state_dir`.
     pub fn new(config: Arc<Config>, syncers: HashMap<ServerRegion, Arc<MasterSyncer>>) -> Self {
@@ -275,6 +291,20 @@ impl Registry {
     /// versions and `gitCommit` stay as published. Returns whether `current`
     /// changed; subscribers are notified as for any publish.
     pub async fn republish_app_identity(&self, region: ServerRegion) -> Result<bool, AppError> {
+        let result = self.republish_app_identity_inner(region).await;
+        crate::telemetry::registry_publish(
+            region,
+            "app_identity",
+            match &result {
+                Ok(true) => "published",
+                Ok(false) => "unchanged",
+                Err(_) => "failed",
+            },
+        );
+        result
+    }
+
+    async fn republish_app_identity_inner(&self, region: ServerRegion) -> Result<bool, AppError> {
         let (manifest, previous) = {
             let _guard = match self.publish_locks.get(&region) {
                 Some(lock) => lock.lock().await,
@@ -442,6 +472,7 @@ impl Registry {
         let result = self.publish_manifest(region).await;
         crate::telemetry::registry_publish(
             region,
+            "master",
             match &result {
                 Ok((_, true)) => "published",
                 Ok((_, false)) => "unchanged",
@@ -782,7 +813,10 @@ impl Registry {
     pub async fn publish_missing(&self) {
         for region in self.regions() {
             match self.state.current(region).await {
-                Ok(Some(_)) => {
+                Ok(Some(current)) => {
+                    // The last publish of an earlier process, until this
+                    // one publishes.
+                    record_last_publish(region, &current);
                     if let Err(e) = self.reconcile_publish(region).await {
                         error!(
                             "{} Startup publish failed: {}",

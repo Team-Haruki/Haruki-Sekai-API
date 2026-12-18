@@ -858,6 +858,8 @@ async fn authorize(
 
 #[tokio::test]
 async fn every_combination_of_schemes_dispatches_by_header() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
     let issuer = issuer_with(&[rsa_a()]).await;
     let good_simple = simple_token(SIMPLE_KEY);
     let bad_simple = simple_token("wrong-key");
@@ -884,6 +886,11 @@ async fn every_combination_of_schemes_dispatches_by_header() {
             .await
             .unwrap(),
         "<open>"
+    );
+    assert_eq!(
+        capture.counter(names::AUTH_REQUESTS, &[]),
+        0,
+        "open mode counts nothing"
     );
 
     // Simple JWT only: the Authorization header is not even looked at.
@@ -977,6 +984,22 @@ async fn every_combination_of_schemes_dispatches_by_header() {
             .unwrap_err(),
         (StatusCode::UNAUTHORIZED, "Invalid token header".to_string())
     );
+
+    // Every verdict above, by scheme and fixed reason.
+    let count = |method, result, reason| {
+        capture.counter(
+            names::AUTH_REQUESTS,
+            &[("method", method), ("result", result), ("reason", reason)],
+        )
+    };
+    assert_eq!(count("simple_jwt", "accepted", "ok"), 3);
+    assert_eq!(count("hydra", "accepted", "ok"), 3);
+    assert_eq!(count("simple_jwt", "rejected", "invalid_token"), 2);
+    assert_eq!(count("hydra", "rejected", "invalid_token"), 2);
+    assert_eq!(count("none", "rejected", "missing_token"), 3);
+    assert_eq!(count("hydra", "rejected", "unsupported_scheme"), 4);
+    assert_eq!(count("hydra", "rejected", "invalid_header"), 1);
+    assert_eq!(capture.counter(names::AUTH_REQUESTS, &[]), 18);
 }
 
 // A library user that fills `AppState::auth` with a default, or builds an
@@ -1536,6 +1559,52 @@ async fn foreign_tokens_and_redirects_never_reach_an_endpoint() {
         )
     );
     assert_eq!(endpoint.asked(), 1, "the redirect was not followed");
+}
+
+// Opaque-token verdicts are counted like a JWT's, each refusal under a
+// bounded reason (`haruki_sekai_auth_requests_total`).
+#[tokio::test]
+async fn introspection_verdicts_are_counted_with_bounded_reasons() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
+    let issuer = issuer_with(&[rsa_a()]).await;
+    let endpoint = FakeIntrospection::new().await;
+    let mut settings = introspecting(issuer.jwks_url(), &endpoint.url, Duration::ZERO);
+    settings.introspection.as_mut().unwrap().token_prefix = "ory_at_".to_string();
+    let auth = Auth::new(None, Some(hydra(settings).await));
+    endpoint.answer("ory_at_ok", introspected(serde_json::json!({})));
+    endpoint.answer(
+        "ory_at_old",
+        introspected(serde_json::json!({"exp": now() - 600})),
+    );
+    let bearer = |token: &str| format!("Bearer {token}");
+    assert_eq!(
+        authorize(&auth, None, Some(&bearer("ory_at_ok"))).await,
+        Ok("portal-user".to_string())
+    );
+    for token in ["ory_at_revoked", "ory_at_old", "foreign"] {
+        assert!(authorize(&auth, None, Some(&bearer(token))).await.is_err());
+    }
+    *endpoint.status.lock() = 502;
+    assert!(authorize(&auth, None, Some(&bearer("ory_at_ok")))
+        .await
+        .is_err());
+    for (result, reason, count) in [
+        ("accepted", "ok", 1),
+        ("rejected", "inactive_token", 1),
+        ("rejected", "expired", 1),
+        ("rejected", "invalid_token", 1),
+        ("rejected", "introspection_unavailable", 1),
+    ] {
+        assert_eq!(
+            capture.counter(
+                names::AUTH_REQUESTS,
+                &[("method", "hydra"), ("result", result), ("reason", reason)]
+            ),
+            count,
+            "{reason}"
+        );
+    }
 }
 
 fn hydra_with_endpoint(jwks_url: String, endpoint: &str) -> HydraAuthenticator {

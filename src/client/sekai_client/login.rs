@@ -13,7 +13,7 @@ use crate::client::protocol::LoginRequest;
 use crate::client::session::{AccountSession, ApiGuard};
 use crate::client::transport::{Exchange, GameRequest, SendFailure};
 use crate::error::AppError;
-use crate::telemetry::{self, ReloginTrigger};
+use crate::telemetry::{self, AccountLock, LockPurpose, LoginPurpose, ReloginTrigger};
 
 use super::{LoginResponse, SekaiClient};
 
@@ -57,7 +57,13 @@ impl SekaiClient {
     /// through standby routes, and the region moves to the first one that
     /// accepts it; if none does, the gate closes.
     pub async fn login(&self, session: &AccountSession) -> Result<LoginResponse, AppError> {
-        let api = session.lock_api().await;
+        let api = telemetry::timed_lock(
+            self.region,
+            AccountLock::Api,
+            LockPurpose::Load,
+            session.lock_api(),
+        )
+        .await;
         self.login_locked(&api, LoginCause::Load).await
     }
 
@@ -94,9 +100,10 @@ impl SekaiClient {
             return Err(AppError::SessionError);
         }
         let (epoch, route) = self.egress.active_route();
-        let mut result = self.login_rereading_credential(api, route).await;
+        let purpose = LoginPurpose::Serving;
+        let mut result = self.login_rereading_credential(api, route, purpose).await;
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
-            result = self.login_via(api, route, None).await;
+            result = self.login_via(api, route, None, purpose).await;
         }
         let error = match result {
             Ok(login) => {
@@ -199,9 +206,10 @@ impl SekaiClient {
     ) -> Result<LoginResponse, AppError> {
         let session = api.session();
         let (epoch, route) = self.egress.active_route();
-        let mut result = self.login_rereading_credential(api, route).await;
+        let purpose = LoginPurpose::VersionCheck;
+        let mut result = self.login_rereading_credential(api, route, purpose).await;
         if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
-            result = self.login_via(api, route, None).await;
+            result = self.login_via(api, route, None, purpose).await;
         }
         match &result {
             Ok(_) => {
@@ -264,7 +272,13 @@ impl SekaiClient {
     /// closed on: no login was sent, so a gate closed on a 426 is not a 426
     /// to recover from (the version file is not re-read).
     pub async fn probe_login(&self, session: &AccountSession) -> Result<LoginResponse, AppError> {
-        let api = session.lock_api().await;
+        let api = telemetry::timed_lock(
+            self.region,
+            AccountLock::Api,
+            LockPurpose::VersionCheck,
+            session.lock_api(),
+        )
+        .await;
         self.probe_gate()?;
         let login = match self.probe_login_through_gate(&api).await {
             Err(AppError::UpgradeRequired) => {
@@ -286,15 +300,18 @@ impl SekaiClient {
         self.resolve_login_version_metadata(&api, login).await
     }
 
-    /// One login attempt through `route`, with no gate and no failover.
+    /// One login attempt through `route`, with no gate and no failover,
+    /// counted under `purpose`.
     pub(super) async fn login_via(
         &self,
         api: &ApiGuard<'_>,
         route: &EgressRoute,
         timeout: Option<Duration>,
+        purpose: LoginPurpose,
     ) -> Result<LoginResponse, AppError> {
         let credential = self.credentials.login_credential(api.session())?;
-        self.send_login(api, route, timeout, &credential).await
+        self.send_login(api, route, timeout, &credential, purpose)
+            .await
     }
 
     /// A login through `route` that, when the source says the credential
@@ -304,8 +321,9 @@ impl SekaiClient {
         &self,
         api: &ApiGuard<'_>,
         route: &EgressRoute,
+        purpose: LoginPurpose,
     ) -> Result<LoginResponse, AppError> {
-        let error = match self.login_via(api, route, None).await {
+        let error = match self.login_via(api, route, None, purpose).await {
             Err(error)
                 if self.credentials.classify_login_failure(&error) == LoginFailure::Credential =>
             {
@@ -316,26 +334,28 @@ impl SekaiClient {
         match self.credentials.reread_rejected(api.session()).await? {
             Some(replacement) => {
                 telemetry::relogin(self.region, ReloginTrigger::Provider);
-                self.send_login(api, route, None, &replacement).await
+                self.send_login(api, route, None, &replacement, purpose)
+                    .await
             }
             None => Err(error),
         }
     }
 
     /// One login request to the game (every route, probes included): the
-    /// login rate an egress IP shows.
+    /// login rate an egress IP shows, counted under `purpose`.
     pub(super) async fn send_login(
         &self,
         api: &ApiGuard<'_>,
         route: &EgressRoute,
         timeout: Option<Duration>,
         credential: &LoginCredential,
+        purpose: LoginPurpose,
     ) -> Result<LoginResponse, AppError> {
-        telemetry::login_attempt(self.region);
+        telemetry::login_attempt(self.region, purpose);
         let result = self
             .send_login_request(api, route, timeout, credential)
             .await;
-        telemetry::login_result(self.region, &result.as_ref().map(|_| ()));
+        telemetry::login_result(self.region, purpose, &result.as_ref().map(|_| ()));
         result
     }
 

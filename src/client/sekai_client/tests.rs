@@ -534,7 +534,14 @@ async fn provider_login_tries_standby_and_a_rejected_probe_preserves_that_sessio
         name: "primary".into(),
         client: primary_http.clone(),
     };
-    let probe = client.login_via(&api, &primary_route, None).await;
+    let probe = client
+        .login_via(
+            &api,
+            &primary_route,
+            None,
+            crate::telemetry::LoginPurpose::EgressProbe,
+        )
+        .await;
     assert!(matches!(probe, Err(AppError::InvalidHttpStatus(403))));
     assert_eq!(session.get_session_token().as_deref(), Some("game-session"));
     assert!(!session.needs_login_on(client.egress.epoch()));
@@ -1925,8 +1932,15 @@ async fn failover_logins_probes_and_calls_are_counted() {
         capture.histogram_count(names::GAME_API_DURATION, &[en, ("endpoint", "profile")]),
         1
     );
-    assert_eq!(capture.histogram_count(names::API_LOCK_WAIT, &[en]), 1);
-    assert_eq!(capture.gauge(names::API_LOCK_WAITERS, &[en]), Some(0.0));
+    let call = ("purpose", "call");
+    assert_eq!(
+        capture.histogram_count(names::API_LOCK_WAIT, &[en, call]),
+        1
+    );
+    assert_eq!(
+        capture.gauge(names::API_LOCK_WAITERS, &[en, call]),
+        Some(0.0)
+    );
 
     client.egress.expire_timers_for_test();
     client.egress_tick().await;
@@ -1940,6 +1954,24 @@ async fn failover_logins_probes_and_calls_are_counted() {
                 ("outcome", "failure")
             ]
         ),
+        1
+    );
+    // Probe logins are told apart from serving ones.
+    let probe = ("purpose", "egress_probe");
+    assert_eq!(capture.counter(names::LOGIN_ATTEMPTS, &[en, probe]), 2);
+    assert_eq!(capture.counter(names::LOGIN_SUCCESS, &[en, probe]), 1);
+    assert_eq!(
+        capture.counter(names::LOGIN_FAILURES, &[en, probe]),
+        1,
+        "the failback check"
+    );
+    let failback = ("purpose", "failback");
+    assert_eq!(
+        capture.histogram_count(names::LOGIN_LOCK_WAIT, &[en, failback]),
+        1
+    );
+    assert_eq!(
+        capture.histogram_count(names::API_LOCK_WAIT, &[en, failback]),
         1
     );
     primary.task.abort();
@@ -1979,6 +2011,20 @@ async fn version_check_logins_never_close_the_gate_or_probe_standbys() {
     assert_eq!(
         capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
         4
+    );
+    let version_check = ("purpose", "version_check");
+    assert_eq!(
+        capture.counter(names::LOGIN_ATTEMPTS, &[en, version_check]),
+        4
+    );
+    assert_eq!(
+        capture.counter(names::LOGIN_FAILURES, &[en, version_check]),
+        4
+    );
+    assert_eq!(
+        capture.counter(names::LOGIN_ATTEMPTS, &[en, ("purpose", "serving")]),
+        2,
+        "the two account loads"
     );
 
     // Serving logins still do: two failures across two accounts probe
@@ -2746,6 +2792,8 @@ async fn request_bodies_are_msgpack_maps() {
 // in again through the new route before its next call.
 #[tokio::test]
 async fn a_login_that_outlives_a_route_switch_is_repeated_on_the_new_route() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
     let primary = spawn_route(200, 200).await;
     let standby = spawn_route(200, 200).await;
     let (client, root) =
@@ -2757,7 +2805,12 @@ async fn a_login_that_outlives_a_route_switch_is_repeated_on_the_new_route() {
     // the bookkeeping: the session is stamped with the route it used.
     let (epoch, route) = client.egress.active_route();
     client
-        .login_via(&account.lock_api().await, route, None)
+        .login_via(
+            &account.lock_api().await,
+            route,
+            None,
+            crate::telemetry::LoginPurpose::Serving,
+        )
         .await
         .unwrap();
     client.switch_egress("standby", None).unwrap();
@@ -2772,6 +2825,16 @@ async fn a_login_that_outlives_a_route_switch_is_repeated_on_the_new_route() {
         "logged in again through the standby before the call"
     );
     assert!(!account.needs_login_on(client.egress.epoch()));
+    let en = ("region", "en");
+    assert_eq!(
+        capture.counter(names::RELOGINS, &[en, ("trigger", "egress_switch")]),
+        1,
+        "counted as a relogin after the switch, not a first use"
+    );
+    assert_eq!(
+        capture.counter(names::RELOGINS, &[en, ("trigger", "first_use")]),
+        0
+    );
     primary.task.abort();
     standby.task.abort();
     std::fs::remove_dir_all(root).unwrap();
@@ -2779,6 +2842,8 @@ async fn a_login_that_outlives_a_route_switch_is_repeated_on_the_new_route() {
 
 #[tokio::test]
 async fn operator_switch_holds_route_and_relogs_sessions() {
+    use crate::telemetry::{names, testing};
+    let capture = testing::capture();
     let primary = spawn_route(200, 200).await;
     let standby = spawn_route(200, 200).await;
     let (client, root) =
@@ -2795,6 +2860,30 @@ async fn operator_switch_holds_route_and_relogs_sessions() {
     assert!(client.get_session().unwrap().needs_login());
     client.get_game_api(PROFILE, None).await.unwrap();
     assert_eq!((primary.logins(), standby.logins()), (1, 1));
+    let en = ("region", "en");
+    assert_eq!(
+        capture.counter(names::RELOGINS, &[en, ("trigger", "egress_switch")]),
+        1
+    );
+    assert_eq!(
+        capture.counter(names::RELOGINS, &[en, ("trigger", "first_use")]),
+        0
+    );
+    // The relogin before the call waited on the login lock, then the api
+    // lock, as a first use; the call itself on the api lock.
+    let first_use = ("purpose", "first_use");
+    assert_eq!(
+        capture.histogram_count(names::LOGIN_LOCK_WAIT, &[en, first_use]),
+        1
+    );
+    assert_eq!(
+        capture.histogram_count(names::API_LOCK_WAIT, &[en, first_use]),
+        1
+    );
+    assert_eq!(
+        capture.histogram_count(names::API_LOCK_WAIT, &[en, ("purpose", "call")]),
+        1
+    );
 
     client.egress.expire_timers_for_test();
     client.egress_tick().await;

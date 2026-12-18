@@ -16,7 +16,7 @@ use crate::client::credentials::FirstUse;
 use crate::client::session::{AccountSession, ApiGuard};
 use crate::client::transport::{Exchange, GameRequest, SendFailure};
 use crate::error::AppError;
-use crate::telemetry::{self, ReloginTrigger};
+use crate::telemetry::{self, AccountLock, LockPurpose};
 
 use super::login::LoginCause;
 use super::recovery::{self, Attempt};
@@ -29,12 +29,26 @@ impl SekaiClient {
         if !session.needs_login_on(self.egress.epoch()) {
             return Ok(());
         }
-        let login_guard = session.lock_login().await;
-        let api = login_guard.lock_api().await;
-        if !session.needs_login_on(self.egress.epoch()) {
+        let purpose = LockPurpose::FirstUse;
+        let login_guard = telemetry::timed_lock(
+            self.region,
+            AccountLock::Login,
+            purpose,
+            session.lock_login(),
+        )
+        .await;
+        let api = telemetry::timed_lock(
+            self.region,
+            AccountLock::Api,
+            purpose,
+            login_guard.lock_api(),
+        )
+        .await;
+        let epoch = self.egress.epoch();
+        if !session.needs_login_on(epoch) {
             return Ok(());
         }
-        telemetry::relogin(self.region, ReloginTrigger::FirstUse);
+        telemetry::relogin(self.region, session.pending_login_trigger(epoch));
         self.login_locked(&api, LoginCause::Relogin)
             .await
             .map(|_| ())
@@ -93,13 +107,18 @@ impl SekaiClient {
         params: Option<&HashMap<String, String>>,
         timeouts: SendTimeouts,
     ) -> Result<(Response, Sent), AppError> {
+        let purpose = match target {
+            Target::Api(_) => LockPurpose::Call,
+            Target::Image(_) => LockPurpose::Image,
+        };
         let api_guard = if self.credentials.first_use() == FirstUse::UnderApiLock {
-            let guard = self.lock_api_timed(session).await;
+            let guard = self.lock_api_timed(session, purpose).await;
             if !session.is_usable(chrono::Utc::now().timestamp()) {
                 return Err(AppError::NoAccountError);
             }
-            if session.needs_login_on(self.egress.epoch()) {
-                telemetry::relogin(self.region, ReloginTrigger::FirstUse);
+            let epoch = self.egress.epoch();
+            if session.needs_login_on(epoch) {
+                telemetry::relogin(self.region, session.pending_login_trigger(epoch));
                 match self.login_locked(&guard, LoginCause::Relogin).await {
                     Ok(_) => {}
                     Err(AppError::UpgradeRequired) if !self.egress.is_gated() => {
@@ -113,7 +132,7 @@ impl SekaiClient {
             guard
         } else {
             self.ensure_logged_in(session).await?;
-            self.lock_api_timed(session).await
+            self.lock_api_timed(session, purpose).await
         };
         let transport = self.transport();
         let (epoch, route) = transport.active_route();
@@ -189,13 +208,14 @@ impl SekaiClient {
         Err(error)
     }
 
-    /// Take the account's api lock for a game call, recording the wait and
+    /// Take the account's api lock for `purpose`, recording the wait and
     /// the queue in front of it.
-    pub(super) async fn lock_api_timed<'a>(&self, session: &'a AccountSession) -> ApiGuard<'a> {
-        let wait = telemetry::LockWait::start(self.region);
-        let guard = session.lock_api().await;
-        wait.acquired();
-        guard
+    pub(super) async fn lock_api_timed<'a>(
+        &self,
+        session: &'a AccountSession,
+        purpose: LockPurpose,
+    ) -> ApiGuard<'a> {
+        telemetry::timed_lock(self.region, AccountLock::Api, purpose, session.lock_api()).await
     }
 
     pub(super) fn log_request_error(

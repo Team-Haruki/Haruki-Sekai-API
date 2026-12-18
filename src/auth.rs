@@ -66,6 +66,14 @@ impl AuthScheme {
             AuthScheme::Hydra => "authorization",
         }
     }
+
+    /// The `method` label of `haruki_sekai_auth_requests_total`.
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            AuthScheme::SimpleJwt => "simple_jwt",
+            AuthScheme::Hydra => "hydra",
+        }
+    }
 }
 
 /// One way of checking a presented token for a server.
@@ -200,20 +208,49 @@ impl Auth {
         if self.is_open() {
             return Ok(None);
         }
-        let (authenticator, token): (&dyn Authenticator, &str) = match (
+        let (method, result) = self.dispatch(headers, path).await;
+        crate::telemetry::auth_request(
+            method,
+            result
+                .as_ref()
+                .err()
+                .map(|(status, message)| (status.as_u16(), message.as_str())),
+        );
+        result.map(Some)
+    }
+
+    /// [`Self::authorize`] past open mode, with the method label of the
+    /// verdict (`haruki_sekai_auth_requests_total`): the scheme whose header
+    /// was used, or `none` when no usable header was sent.
+    async fn dispatch(
+        &self,
+        headers: &HeaderMap,
+        path: &str,
+    ) -> (&'static str, Result<AuthUser, AuthFailure>) {
+        let (authenticator, token): (&dyn Authenticator, Result<&str, AuthFailure>) = match (
             &self.simple_jwt,
             headers.get(simple_jwt::HEADER),
             &self.hydra,
             headers.get(AUTHORIZATION),
         ) {
-            (Some(simple), Some(value), _, _) => (simple.as_ref(), header_text(value)?),
-            (_, _, Some(hydra), Some(value)) => (hydra.as_ref(), bearer_token(value)?),
-            _ => return Err(auth_failure(StatusCode::UNAUTHORIZED, "Missing token")),
+            (Some(simple), Some(value), _, _) => (simple.as_ref(), header_text(value)),
+            (_, _, Some(hydra), Some(value)) => (hydra.as_ref(), bearer_token(value)),
+            _ => {
+                return (
+                    "none",
+                    Err(auth_failure(StatusCode::UNAUTHORIZED, "Missing token")),
+                )
+            }
+        };
+        let method = authenticator.scheme().metric_label();
+        let token = match token {
+            Ok(token) => token,
+            Err(failure) => return (method, Err(failure)),
         };
         tracing::debug!("Extracting server from path: {}", path);
         let server = extract_server_from_path(path);
         tracing::debug!("Extracted server: {}", server);
-        authenticator.authenticate(token, &server).await.map(Some)
+        (method, authenticator.authenticate(token, &server).await)
     }
 
     /// The `/health` `auth` field: present in open mode and when Hydra is

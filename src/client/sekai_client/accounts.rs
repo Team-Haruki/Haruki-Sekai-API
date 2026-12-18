@@ -413,7 +413,7 @@ impl SekaiClient {
     pub(super) fn invalidate_sessions_except(&self, keep: Option<&AccountSession>) {
         for session in self.sessions.read().iter() {
             if keep.is_none_or(|kept| kept.key() != session.key()) {
-                session.invalidate();
+                session.invalidate_for_switch();
             }
         }
     }

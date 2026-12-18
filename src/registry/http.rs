@@ -1917,6 +1917,31 @@ mod tests {
             ),
             1
         );
+
+        // A restarted registry reports the recorded publish time before it
+        // publishes anything itself.
+        let generated_at = registry
+            .state
+            .current(ServerRegion::Jp)
+            .await
+            .unwrap()
+            .unwrap()
+            .generated_at;
+        let expected = chrono::DateTime::parse_from_rfc3339(&generated_at)
+            .unwrap()
+            .timestamp() as f64;
+        let restarted = testing::capture();
+        let registry = Arc::new(Registry::new(registry.config.clone(), HashMap::new()));
+        registry.publish_missing().await;
+        assert_eq!(
+            restarted.gauge(names::REGISTRY_LAST_PUBLISH, &[jp]),
+            Some(expected)
+        );
+        assert_eq!(
+            restarted.counter(names::REGISTRY_PUBLISHES, &[jp, ("outcome", "published")]),
+            0,
+            "nothing was published again"
+        );
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -2819,6 +2844,8 @@ mod tests {
 
     #[tokio::test]
     async fn current_follows_the_app_identity_without_a_master_update() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
         let root = temp_dir();
         let owner_version = Arc::new(parking_lot::Mutex::new(String::new()));
         let set_owner = |app_version: &str, app_hash: &str| {
@@ -2884,6 +2911,30 @@ mod tests {
         assert_eq!(body["contentHash"], first["contentHash"]);
         assert_eq!(body["dataVersion"], first["dataVersion"]);
         assert_ne!(tag, first_tag);
+        // Counted as an app-identity publish (it moves the last-publish
+        // time too), the sync before it as up to date.
+        let jp = ("region", "jp");
+        let publishes = |kind, outcome| {
+            capture.counter(
+                names::REGISTRY_PUBLISHES,
+                &[jp, ("kind", kind), ("outcome", outcome)],
+            )
+        };
+        assert_eq!(publishes("master", "published"), 1);
+        assert_eq!(publishes("app_identity", "published"), 1);
+        let syncs = |result| capture.counter(names::MASTER_SYNCS, &[jp, ("result", result)]);
+        assert_eq!((syncs("synced"), syncs("up_to_date")), (1, 1));
+        assert!(capture.counter(names::MASTER_SYNC_BUNDLE_BYTES, &[jp]) > 0);
+        assert!(capture
+            .gauge(names::MASTER_SYNC_LAST_SUCCESS, &[jp])
+            .is_some());
+        assert_eq!(
+            capture.gauge(
+                names::MASTER_DATA_VERSION,
+                &[jp, ("data_version", "9.0.0.1")]
+            ),
+            Some(1.0)
+        );
         let resp = client
             .get(format!("{base}/v1/master/jp/current"))
             .header("if-none-match", &first_tag)

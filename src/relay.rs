@@ -7,9 +7,14 @@
 //! so the relay never sees a session token, a request, or a response, and it
 //! holds no accounts and no keys. It is not a general proxy: no plain HTTP
 //! forwarding, no other hosts, no other ports.
+//!
+//! The one other request it answers is `GET /metrics` (Prometheus, the
+//! `haruki_sekai_relay_*` metrics), gated by the `metrics` capability token
+//! ([`Relay::with_metrics_tokens`]; 404 without one).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::config::EgressRelayConfig;
+use crate::telemetry;
 
 /// Upper bound for the CONNECT request head.
 const MAX_HEAD_BYTES: usize = 8 * 1024;
@@ -40,6 +46,8 @@ pub struct Relay {
     token: String,
     /// Lowercased `host:port` targets.
     allowed: Vec<String>,
+    /// Bearer tokens `GET /metrics` accepts; none: it answers 404.
+    metrics_tokens: Vec<String>,
 }
 
 impl Relay {
@@ -65,7 +73,15 @@ impl Relay {
         Ok(Self {
             token: config.token.clone(),
             allowed,
+            metrics_tokens: Vec::new(),
         })
+    }
+
+    /// Answer `GET /metrics` for a bearer of one of `tokens` (empty ones are
+    /// ignored; with none left it stays 404).
+    pub fn with_metrics_tokens(mut self, tokens: Vec<String>) -> Self {
+        self.metrics_tokens = tokens.into_iter().filter(|t| !t.is_empty()).collect();
+        self
     }
 
     fn authorized(&self, header: Option<&str>) -> bool {
@@ -131,6 +147,7 @@ pub async fn serve(
             Ok((stream, peer)) => {
                 let Ok(permit) = tunnels.clone().try_acquire_owned() else {
                     warn!("Relay at {} tunnels, refusing {}", MAX_TUNNELS, peer);
+                    telemetry::relay_tunnel("over_capacity");
                     continue;
                 };
                 enable_keepalive(&stream);
@@ -158,22 +175,38 @@ async fn reject(stream: &mut TcpStream, status: &str, extra: &str) -> std::io::R
     stream.shutdown().await
 }
 
-/// Read up to the end of the request head. Returns the head and whatever the
-/// client already sent after it.
-async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<(String, Vec<u8>)>> {
+/// What reading a request head found.
+enum Head {
+    /// The head and whatever the client already sent after it.
+    Request(String, Vec<u8>),
+    /// The peer closed without sending a byte (a TCP port probe).
+    Closed,
+    /// Not a usable head: oversized, not UTF-8, or cut off by the peer.
+    Invalid,
+}
+
+/// Read up to the end of the request head.
+async fn read_head(stream: &mut TcpStream) -> std::io::Result<Head> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
         if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
             let rest = buffer.split_off(end + 4);
-            return Ok(String::from_utf8(buffer).ok().map(|head| (head, rest)));
+            return Ok(match String::from_utf8(buffer) {
+                Ok(head) => Head::Request(head, rest),
+                Err(_) => Head::Invalid,
+            });
         }
         if buffer.len() >= MAX_HEAD_BYTES {
-            return Ok(None);
+            return Ok(Head::Invalid);
         }
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(None);
+            return Ok(if buffer.is_empty() {
+                Head::Closed
+            } else {
+                Head::Invalid
+            });
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
@@ -181,10 +214,24 @@ async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<(String, Ve
 
 async fn handle(mut inbound: TcpStream, relay: &Relay) -> std::io::Result<()> {
     let head = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut inbound)).await {
-        Ok(Ok(Some(head))) => head,
-        Ok(Ok(None)) => return reject(&mut inbound, "400 Bad Request", "").await,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return reject(&mut inbound, "408 Request Timeout", "").await,
+        Ok(Ok(Head::Request(head, rest))) => (head, rest),
+        Ok(Ok(Head::Closed)) => {
+            // Nobody to answer.
+            telemetry::relay_tunnel("closed");
+            return Ok(());
+        }
+        Ok(Ok(Head::Invalid)) => {
+            telemetry::relay_tunnel("bad_request");
+            return reject(&mut inbound, "400 Bad Request", "").await;
+        }
+        Ok(Err(e)) => {
+            telemetry::relay_tunnel("error");
+            return Err(e);
+        }
+        Err(_) => {
+            telemetry::relay_tunnel("bad_request");
+            return reject(&mut inbound, "408 Request Timeout", "").await;
+        }
     };
     let (head, early_bytes) = head;
     let mut lines = head.split("\r\n");
@@ -193,13 +240,18 @@ async fn handle(mut inbound: TcpStream, relay: &Relay) -> std::io::Result<()> {
         request_line.next().unwrap_or_default(),
         request_line.next().unwrap_or_default(),
     );
-    let authorization = lines.find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("proxy-authorization")
-            .then_some(value)
-    });
-    if !relay.authorized(authorization) {
+    let header_lines: Vec<&str> = lines.collect();
+    let header = |wanted: &str| {
+        header_lines.iter().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case(wanted).then_some(value)
+        })
+    };
+    if method == "GET" && target.split('?').next() == Some("/metrics") {
+        return serve_metrics(&mut inbound, relay, header("authorization")).await;
+    }
+    if !relay.authorized(header("proxy-authorization")) {
+        telemetry::relay_tunnel("unauthorized");
         return reject(
             &mut inbound,
             "407 Proxy Authentication Required",
@@ -208,38 +260,99 @@ async fn handle(mut inbound: TcpStream, relay: &Relay) -> std::io::Result<()> {
         .await;
     }
     if method != "CONNECT" {
+        telemetry::relay_tunnel("bad_request");
         return reject(&mut inbound, "405 Method Not Allowed", "Allow: CONNECT\r\n").await;
     }
     if !relay.allows(target) {
         warn!("Relay refused a tunnel to {}", target);
+        telemetry::relay_tunnel("forbidden");
         return reject(&mut inbound, "403 Forbidden", "").await;
     }
-    let mut outbound = match tokio::time::timeout(DIAL_TIMEOUT, dial(target)).await {
+    let dial_started = Instant::now();
+    let dialled = tokio::time::timeout(DIAL_TIMEOUT, dial(target)).await;
+    let timed_out = match &dialled {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(e.kind() == std::io::ErrorKind::TimedOut),
+        Err(_) => Some(true),
+    };
+    let dial_result = match timed_out {
+        None => "ok",
+        Some(true) => "timeout",
+        Some(false) => "unreachable",
+    };
+    telemetry::relay_dial(dial_result, dial_started.elapsed());
+    let mut outbound = match dialled {
         Ok(Ok(stream)) => stream,
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-            warn!("Relay timed out reaching {}", target);
-            return reject(&mut inbound, "504 Gateway Timeout", "").await;
-        }
-        Ok(Err(e)) => {
+        Ok(Err(e)) if e.kind() != std::io::ErrorKind::TimedOut => {
             warn!("Relay could not reach {}: {}", target, e);
+            telemetry::relay_tunnel("unreachable");
             return reject(&mut inbound, "502 Bad Gateway", "").await;
         }
-        Err(_) => {
+        Ok(Err(_)) | Err(_) => {
             warn!("Relay timed out reaching {}", target);
+            telemetry::relay_tunnel("timeout");
             return reject(&mut inbound, "504 Gateway Timeout", "").await;
         }
     };
     let _ = inbound.set_nodelay(true);
     let _ = outbound.set_nodelay(true);
     enable_keepalive(&outbound);
+    telemetry::relay_tunnel("established");
+    let _open = OpenTunnel::new();
     inbound
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
     if !early_bytes.is_empty() {
         outbound.write_all(&early_bytes).await?;
+        telemetry::relay_bytes("upstream", early_bytes.len() as u64);
     }
-    pipe(inbound, outbound, DRAIN_TIMEOUT).await;
+    let (upstream, downstream) = pipe(inbound, outbound, DRAIN_TIMEOUT).await;
+    telemetry::relay_bytes("upstream", upstream);
+    telemetry::relay_bytes("downstream", downstream);
     Ok(())
+}
+
+/// Counts one open tunnel in `haruki_sekai_relay_open_tunnels` while it
+/// lives.
+struct OpenTunnel;
+
+impl OpenTunnel {
+    fn new() -> Self {
+        telemetry::relay_open_tunnels(1.0);
+        Self
+    }
+}
+
+impl Drop for OpenTunnel {
+    fn drop(&mut self) {
+        telemetry::relay_open_tunnels(-1.0);
+    }
+}
+
+/// `GET /metrics` on the relay's listener: 404 without a metrics token, 401
+/// unless `authorization` is `Bearer <token>`, else the text exposition.
+async fn serve_metrics(
+    stream: &mut TcpStream,
+    relay: &Relay,
+    authorization: Option<&str>,
+) -> std::io::Result<()> {
+    if relay.metrics_tokens.is_empty() {
+        return reject(stream, "404 Not Found", "").await;
+    }
+    let authorization = authorization.map(str::trim);
+    if !sekai_http::telemetry::bearer_authorized(&relay.metrics_tokens, authorization) {
+        return reject(stream, "401 Unauthorized", "").await;
+    }
+    let body = sekai_http::telemetry::render_installed();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        sekai_http::telemetry::CONTENT_TYPE,
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.shutdown().await
 }
 
 /// Connect to `target`, giving each resolved address a bounded attempt. A
@@ -264,16 +377,19 @@ async fn dial(target: &str) -> std::io::Result<TcpStream> {
 
 /// Copy both directions until both are done. Once one direction reaches EOF
 /// (or fails) its write side is shut down and the other direction gets
-/// `drain` to finish.
-async fn pipe(mut inbound: TcpStream, mut outbound: TcpStream, drain: Duration) {
+/// `drain` to finish. Returns the bytes copied upstream (inbound to
+/// outbound) and downstream, a direction cut off by the drain included up
+/// to where it was cut.
+async fn pipe(mut inbound: TcpStream, mut outbound: TcpStream, drain: Duration) -> (u64, u64) {
     let (mut inbound_read, mut inbound_write) = inbound.split();
     let (mut outbound_read, mut outbound_write) = outbound.split();
+    let (up_bytes, down_bytes) = (AtomicU64::new(0), AtomicU64::new(0));
     let upstream = async {
-        let _ = tokio::io::copy(&mut inbound_read, &mut outbound_write).await;
+        copy_counted(&mut inbound_read, &mut outbound_write, &up_bytes).await;
         let _ = outbound_write.shutdown().await;
     };
     let downstream = async {
-        let _ = tokio::io::copy(&mut outbound_read, &mut inbound_write).await;
+        copy_counted(&mut outbound_read, &mut inbound_write, &down_bytes).await;
         let _ = inbound_write.shutdown().await;
     };
     tokio::pin!(upstream, downstream);
@@ -284,6 +400,34 @@ async fn pipe(mut inbound: TcpStream, mut outbound: TcpStream, drain: Duration) 
         _ = &mut downstream => {
             let _ = tokio::time::timeout(drain, &mut upstream).await;
         }
+    }
+    (
+        up_bytes.load(Ordering::Relaxed),
+        down_bytes.load(Ordering::Relaxed),
+    )
+}
+
+/// Size of a tunnel direction's copy buffer (`tokio::io::copy`'s).
+const COPY_BUFFER: usize = 8 * 1024;
+
+/// Copy `reader` to `writer` until EOF or an error, adding every byte
+/// written to `copied` as it goes (so a copy cut off midway still counts
+/// what it moved).
+async fn copy_counted<R, W>(reader: &mut R, writer: &mut W, copied: &AtomicU64)
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        if writer.write_all(&buffer[..read]).await.is_err() {
+            return;
+        }
+        copied.fetch_add(read as u64, Ordering::Relaxed);
     }
 }
 
@@ -439,6 +583,113 @@ mod tests {
             .starts_with("HTTP/1.1 400 Bad Request"));
         relay_task.abort();
         target_task.abort();
+    }
+
+    // Every way a connection ends is counted, and the tunnel's bytes in
+    // both directions once it closes.
+    #[tokio::test]
+    async fn tunnels_are_counted_by_result_with_their_bytes() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let (target, target_task) = spawn_target().await;
+        let (relay, relay_task) = spawn_relay(&[&target]).await;
+        let auth = basic("relay", "relay-token");
+        let request = format!("GET / HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+        let answer = exchange(
+            &relay,
+            &format!("CONNECT {target} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n{request}"),
+            "through the tunnel",
+        )
+        .await;
+        assert!(answer.contains("through the tunnel"));
+        for request in [
+            format!("CONNECT {target} HTTP/1.1\r\n\r\n"),
+            format!("CONNECT 127.0.0.1:1 HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"),
+            format!("GET / HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"),
+        ] {
+            exchange(&relay, &request, "\r\n\r\n").await;
+        }
+        // The tunnel task records its bytes after both sides closed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while capture.counter(names::RELAY_BYTES, &[("direction", "downstream")]) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tunnel bytes recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A port probe: connect and close without a byte.
+        drop(TcpStream::connect(&relay).await.unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while capture.counter(names::RELAY_TUNNELS, &[("result", "closed")]) == 0 {
+            assert!(std::time::Instant::now() < deadline, "probe counted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let tunnels = |result| capture.counter(names::RELAY_TUNNELS, &[("result", result)]);
+        assert_eq!(tunnels("closed"), 1);
+        assert_eq!(tunnels("established"), 1);
+        assert_eq!(tunnels("unauthorized"), 1);
+        assert_eq!(tunnels("forbidden"), 1);
+        assert_eq!(tunnels("bad_request"), 1);
+        assert_eq!(
+            capture.counter(names::RELAY_BYTES, &[("direction", "upstream")]),
+            request.len() as u64
+        );
+        assert_eq!(
+            capture.histogram_count(names::RELAY_DIAL_DURATION, &[("result", "ok")]),
+            1
+        );
+        assert_eq!(capture.gauge(names::RELAY_OPEN_TUNNELS, &[]), Some(0.0));
+        relay_task.abort();
+        target_task.abort();
+    }
+
+    // `GET /metrics` on the relay: 404 without a metrics token, 401 without
+    // the right bearer (the relay token is not one), else the exposition.
+    #[tokio::test]
+    async fn metrics_are_served_to_a_metrics_bearer_only() {
+        let (closed, closed_task) = spawn_relay(&["game.example"]).await;
+        let answer = exchange(&closed, "GET /metrics HTTP/1.1\r\n\r\n", "\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 404 Not Found"), "{answer}");
+        closed_task.abort();
+
+        let relay = Arc::new(
+            Relay::new(&config(&["game.example"]))
+                .unwrap()
+                .with_metrics_tokens(vec![String::new(), "scrape".to_string()]),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(serve(listener, relay, std::future::pending()));
+        for auth in [
+            "",
+            "Authorization: Bearer relay-token\r\n",
+            "Authorization: scrape\r\n",
+        ] {
+            let answer = exchange(
+                &address,
+                &format!("GET /metrics HTTP/1.1\r\n{auth}\r\n"),
+                "\r\n\r\n",
+            )
+            .await;
+            assert!(answer.starts_with("HTTP/1.1 401 Unauthorized"), "{answer}");
+        }
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        stream
+            .write_all(b"GET /metrics?x=1 HTTP/1.1\r\nauthorization:  Bearer scrape\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.contains("Content-Type: text/plain; version=0.0.4"));
+        assert!(answer.contains("Cache-Control: no-store"));
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains(&format!("Content-Length: {}", body.len())));
+        task.abort();
     }
 
     // A client that closes its side while the target stays open and silent

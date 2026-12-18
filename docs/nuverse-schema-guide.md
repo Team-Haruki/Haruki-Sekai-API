@@ -48,17 +48,26 @@ chosen by the major.minor of the region's data version:
 
 A set whose bundle cannot be loaded (corrupt, truncated) is logged, counted
 (`haruki_sekai_nuverse_schema_reloads_total{result="failed"}`) and passed over for the next in
-this order, so one broken set does not take the region down; the choice is retried after 60 s.
-Only when no set can be loaded does a region fail to start.
+this order, so one broken set does not take the region down; the choice is retried after 60 s
+(also when it was made while the data version was unknown). Only when no set can be loaded does
+a region fail to start.
 
-At startup the version comes from the version file's `dataVersion`. Later, API responses are
-restored with the set for the data version the region sends (`X-Data-Version`; a login moves it
-first): when that reaches another major.minor the directory is scanned again, so a set added to a
-mounted directory is found then. Requests arriving while that scan runs keep the loaded bundle
-instead of waiting for it. When no set can be loaded the current one stays (an error log,
-`result="failed"`, retried after 60 s). A master update is decoded with the set for the data
-version it produces, without moving the region's selection: API responses keep the set of the
-data they are in until the region sends the new version.
+At startup the version comes from the version file's `dataVersion`. Later, the region's selection
+follows the data version it sends (`X-Data-Version`; a login moves it first): when that reaches
+another major.minor the directory is scanned again, so a set added to a mounted directory is
+found then. Requests answered while that scan runs wait for it (one scan, never the other
+version's bundle). When no set can be loaded the current one stays (an error log,
+`result="failed"`, retried after 60 s). An API response is restored with the set for the data
+version its request was sent with: one sent before a login moved the region restores with the
+set the switch replaced (or one loaded for its version), so a 6.0 body never meets the 6.4
+schema. A master update is decoded with the set for the data version it produces, without moving
+the region's selection; a second-best choice for that version is reused only until its retry is
+due, so a repaired set is picked up. `haruki_sekai_nuverse_schema_stale` judges the region's
+selection against the version it sends now, never a response's version.
+
+The startup check (`strict_config`, docs/configuration.md) reports a `nuverse_schema_bundles_dir`
+set on JP/EN (ignored there), and one (or a `nuverse_schema_bundle_path` naming a directory) that
+cannot be read or holds no set on a region that loads its bundle.
 
 **Switching a region from a file to a directory is not always a no-op.** The directory picks by
 the region's data version, so a region whose data is still below the set its file names (KR on

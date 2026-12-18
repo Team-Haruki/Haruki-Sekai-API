@@ -43,6 +43,10 @@ pub mod names {
 
     pub const API_LOCK_WAIT: &str = "haruki_sekai_api_lock_wait_seconds";
     pub const API_LOCK_WAITERS: &str = "haruki_sekai_api_lock_waiters";
+    pub const LOGIN_LOCK_WAIT: &str = "haruki_sekai_login_lock_wait_seconds";
+    pub const LOGIN_LOCK_WAITERS: &str = "haruki_sekai_login_lock_waiters";
+    pub const IMAGE_SLOT_WAIT: &str = "haruki_sekai_image_slot_wait_seconds";
+    pub const IMAGE_SLOT_WAITERS: &str = "haruki_sekai_image_slot_waiters";
     pub const GAME_API_REQUESTS: &str = "haruki_sekai_game_api_requests_total";
     pub const GAME_API_DURATION: &str = "haruki_sekai_game_api_duration_seconds";
     pub const GAME_HTTP_REQUESTS: &str = "haruki_sekai_game_http_requests_total";
@@ -67,6 +71,13 @@ pub mod names {
     pub const MASTER_BACKOFF_UNTIL: &str = "haruki_sekai_master_backoff_until_timestamp_seconds";
     pub const ASSET_UPDATER_CALLS: &str = "haruki_sekai_asset_updater_calls_total";
 
+    pub const MASTER_SYNCS: &str = "haruki_sekai_master_syncs_total";
+    pub const MASTER_SYNC_FAILURES: &str = "haruki_sekai_master_sync_failures_total";
+    pub const MASTER_SYNC_DURATION: &str = "haruki_sekai_master_sync_duration_seconds";
+    pub const MASTER_SYNC_BUNDLE_BYTES: &str = "haruki_sekai_master_sync_bundle_bytes_total";
+    pub const MASTER_SYNC_LAST_SUCCESS: &str =
+        "haruki_sekai_master_sync_last_success_timestamp_seconds";
+
     pub const REGISTRY_PUBLISHES: &str = "haruki_sekai_registry_publishes_total";
     pub const REGISTRY_LAST_PUBLISH: &str = "haruki_sekai_registry_last_publish_timestamp_seconds";
     pub const REGISTRY_BLOB_READ_ERRORS: &str = "haruki_sekai_registry_blob_read_errors_total";
@@ -83,13 +94,20 @@ pub mod names {
     pub const NUVERSE_SCHEMA_BUNDLE: &str = "haruki_sekai_nuverse_schema_bundle_info";
     pub const NUVERSE_SCHEMA_STALE: &str = "haruki_sekai_nuverse_schema_stale";
     pub const NUVERSE_SCHEMA_RELOADS: &str = "haruki_sekai_nuverse_schema_reloads_total";
+
+    pub const AUTH_REQUESTS: &str = "haruki_sekai_auth_requests_total";
+
+    pub const RELAY_TUNNELS: &str = "haruki_sekai_relay_tunnels_total";
+    pub const RELAY_OPEN_TUNNELS: &str = "haruki_sekai_relay_open_tunnels";
+    pub const RELAY_DIAL_DURATION: &str = "haruki_sekai_relay_dial_seconds";
+    pub const RELAY_BYTES: &str = "haruki_sekai_relay_bytes_total";
 }
 
-/// Buckets of request-scale histograms (game calls, lock waits).
+/// Buckets of request-scale histograms (game calls, lock waits, relay dials).
 const LATENCY_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
-/// Buckets of run-scale histograms (master production, ingest).
+/// Buckets of run-scale histograms (master production and sync, ingest).
 const RUN_BUCKETS: &[f64] = &[0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0];
 
 /// Install the process-wide Prometheus recorder (once; later calls return the
@@ -99,7 +117,11 @@ pub fn install(binary: &'static str) -> PrometheusHandle {
     let handle = sekai_http::telemetry::install(&[
         (names::GAME_API_DURATION, LATENCY_BUCKETS),
         (names::API_LOCK_WAIT, LATENCY_BUCKETS),
+        (names::LOGIN_LOCK_WAIT, LATENCY_BUCKETS),
+        (names::IMAGE_SLOT_WAIT, LATENCY_BUCKETS),
+        (names::RELAY_DIAL_DURATION, LATENCY_BUCKETS),
         (names::MASTER_RUN_DURATION, RUN_BUCKETS),
+        (names::MASTER_SYNC_DURATION, RUN_BUCKETS),
         (names::INGEST_RUN_DURATION, RUN_BUCKETS),
     ]);
     gauge!(names::BUILD_INFO, "binary" => binary, "version" => env!("CARGO_PKG_VERSION")).set(1.0);
@@ -121,6 +143,19 @@ pub fn metrics_tokens(backend: &crate::config::BackendConfig, fallback: &str) ->
         vec![fallback.to_string()]
     } else {
         accepted.into_iter().map(str::to_string).collect()
+    }
+}
+
+/// The tokens the egress relay's `GET /metrics` accepts: the `metrics`
+/// capability token only. Never the legacy all-capability
+/// `backend.internal_token` (a relay must not hold the admin token) and
+/// never the relay token (it grants tunnels). Empty when unset: 404.
+pub fn relay_metrics_tokens(backend: &crate::config::BackendConfig) -> Vec<String> {
+    let token = backend.internal_tokens.metrics.trim();
+    if token.is_empty() {
+        Vec::new()
+    } else {
+        vec![token.to_string()]
     }
 }
 
@@ -171,16 +206,51 @@ pub fn endpoint_kind(path: &str) -> &'static str {
 
 // ---- game client ---------------------------------------------------------
 
-pub fn login_attempt(region: ServerRegion) {
-    counter!(names::LOGIN_ATTEMPTS, "region" => region.as_str()).increment(1);
+/// What a login request sent to the game was for (the `purpose` label of
+/// the login counters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginPurpose {
+    /// A login that serves calls: an account load, a relogin, a login
+    /// before first use.
+    Serving,
+    /// A version-check login (the producer's check, `/internal/login-probe`).
+    VersionCheck,
+    /// An egress probe: a standby route during a failover evaluation, or the
+    /// primary during a failback check.
+    EgressProbe,
 }
 
-pub fn login_result(region: ServerRegion, result: &Result<(), &AppError>) {
+impl LoginPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::VersionCheck => "version_check",
+            Self::EgressProbe => "egress_probe",
+        }
+    }
+}
+
+pub fn login_attempt(region: ServerRegion, purpose: LoginPurpose) {
+    counter!(
+        names::LOGIN_ATTEMPTS,
+        "region" => region.as_str(),
+        "purpose" => purpose.as_str()
+    )
+    .increment(1);
+}
+
+pub fn login_result(region: ServerRegion, purpose: LoginPurpose, result: &Result<(), &AppError>) {
     match result {
-        Ok(()) => counter!(names::LOGIN_SUCCESS, "region" => region.as_str()).increment(1),
+        Ok(()) => counter!(
+            names::LOGIN_SUCCESS,
+            "region" => region.as_str(),
+            "purpose" => purpose.as_str()
+        )
+        .increment(1),
         Err(error) => counter!(
             names::LOGIN_FAILURES,
             "region" => region.as_str(),
+            "purpose" => purpose.as_str(),
             "reason" => login_failure_reason(error)
         )
         .increment(1),
@@ -218,8 +288,12 @@ pub enum ReloginTrigger {
     Cookies,
     /// A Provider credential was re-read after a rejected login.
     Provider,
-    /// A session without a usable token logged in before its first call.
+    /// A session without a usable token logged in before its first call
+    /// (a standby's account, a Provider account, a failed load).
     FirstUse,
+    /// A session logged in again because the region switched egress routes
+    /// (its token belongs to the route it left).
+    EgressSwitch,
 }
 
 impl ReloginTrigger {
@@ -230,6 +304,7 @@ impl ReloginTrigger {
             Self::Cookies => "xml403",
             Self::Provider => "provider",
             Self::FirstUse => "first_use",
+            Self::EgressSwitch => "egress_switch",
         }
     }
 }
@@ -278,19 +353,85 @@ pub fn egress_probe(region: ServerRegion, route: &str, kind: &'static str, succe
     .increment(1);
 }
 
-/// Tracks one caller queued on an account's api lock: the waiter gauge
-/// counts it until the guard is dropped (lock taken or call cancelled).
+/// One of an account's locks a caller can queue on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountLock {
+    /// The api lock: every game call, login and token rotation.
+    Api,
+    /// The login lock: relogins and egress probes, taken before the api lock.
+    Login,
+    /// The image slot a CP image fetch holds while it waits for the api lock.
+    Image,
+}
+
+impl AccountLock {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Api => (names::API_LOCK_WAIT, names::API_LOCK_WAITERS),
+            Self::Login => (names::LOGIN_LOCK_WAIT, names::LOGIN_LOCK_WAITERS),
+            Self::Image => (names::IMAGE_SLOT_WAIT, names::IMAGE_SLOT_WAITERS),
+        }
+    }
+}
+
+/// Why a caller takes an account lock (the `purpose` label of the lock
+/// metrics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockPurpose {
+    /// A game API call.
+    Call,
+    /// A CP image fetch.
+    Image,
+    /// A login before a session's first use (or after an egress switch).
+    FirstUse,
+    /// A recovery: a relogin after 403/426, the versions read after it.
+    Recovery,
+    /// An account load's login.
+    Load,
+    /// A version-check login.
+    VersionCheck,
+    /// Standby probes after a route failure.
+    Failover,
+    /// The periodic check of the primary route.
+    Failback,
+    /// A Provider credential swap.
+    Credential,
+}
+
+impl LockPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Image => "image",
+            Self::FirstUse => "first_use",
+            Self::Recovery => "recovery",
+            Self::Load => "load",
+            Self::VersionCheck => "version_check",
+            Self::Failover => "failover",
+            Self::Failback => "failback",
+            Self::Credential => "credential",
+        }
+    }
+}
+
+/// Tracks one caller queued on an account lock: the waiter gauge counts it
+/// until the guard is dropped (lock taken or call cancelled).
 pub struct LockWait {
     region: ServerRegion,
+    lock: AccountLock,
+    purpose: LockPurpose,
     started: std::time::Instant,
     done: bool,
 }
 
 impl LockWait {
-    pub fn start(region: ServerRegion) -> Self {
-        gauge!(names::API_LOCK_WAITERS, "region" => region.as_str()).increment(1.0);
+    pub fn start(region: ServerRegion, lock: AccountLock, purpose: LockPurpose) -> Self {
+        let (_, waiters) = lock.names();
+        gauge!(waiters, "region" => region.as_str(), "purpose" => purpose.as_str()).increment(1.0);
         Self {
             region,
+            lock,
+            purpose,
             started: std::time::Instant::now(),
             done: false,
         }
@@ -298,7 +439,8 @@ impl LockWait {
 
     /// The lock was taken: record the wait.
     pub fn acquired(mut self) {
-        histogram!(names::API_LOCK_WAIT, "region" => self.region.as_str())
+        let (wait, _) = self.lock.names();
+        histogram!(wait, "region" => self.region.as_str(), "purpose" => self.purpose.as_str())
             .record(self.started.elapsed().as_secs_f64());
         self.finish();
     }
@@ -306,7 +448,13 @@ impl LockWait {
     fn finish(&mut self) {
         if !self.done {
             self.done = true;
-            gauge!(names::API_LOCK_WAITERS, "region" => self.region.as_str()).decrement(1.0);
+            let (_, waiters) = self.lock.names();
+            gauge!(
+                waiters,
+                "region" => self.region.as_str(),
+                "purpose" => self.purpose.as_str()
+            )
+            .decrement(1.0);
         }
     }
 }
@@ -315,6 +463,19 @@ impl Drop for LockWait {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// Await `acquire` (taking one of an account's locks), recording the wait.
+pub async fn timed_lock<F: std::future::Future>(
+    region: ServerRegion,
+    lock: AccountLock,
+    purpose: LockPurpose,
+    acquire: F,
+) -> F::Output {
+    let wait = LockWait::start(region, lock, purpose);
+    let guard = acquire.await;
+    wait.acquired();
+    guard
 }
 
 pub fn game_api_call<T>(
@@ -489,8 +650,11 @@ pub fn master_run(region: ServerRegion, result: MasterRunResult, duration: Durat
 static PUBLISHED_VERSIONS: LazyLock<Mutex<HashMap<ServerRegion, String>>> =
     LazyLock::new(Mutex::default);
 
-/// Info-style gauge: the published data version carries 1, the version it
-/// replaced (in this process) drops to 0.
+/// Info-style gauge: the region's data version (the version file's) carries
+/// 1; the version it replaced (in this process) drops to 0, and an `_info`
+/// series at 0 is left out of `/metrics` (`sekai_http::telemetry`), so the
+/// old series disappears. Set from the version file at every check and sync,
+/// so it is there right after a restart, and on every publish.
 pub fn master_data_version(region: ServerRegion, data_version: &str) {
     set_data_version(&PUBLISHED_VERSIONS, region, data_version);
 }
@@ -500,6 +664,9 @@ fn set_data_version(
     region: ServerRegion,
     data_version: &str,
 ) {
+    if data_version.trim().is_empty() {
+        return;
+    }
     let previous = published.lock().insert(region, data_version.to_string());
     if let Some(previous) = previous.filter(|p| p != data_version) {
         gauge!(names::MASTER_DATA_VERSION, "region" => region.as_str(), "data_version" => previous)
@@ -537,6 +704,58 @@ pub fn master_producer_state(
         .set(backoff_until_ms.map_or(0.0, |ms| ms as f64 / 1000.0));
 }
 
+// ---- master sync ---------------------------------------------------------
+
+/// Outcome of one `MasterSyncer::sync_once`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MasterSyncResult {
+    /// A bundle was pulled and applied.
+    Synced,
+    /// The owner had nothing new (the export backfill and git may still run).
+    UpToDate,
+    /// Another sync of the region was running; this trigger was folded into it.
+    Skipped,
+    Failed,
+}
+
+impl MasterSyncResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::UpToDate => "up_to_date",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One sync from the region's owner. `failed_step` (with
+/// [`MasterSyncResult::Failed`]): `owner_version`, `identity`, `bundle`,
+/// `publish`.
+pub fn master_sync(
+    region: ServerRegion,
+    result: MasterSyncResult,
+    failed_step: Option<&'static str>,
+    duration: Duration,
+) {
+    let r = region.as_str();
+    counter!(names::MASTER_SYNCS, "region" => r, "result" => result.as_str()).increment(1);
+    if result == MasterSyncResult::Skipped {
+        return;
+    }
+    histogram!(names::MASTER_SYNC_DURATION, "region" => r).record(duration.as_secs_f64());
+    match failed_step {
+        Some(step) => {
+            counter!(names::MASTER_SYNC_FAILURES, "region" => r, "step" => step).increment(1)
+        }
+        None => gauge!(names::MASTER_SYNC_LAST_SUCCESS, "region" => r).set(unix_secs()),
+    }
+}
+
+pub fn master_sync_bundle_bytes(region: ServerRegion, bytes: u64) {
+    counter!(names::MASTER_SYNC_BUNDLE_BYTES, "region" => region.as_str()).increment(bytes);
+}
+
 /// One asset-updater notification outcome: `ok`, `error_status`,
 /// `disabled` (409 "is disabled"), `busy_gave_up` (409 after every retry),
 /// `network_error`, `already_running` (the same version's calls were still
@@ -548,13 +767,26 @@ pub fn asset_updater_call(region: ServerRegion, outcome: &'static str) {
 
 // ---- registry ------------------------------------------------------------
 
+/// `kind`: `master` (a publish of the master directory) or `app_identity`
+/// (`current` re-recorded with a new app identity, the files unchanged);
 /// `outcome`: `published` (new `current`), `unchanged`, `failed`.
-pub fn registry_publish(region: ServerRegion, outcome: &'static str) {
-    counter!(names::REGISTRY_PUBLISHES, "region" => region.as_str(), "outcome" => outcome)
-        .increment(1);
+pub fn registry_publish(region: ServerRegion, kind: &'static str, outcome: &'static str) {
+    counter!(
+        names::REGISTRY_PUBLISHES,
+        "region" => region.as_str(),
+        "kind" => kind,
+        "outcome" => outcome
+    )
+    .increment(1);
     if outcome == "published" {
-        gauge!(names::REGISTRY_LAST_PUBLISH, "region" => region.as_str()).set(unix_secs());
+        registry_last_publish(region, unix_secs());
     }
+}
+
+/// The unix time `current` last changed: set by every publish, and at
+/// startup from the recorded `current` (its `generatedAt`).
+pub fn registry_last_publish(region: ServerRegion, at_secs: f64) {
+    gauge!(names::REGISTRY_LAST_PUBLISH, "region" => region.as_str()).set(at_secs);
 }
 
 /// `op`: `file` (one blob) or `bundle` (a whole manifest's blobs).
@@ -596,11 +828,22 @@ pub fn ingest_run_duration(region: ServerRegion, duration: Duration) {
 
 // ---- Nuverse restoration -------------------------------------------------
 
-static WARNED: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Mutex::default);
+/// Master tables and record schemas already warned about (warn-once logs).
+/// Two sets so a lookup needs no key built per row.
+static WARNED_MASTER_KEYS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Mutex::default);
+static WARNED_RECORDS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Mutex::default);
 
-/// True the first time `key` is seen in this process (for warn-once logs).
-fn first_time(key: String) -> bool {
-    WARNED.lock().insert(key)
+/// True the first time `key` is seen in `warned` (for warn-once logs). Only
+/// a first sighting allocates: every later call (every further row of a
+/// streamed table) is a lookup by `&str`.
+fn first_time(warned: &Mutex<std::collections::HashSet<String>>, key: &str) -> bool {
+    let mut warned = warned.lock();
+    if warned.contains(key) {
+        return false;
+    }
+    warned.insert(key.to_owned())
 }
 
 /// A Nuverse master table the schema bundle has no entry for whose rows are
@@ -609,7 +852,7 @@ fn first_time(key: String) -> bool {
 /// Counted once per key per process (it is seen for every row of a streamed
 /// table).
 pub fn nuverse_unmapped_master_key(key: &str) {
-    if first_time(format!("master:{key}")) {
+    if first_time(&WARNED_MASTER_KEYS, key) {
         counter!(names::NUVERSE_UNMAPPED_MASTER_KEYS).increment(1);
         tracing::warn!(
             "Nuverse master table {key:?} has positional rows and no schema in the bundle; they pass through without field names"
@@ -622,7 +865,7 @@ pub fn nuverse_unmapped_master_key(key: &str) {
 pub fn nuverse_unmapped_positions(schema: Option<&str>, count: u64) {
     counter!(names::NUVERSE_UNMAPPED_POSITIONS).increment(count);
     let schema = schema.unwrap_or("<anonymous>");
-    if first_time(format!("record:{schema}")) {
+    if first_time(&WARNED_RECORDS, schema) {
         tracing::warn!(
             "Nuverse record {schema:?} has more array positions than its schema; the extra values \
              are dropped (update the schema bundle)"
@@ -666,6 +909,89 @@ pub fn nuverse_schema_stale(region: ServerRegion, stale: bool) {
 pub fn nuverse_schema_reload(region: ServerRegion, result: &'static str) {
     counter!(names::NUVERSE_SCHEMA_RELOADS, "region" => region.as_str(), "result" => result)
         .increment(1);
+}
+
+// ---- auth ----------------------------------------------------------------
+
+/// The `reason` label of a refused request: a fixed name per refusal the
+/// authenticators make (`auth`, `auth::simple_jwt`, `auth::hydra`), else
+/// the status class. Never the message itself (it can carry decoder text).
+pub fn auth_failure_reason(status: u16, message: &str) -> &'static str {
+    match message {
+        "Missing token" => "missing_token",
+        "Invalid token header" => "invalid_header",
+        "Unsupported authorization scheme" => "unsupported_scheme",
+        "Invalid token payload" => "invalid_payload",
+        "User not found" => "unknown_user",
+        "Invalid credential" => "invalid_credential",
+        "Not authorized for this server" => "server_not_granted",
+        "Client not allowed" => "client_not_allowed",
+        "Insufficient scope" => "insufficient_scope",
+        "Token signing keys unavailable" => "keys_unavailable",
+        "Token introspection unavailable" => "introspection_unavailable",
+        "Invalid token: token is not active" => "inactive_token",
+        "Database error" => "database_error",
+        m if m.starts_with("Invalid token:") && m.contains("ExpiredSignature") => "expired",
+        m if m.starts_with("Invalid token:") => "invalid_token",
+        _ => match status {
+            401 => "unauthorized",
+            403 => "forbidden",
+            500..=599 => "server_error",
+            _ => "other",
+        },
+    }
+}
+
+/// One authenticated request's verdict. `method`: `simple_jwt`, `hydra`,
+/// or `none` (no header of an enabled scheme); `rejection`: `None` when
+/// accepted, else the status and message of the refusal.
+pub fn auth_request(method: &'static str, rejection: Option<(u16, &str)>) {
+    match rejection {
+        None => counter!(
+            names::AUTH_REQUESTS,
+            "method" => method,
+            "result" => "accepted",
+            "reason" => "ok"
+        )
+        .increment(1),
+        Some((status, message)) => counter!(
+            names::AUTH_REQUESTS,
+            "method" => method,
+            "result" => "rejected",
+            "reason" => auth_failure_reason(status, message)
+        )
+        .increment(1),
+    }
+}
+
+// ---- egress relay --------------------------------------------------------
+
+/// One connection to the egress relay, by how it ended before or at the
+/// tunnel: `established`, `closed` (closed before sending anything, e.g. a
+/// port probe), `unauthorized` (407), `bad_request` (400, 405,
+/// 408: not a CONNECT, a broken or late head), `forbidden` (target not
+/// allowed), `unreachable` (502), `timeout` (504), `over_capacity` (refused
+/// at the tunnel limit), `error` (the connection failed while reading the
+/// head).
+pub fn relay_tunnel(result: &'static str) {
+    counter!(names::RELAY_TUNNELS, "result" => result).increment(1);
+}
+
+/// Tunnels currently open (copying bytes) on the relay.
+pub fn relay_open_tunnels(delta: f64) {
+    gauge!(names::RELAY_OPEN_TUNNELS).increment(delta);
+}
+
+/// How long dialling the target took (`result`: `ok`, `unreachable`,
+/// `timeout`).
+pub fn relay_dial(result: &'static str, duration: Duration) {
+    histogram!(names::RELAY_DIAL_DURATION, "result" => result).record(duration.as_secs_f64());
+}
+
+/// Bytes a finished tunnel copied: `direction` `upstream` (account node to
+/// game) or `downstream` (game to account node).
+pub fn relay_bytes(direction: &'static str, bytes: u64) {
+    counter!(names::RELAY_BYTES, "direction" => direction).increment(bytes);
 }
 
 #[cfg(test)]
@@ -885,6 +1211,14 @@ mod tests {
             metrics_tokens(&backend("internal_tokens: {game_relay: relay}"), "admin"),
             ["admin"]
         );
+        // The relay takes only the metrics capability token.
+        assert!(relay_metrics_tokens(&backend("internal_token: legacy")).is_empty());
+        assert_eq!(
+            relay_metrics_tokens(&backend(
+                "internal_token: legacy\ninternal_tokens: {metrics: scrape}"
+            )),
+            ["scrape"]
+        );
     }
 
     #[test]
@@ -943,19 +1277,249 @@ mod tests {
     #[test]
     fn lock_wait_balances_the_waiter_gauge_even_when_cancelled() {
         let capture = testing::capture();
-        let wait = LockWait::start(ServerRegion::Jp);
+        let jp = ("region", "jp");
+        let call = ("purpose", "call");
+        let wait = LockWait::start(ServerRegion::Jp, AccountLock::Api, LockPurpose::Call);
         assert_eq!(
-            capture.gauge(names::API_LOCK_WAITERS, &[("region", "jp")]),
+            capture.gauge(names::API_LOCK_WAITERS, &[jp, call]),
             Some(1.0)
         );
         wait.acquired();
-        drop(LockWait::start(ServerRegion::Jp));
+        drop(LockWait::start(
+            ServerRegion::Jp,
+            AccountLock::Api,
+            LockPurpose::Call,
+        ));
         assert_eq!(
-            capture.gauge(names::API_LOCK_WAITERS, &[("region", "jp")]),
+            capture.gauge(names::API_LOCK_WAITERS, &[jp, call]),
             Some(0.0)
         );
         assert_eq!(
-            capture.histogram_count(names::API_LOCK_WAIT, &[("region", "jp")]),
+            capture.histogram_count(names::API_LOCK_WAIT, &[jp, call]),
+            1
+        );
+    }
+
+    // Each lock has its own pair of metrics; every purpose has a label.
+    #[tokio::test]
+    async fn timed_lock_records_the_wait_of_each_lock() {
+        let capture = testing::capture();
+        let jp = ("region", "jp");
+        let value = timed_lock(
+            ServerRegion::Jp,
+            AccountLock::Login,
+            LockPurpose::Recovery,
+            async { 7 },
+        )
+        .await;
+        assert_eq!(value, 7);
+        timed_lock(
+            ServerRegion::Jp,
+            AccountLock::Image,
+            LockPurpose::Image,
+            async {},
+        )
+        .await;
+        assert_eq!(
+            capture.histogram_count(names::LOGIN_LOCK_WAIT, &[jp, ("purpose", "recovery")]),
+            1
+        );
+        assert_eq!(
+            capture.gauge(names::LOGIN_LOCK_WAITERS, &[jp, ("purpose", "recovery")]),
+            Some(0.0)
+        );
+        assert_eq!(
+            capture.histogram_count(names::IMAGE_SLOT_WAIT, &[jp, ("purpose", "image")]),
+            1
+        );
+        assert_eq!(capture.histogram_count(names::API_LOCK_WAIT, &[jp]), 0);
+        let purposes = [
+            LockPurpose::Call,
+            LockPurpose::Image,
+            LockPurpose::FirstUse,
+            LockPurpose::Recovery,
+            LockPurpose::Load,
+            LockPurpose::VersionCheck,
+            LockPurpose::Failover,
+            LockPurpose::Failback,
+            LockPurpose::Credential,
+        ]
+        .map(LockPurpose::as_str);
+        let unique: std::collections::HashSet<_> = purposes.iter().collect();
+        assert_eq!(unique.len(), purposes.len());
+        assert_eq!(
+            [
+                LoginPurpose::Serving,
+                LoginPurpose::VersionCheck,
+                LoginPurpose::EgressProbe
+            ]
+            .map(LoginPurpose::as_str),
+            ["serving", "version_check", "egress_probe"]
+        );
+        assert_eq!(ReloginTrigger::EgressSwitch.as_str(), "egress_switch");
+    }
+
+    // The data version series follows the version: an empty version is a
+    // no-op, a new one retires the old series (0, left out of /metrics).
+    #[test]
+    fn data_version_follows_the_version() {
+        let capture = testing::capture();
+        let published = Mutex::default();
+        set_data_version(&published, ServerRegion::Tw, "");
+        assert_eq!(
+            capture.gauge(names::MASTER_DATA_VERSION, &[("region", "tw")]),
+            None
+        );
+        set_data_version(&published, ServerRegion::Tw, "2.0");
+        set_data_version(&published, ServerRegion::Tw, "2.0");
+        set_data_version(&published, ServerRegion::Tw, "2.1");
+        let version = |v| {
+            capture.gauge(
+                names::MASTER_DATA_VERSION,
+                &[("region", "tw"), ("data_version", v)],
+            )
+        };
+        assert_eq!(version("2.0"), Some(0.0));
+        assert_eq!(version("2.1"), Some(1.0));
+    }
+
+    #[test]
+    fn registry_publishes_are_counted_by_kind_and_stamp_the_last_publish() {
+        let capture = testing::capture();
+        let jp = ("region", "jp");
+        registry_publish(ServerRegion::Jp, "app_identity", "unchanged");
+        assert_eq!(capture.gauge(names::REGISTRY_LAST_PUBLISH, &[jp]), None);
+        registry_publish(ServerRegion::Jp, "app_identity", "published");
+        assert_eq!(
+            capture.counter(
+                names::REGISTRY_PUBLISHES,
+                &[jp, ("kind", "app_identity"), ("outcome", "published")]
+            ),
+            1
+        );
+        assert!(capture.gauge(names::REGISTRY_LAST_PUBLISH, &[jp]).unwrap() > 1.0e9);
+        registry_last_publish(ServerRegion::Jp, 42.0);
+        assert_eq!(
+            capture.gauge(names::REGISTRY_LAST_PUBLISH, &[jp]),
+            Some(42.0)
+        );
+    }
+
+    #[test]
+    fn master_syncs_count_results_steps_and_bytes() {
+        let capture = testing::capture();
+        let kr = ("region", "kr");
+        master_sync(
+            ServerRegion::Kr,
+            MasterSyncResult::Skipped,
+            None,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            capture.histogram_count(names::MASTER_SYNC_DURATION, &[kr]),
+            0
+        );
+        master_sync(
+            ServerRegion::Kr,
+            MasterSyncResult::Failed,
+            Some("bundle"),
+            Duration::from_secs(1),
+        );
+        assert_eq!(capture.gauge(names::MASTER_SYNC_LAST_SUCCESS, &[kr]), None);
+        master_sync(
+            ServerRegion::Kr,
+            MasterSyncResult::UpToDate,
+            None,
+            Duration::from_secs(1),
+        );
+        master_sync_bundle_bytes(ServerRegion::Kr, 10);
+        assert_eq!(
+            capture.counter(names::MASTER_SYNCS, &[kr, ("result", "skipped")]),
+            1
+        );
+        assert_eq!(
+            capture.counter(names::MASTER_SYNC_FAILURES, &[kr, ("step", "bundle")]),
+            1
+        );
+        assert_eq!(
+            capture.histogram_count(names::MASTER_SYNC_DURATION, &[kr]),
+            2
+        );
+        assert!(capture
+            .gauge(names::MASTER_SYNC_LAST_SUCCESS, &[kr])
+            .is_some());
+        assert_eq!(capture.counter(names::MASTER_SYNC_BUNDLE_BYTES, &[kr]), 10);
+        assert_eq!(MasterSyncResult::Synced.as_str(), "synced");
+    }
+
+    #[test]
+    fn warn_once_sets_take_each_key_once() {
+        let warned = Mutex::default();
+        assert!(first_time(&warned, "a"));
+        assert!(!first_time(&warned, "a"));
+        assert!(first_time(&warned, "b"));
+        assert_eq!(warned.lock().len(), 2);
+    }
+
+    // Every refusal the authenticators make has a fixed reason; anything
+    // else falls back to its status class, never to the message.
+    #[test]
+    fn auth_reasons_are_bounded() {
+        for (status, message, reason) in [
+            (401, "Missing token", "missing_token"),
+            (401, "Invalid token header", "invalid_header"),
+            (
+                401,
+                "Unsupported authorization scheme",
+                "unsupported_scheme",
+            ),
+            (401, "Invalid token payload", "invalid_payload"),
+            (401, "User not found", "unknown_user"),
+            (401, "Invalid credential", "invalid_credential"),
+            (403, "Not authorized for this server", "server_not_granted"),
+            (403, "Client not allowed", "client_not_allowed"),
+            (403, "Insufficient scope", "insufficient_scope"),
+            (503, "Token signing keys unavailable", "keys_unavailable"),
+            (
+                503,
+                "Token introspection unavailable",
+                "introspection_unavailable",
+            ),
+            (401, "Invalid token: token is not active", "inactive_token"),
+            (
+                401,
+                "Invalid token: not a JWT nor an opaque token of the issuer",
+                "invalid_token",
+            ),
+            (500, "Database error", "database_error"),
+            (401, "Invalid token: ExpiredSignature", "expired"),
+            (401, "Invalid token: InvalidSignature", "invalid_token"),
+            (401, "something new", "unauthorized"),
+            (403, "something new", "forbidden"),
+            (502, "something new", "server_error"),
+            (418, "something new", "other"),
+        ] {
+            assert_eq!(auth_failure_reason(status, message), reason, "{message}");
+        }
+        let capture = testing::capture();
+        auth_request("hydra", None);
+        auth_request("simple_jwt", Some((401, "Invalid token: x")));
+        assert_eq!(
+            capture.counter(
+                names::AUTH_REQUESTS,
+                &[
+                    ("method", "hydra"),
+                    ("result", "accepted"),
+                    ("reason", "ok")
+                ]
+            ),
+            1
+        );
+        assert_eq!(
+            capture.counter(
+                names::AUTH_REQUESTS,
+                &[("method", "simple_jwt"), ("reason", "invalid_token")]
+            ),
             1
         );
     }
