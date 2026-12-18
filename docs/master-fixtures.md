@@ -21,7 +21,8 @@ HARUKI_MASTER_FIXTURES_DIR=/secure/master-fixtures \
 ```
 
 `--release` is optional but a Nuverse payload decodes much faster.
-Set `HARUKI_MASTER_FIXTURES_KEEP=<dir>` to keep each decoded directory at
+Set `HARUKI_MASTER_FIXTURES_KEEP=<dir>` (a directory of its own, never the fixtures
+directory: each `<dir>/<case>` is wiped first) to keep each decoded directory at
 `<dir>/<case>/master` instead of deleting it, for example to diff the output of
 two schema bundles (copy a case, point its `schema_bundle` at the other set,
 and compare the two kept directories). The test

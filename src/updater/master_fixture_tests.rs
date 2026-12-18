@@ -180,6 +180,13 @@ async fn run_case(case_dir: &Path) -> Vec<String> {
             std::env::temp_dir().join(format!("haruki_master_fixture_{}", uuid::Uuid::new_v4()))
         }
     };
+    // The kept directory is wiped first: never let that be a fixture case
+    // (HARUKI_MASTER_FIXTURES_KEEP pointing at the fixtures directory).
+    assert!(
+        !root.join("case.json").exists(),
+        "{KEEP_ENV} must be a directory of its own, not the fixtures directory: {} holds a case",
+        root.display()
+    );
     let _ = tokio::fs::remove_dir_all(&root).await;
     let out = root.join("master");
     tokio::fs::create_dir_all(&out).await.unwrap();

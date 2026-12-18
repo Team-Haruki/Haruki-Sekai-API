@@ -139,7 +139,9 @@ DLL already declares the position or name, so drop an entry once a newer DLL has
 
 The service warns once per table about a master table with positional rows and no schema, and
 once per record about dropped positions. Neither flag is on by default, so the committed 6.0.0
-and 6.4.0 sets regenerate byte for byte.
+and 6.4.0 bundles (`nuverse_schema_bundle.json`) regenerate byte for byte; the regenerated
+manifest also records generator settings (`resolveNestedRefs`, collisions, unresolved refs) that
+the older committed manifests predate.
 
 **Nested-type refs.** A field typed by a nested class (`MasterMysekaiFixture.MasterGridSize`,
 `UserGamedata.PaidUnitPrice`, four more) has always been written as a ref to `Outer/Inner`,

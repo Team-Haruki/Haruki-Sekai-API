@@ -111,6 +111,7 @@ var schemas = generator.Schemas
 // position, the field name and type, and where the name comes from (for example the same
 // table in a CP region, whose payload is keyed by name). Without one the extra value is
 // dropped at restore time ("more array positions than its schema").
+string[] AvroPrimitives = ["boolean", "int", "long", "float", "double", "string", "bytes"];
 var fieldAdditions = new JsonObject();
 if (options.FieldAdditions != null)
 {
@@ -133,6 +134,18 @@ if (options.FieldAdditions != null)
         {
             var position = addition!["msgpack_key"]!.GetValue<int>();
             var name = addition["name"]!.GetValue<string>();
+            var type = addition["type"];
+            if (position < 0)
+            {
+                Console.Error.WriteLine($"Field addition {record}.{name}: msgpack_key {position} is not a position (>= 0)");
+                return 1;
+            }
+            if (type?.GetValueKind() != JsonValueKind.String
+                || !AvroPrimitives.Contains(type.GetValue<string>()))
+            {
+                Console.Error.WriteLine($"Field addition {record}.{name}: type must be one of {string.Join(", ", AvroPrimitives)}");
+                return 1;
+            }
             if (fields.Any(f => f?["msgpack_key"]?.GetValueKind() == JsonValueKind.Number
                     && f["msgpack_key"]!.GetValue<int>() == position)
                 || fields.Any(f => f?["name"]?.GetValue<string>() == name))
@@ -144,7 +157,7 @@ if (options.FieldAdditions != null)
             fields.Add(new JsonObject
             {
                 ["name"] = name,
-                ["type"] = addition["type"]!.DeepClone(),
+                ["type"] = type.DeepClone(),
                 ["msgpack_key"] = position,
             });
         }
