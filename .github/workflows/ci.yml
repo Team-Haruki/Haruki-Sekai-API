@@ -64,16 +64,24 @@ jobs:
   # Single schema source (docs/schema.md): the committed schema_info.json, Ent schemas and
   # master table DDL must be exactly what tools/schemagen makes of src/models and
   # tools/schemagen/overrides.yaml. Regenerates them and fails on any change.
+  # Custom job (no template runs a generator and diffs the tree). The toolchain is pinned to
+  # tools/schemagen's rust-version so the result never depends on the runner image's Rust.
   schema:
     name: Schema drift
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.1 # tools/schemagen/Cargo.toml rust-version
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - name: Regenerate
-        run: cargo run --locked --manifest-path tools/schemagen/Cargo.toml
+        run: |
+          rustc --version
+          cargo run --locked --manifest-path tools/schemagen/Cargo.toml
       - name: Fail on drift
         run: |
           if [ -n "$(git status --porcelain)" ]; then

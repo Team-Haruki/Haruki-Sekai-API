@@ -328,8 +328,9 @@ docs/
   schema.md                – The single schema source: generator, overrides, naming rules,
                              the DDL, ENGINE_VERSION / mapping hash, Haruki-Cloud coordination
   migrations/              – DDL for ingest targets that run with `create_tables: false`:
-                             master_tables.sql (generated, idempotent, every table) — apply
-                             before shipping a schema_info.json that adds tables or columns;
+                             master_tables.sql (generated psql script, idempotent, every
+                             table; `-v dry_run=on` prints the plan only) — apply before
+                             shipping a schema_info.json that adds tables or columns;
                              the dated files are the hand-written history
 Data/registry/             – Default `registry.state_dir` (runtime, git-ignored): registry
                              JSON state (per-region manifests); music_metas blobs
@@ -1005,12 +1006,14 @@ See `docs/failover.md` for the three roles and their config. Rules:
   in the Nuverse shape `{"param1": [power by level], ...}` when every type's levels are exactly
   1..n, otherwise unchanged; `master_raw` stays the file's rows
 - Each file is staged into a temp table, then upserted `ON CONFLICT (key) … WHERE … IS DISTINCT FROM`
-  and stale keys deleted (keyless tables / no matching unique index: delete + insert). Steady runs
+  and stale keys deleted (keyless tables / no matching valid unique index: delete + insert; an
+  index still being built concurrently is not valid). Steady runs
   commit a region in one transaction per target; runs above `stage_tables`/`stage_bytes` commit
   per file (status `staging`). Checks: min_ratio (override: allow-shrink), required tables, never
   backwards; removed files are cleared after two consecutive missing versions, never protected ones
 - DB tests: `HARUKI_TEST_INGEST_DSN` (a user that may CREATE DATABASE), optional
-  `HARUKI_TEST_INGEST_MASTER_DIR` for a full-directory equivalence run
+  `HARUKI_TEST_INGEST_MASTER_DIR` for a full-directory equivalence run; the generated-DDL test
+  runs `psql` (`HARUKI_TEST_PSQL` overrides the command)
 
 ### Deprecations (`config/deprecations.rs`, `docs/deprecations.md`)
 Paths no production node uses are deprecated for one major version, then removed; never delete
@@ -1238,12 +1241,15 @@ the current `v3.24` index.
 2. Add `pub mod {name};` to `src/models.rs`
 3. Add the master file stem to `file_stems` in `tools/schemagen/overrides.yaml` (and
    `tables.<table>.unique_keys` / `indexes` when the default key does not hold for the real
-   data of all five regions)
+   data of all five regions). The stem must be in `src/testdata/master_file_stems.json`
+   (`files`: stem -> regions); add a stem new to the game there, with its regions
 4. Run `cargo run --manifest-path tools/schemagen/Cargo.toml` and commit the model, the
-   overrides and every generated file (`schema_info.json`, `ent_schemas/generated/`,
-   `docs/migrations/master_tables.sql`) together
-5. Rollout (docs/schema.md): apply `master_tables.sql` to `create_tables: false` targets, update
-   Haruki-Cloud's copy of the Ent schemas, then deploy `master_ingest`
+   overrides, the stem list and every generated file (`schema_info.json`,
+   `ent_schemas/generated/`, `docs/migrations/master_tables.sql`) together. Every file in
+   `src/models/` must define a table: one the generator cannot read fails it
+5. Rollout (docs/schema.md): apply `master_tables.sql` with psql to `create_tables: false` targets
+   (`-v dry_run=on` first: a new unique index on a table with rows rewrites that table once),
+   update Haruki-Cloud's copy of the Ent schemas, then deploy `master_ingest`
 
 ### Adding a New API Endpoint
 1. Add handler function in `src/api/apis.rs`
