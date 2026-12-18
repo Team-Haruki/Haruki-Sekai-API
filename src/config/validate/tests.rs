@@ -538,6 +538,44 @@ egress_relay:
     );
 }
 
+/// In a container the relay listens on the unspecified address and the
+/// runtime publishes the port: that is not a problem there. A public
+/// address is one everywhere, and outside a container so is 0.0.0.0.
+#[test]
+fn a_relay_in_a_container_may_listen_on_the_unspecified_address() {
+    let relay = |listen: &str| {
+        format!("backend: {{}}\negress_relay: {{listen: '{listen}', token: t, allow_hosts: [h]}}")
+    };
+    let problems = |yaml: &str, in_container: bool| -> Vec<String> {
+        load(yaml)
+            .config
+            .validate_for(Program::Relay, in_container)
+            .into_iter()
+            .map(|p| p.path)
+            .collect()
+    };
+    for listen in ["0.0.0.0:9996", "[::]:9996"] {
+        assert_eq!(
+            problems(&relay(listen), true),
+            Vec::<String>::new(),
+            "{listen}"
+        );
+        assert_eq!(
+            problems(&relay(listen), false),
+            ["egress_relay.listen"],
+            "{listen}"
+        );
+    }
+    assert_eq!(
+        problems(&relay("203.0.113.9:9996"), true),
+        ["egress_relay.listen"]
+    );
+    assert_eq!(
+        problems(&relay("100.64.0.1:9996"), true),
+        Vec::<String>::new()
+    );
+}
+
 /// The existing forwarding-to-standby warning is now a problem like the
 /// others (same wording), so strict_config refuses it too.
 #[test]
