@@ -16,10 +16,12 @@
 //!   [`select_bundle`]; a set that cannot be loaded is passed over for the
 //!   next. When the version the region sends moves to another major.minor
 //!   the directory is scanned again and the choice redone
-//!   ([`RegionSchema::store_for`]; callers meanwhile keep the loaded
-//!   bundle); a failed or second-best choice is retried a minute later. A
-//!   master being produced is decoded with the set for its own version
-//!   without moving the region's choice ([`RegionSchema::store_for_master`])
+//!   ([`RegionSchema::store_for_response`]; callers meanwhile wait for it);
+//!   a failed or second-best choice (an unknown version's too) is retried a
+//!   minute later. A response is restored with the set for the version its
+//!   request was sent with, and a master being produced with the set for
+//!   its own version, neither moving the region's choice
+//!   ([`RegionSchema::store_for_master`])
 //! - Stale: the bundle's `gameVersion` major.minor is below the data version
 //!   the region sends. It is a warning (once per change) and
 //!   `haruki_sekai_nuverse_schema_stale`, never an error: a stale bundle
@@ -278,6 +280,27 @@ type Minor = (u64, u64);
 /// known) and the data's.
 type Verdict = (Option<Minor>, Minor);
 
+/// Directory mode: a bundle loaded for another data version than the
+/// region's selection is for (the one replaced at a switch, or one loaded
+/// for a response or a master of another version).
+struct Alternate {
+    selected: Selected,
+    /// When it is not the best choice for its version: when to scan again.
+    retry_at: Option<Instant>,
+}
+
+impl Alternate {
+    /// Whether it restores data of major.minor `key` now.
+    fn serves(&self, key: Minor) -> bool {
+        self.selected.selected_for == Some(key)
+            && self.retry_at.is_none_or(|at| Instant::now() < at)
+    }
+}
+
+/// The region's data version as it is sent now (read when a decision is
+/// made, so it is never older than the decision).
+pub type LiveVersion<'a> = &'a (dyn Fn() -> Option<String> + Sync);
+
 /// A Nuverse region's schema bundle: a fixed one, or one chosen from a bundles
 /// directory by the region's version. See the module documentation.
 pub struct RegionSchema {
@@ -285,13 +308,16 @@ pub struct RegionSchema {
     /// Directory mode: where the bundle sets are.
     dir: Option<PathBuf>,
     selected: RwLock<Selected>,
-    /// One reselection at a time; nobody waits for it (see
-    /// [`Self::store_for`]).
+    /// Directory mode: see [`Alternate`].
+    alternate: Mutex<Option<Alternate>>,
+    /// One reselection (or load of an alternate) at a time; callers that
+    /// need one wait for it (see [`Self::store_for_response`]).
     reselect: tokio::sync::Mutex<()>,
     /// A choice that is not the best one yet (no set could be loaded, or the
     /// best-ranked set failed and a lower one was taken): for which
-    /// major.minor, and when to scan again.
-    retry: Mutex<Option<(Minor, Instant)>>,
+    /// major.minor (`None`: the data version was unknown), and when to scan
+    /// again.
+    retry: Mutex<Option<(Option<Minor>, Instant)>>,
     /// The inputs of the last staleness verdict.
     observed: Mutex<Option<Verdict>>,
 }
@@ -401,11 +427,13 @@ impl RegionSchema {
         let (selected, complete) = choose(&dir, region, key).counted(region)?;
         log_selected(region, &dir, &selected, version, None);
         let schema = Self::new(region, Some(dir), selected);
-        if let (false, Some(key)) = (complete, key) {
+        if !complete {
+            // Unknown version too: a set repaired later is picked up even
+            // while the region sends no data version.
             *schema.retry.lock() = Some((key, Instant::now() + RESELECT_RETRY));
         }
         schema.publish_bundle_metric(None);
-        schema.observe(key);
+        schema.observe(&|| version.map(str::to_string));
         Ok(Arc::new(schema))
     }
 
@@ -414,6 +442,7 @@ impl RegionSchema {
             region,
             dir,
             selected: RwLock::new(selected),
+            alternate: Mutex::new(None),
             reselect: tokio::sync::Mutex::new(()),
             retry: Mutex::new(None),
             observed: Mutex::new(None),
@@ -444,31 +473,49 @@ impl RegionSchema {
         self.dir.is_some()
     }
 
-    /// The bundle to restore data of the region's current data version
-    /// `version` with: the version the region sends (API responses). This
-    /// version drives the region's selection and the staleness verdict.
-    ///
-    /// In directory mode a version of another major.minor than the current
-    /// choice was made for reselects first; while another caller is
-    /// reselecting, this one does not wait for it and gets the loaded bundle.
-    /// `None` or an unparsable version: the loaded bundle, nothing judged.
+    /// [`Self::store_for_response`] for data of the version the region sends
+    /// now (`version` is both the request's and the region's).
     pub async fn store_for(&self, version: Option<&str>) -> Arc<NuverseSchemaStore> {
-        let key = version.and_then(minor_version);
-        if let (Some(dir), Some(key)) = (&self.dir, key) {
-            if self.needs_reselect(key) {
-                if let Ok(guard) = self.reselect.try_lock() {
-                    self.reselect(guard, dir, key, version.unwrap_or_default())
-                        .await;
-                }
-            }
+        let live = || version.map(str::to_string);
+        self.store_for_response(version, &live).await
+    }
+
+    /// The bundle to restore an API response with: `sent` is the data
+    /// version the request went out with (the data the body is in), `live`
+    /// reads the version the region sends now. The live version drives the
+    /// region's selection and the staleness verdict.
+    ///
+    /// In directory mode a live version of another major.minor than the
+    /// current choice was made for reselects first; callers meanwhile wait
+    /// for it (one scan, never a bundle of the other version). A response
+    /// sent with another version than the selection is for (a login moved
+    /// the region while it was in flight) restores with the set for its own
+    /// version: the bundle the switch replaced, else one loaded for it
+    /// without moving the selection (none loads: the selection's). `None` or
+    /// an unparsable version: the loaded bundle.
+    pub async fn store_for_response(
+        &self,
+        sent: Option<&str>,
+        live: LiveVersion<'_>,
+    ) -> Arc<NuverseSchemaStore> {
+        if let Some(dir) = &self.dir {
+            self.follow(dir, live).await;
         }
-        // One read: the store returned is the one the verdict is about.
-        let (store, game_minor) = {
+        let (store, selected_for) = {
             let selected = self.selected.read();
-            (selected.store.clone(), selected.game_minor)
+            (selected.store.clone(), selected.selected_for)
         };
-        self.observe_bundle(game_minor, key);
-        store
+        self.observe(live);
+        let (Some(dir), Some(key)) = (&self.dir, sent.and_then(minor_version)) else {
+            return store;
+        };
+        // The selection's version, or one whose choice failed and waits for
+        // its retry (the selection was kept for it).
+        if selected_for == Some(key) || self.retry_pending(Some(key)) {
+            return store;
+        }
+        self.store_for_other(dir, key, sent.unwrap_or_default(), store)
+            .await
     }
 
     /// The bundle to decode a master of data version `version` with (the
@@ -476,107 +523,178 @@ impl RegionSchema {
     /// mode loads the set for it without changing the region's selection or
     /// its staleness verdict (those follow the version the region sends, so
     /// API responses keep the bundle of the data they are in); a set that
-    /// cannot be loaded leaves the region's loaded bundle. Fixed, `None` or
-    /// unparsable: the loaded bundle.
+    /// cannot be loaded leaves the region's loaded bundle. A selection or
+    /// an alternate that is a second-best choice is reused only until its
+    /// retry is due. Fixed, `None` or unparsable: the loaded bundle.
     pub async fn store_for_master(&self, version: Option<&str>) -> Arc<NuverseSchemaStore> {
         let key = version.and_then(minor_version);
         let (Some(dir), Some(key)) = (&self.dir, key) else {
             return self.store();
         };
-        {
+        let retry_due = self.retry_due(Some(key));
+        let (store, selected_for) = {
             let selected = self.selected.read();
-            if selected.selected_for == Some(key) {
-                return selected.store.clone();
-            }
+            (selected.store.clone(), selected.selected_for)
+        };
+        if selected_for == Some(key) && !retry_due {
+            return store;
+        }
+        self.store_for_other(dir, key, version.unwrap_or_default(), store)
+            .await
+    }
+
+    /// The set for data major.minor `key` (`version` for the logs) other
+    /// than the selection: the alternate when it serves `key`, else one
+    /// loaded for it, kept as the alternate. `fallback` when none loads.
+    async fn store_for_other(
+        &self,
+        dir: &Path,
+        key: Minor,
+        version: &str,
+        fallback: Arc<NuverseSchemaStore>,
+    ) -> Arc<NuverseSchemaStore> {
+        if let Some(store) = self.alternate_for(key) {
+            return store;
+        }
+        let _guard = self.reselect.lock().await;
+        // Another caller may have loaded it meanwhile.
+        if let Some(store) = self.alternate_for(key) {
+            return store;
         }
         let region = self.region;
-        let result = choose_blocking(dir, region, key).await;
         let label = region.as_str().to_uppercase();
-        let version = version.unwrap_or_default();
-        match result {
-            Ok((chosen, _)) => {
+        match choose_blocking(dir, region, Some(key)).await {
+            Ok((chosen, complete)) => {
                 info!(
-                    "{} Master data {} decodes with Nuverse schema bundle {} (gameVersion {})",
+                    "{} Data {} decodes with Nuverse schema bundle {} (gameVersion {})",
                     label,
                     version,
                     chosen.path.display(),
                     chosen.game_version.as_deref().unwrap_or("?")
                 );
-                chosen.store
+                let store = chosen.store.clone();
+                *self.alternate.lock() = Some(Alternate {
+                    selected: chosen,
+                    retry_at: (!complete).then(|| Instant::now() + RESELECT_RETRY),
+                });
+                store
             }
             Err(e) => {
-                let current = self.selected.read().clone();
                 error!(
-                    "{} Could not choose a Nuverse schema bundle for master data {} from {}; \
-                     decoding with {} (gameVersion {}): {}",
+                    "{} Could not choose a Nuverse schema bundle for data {} from {}; \
+                     decoding with {}: {}",
                     label,
                     version,
                     dir.display(),
-                    current.path.display(),
-                    current.game_version.as_deref().unwrap_or("?"),
+                    self.bundle_path().display(),
                     e
                 );
-                current.store
+                fallback
             }
         }
     }
 
+    /// The alternate's store when it serves data major.minor `key`.
+    fn alternate_for(&self, key: Minor) -> Option<Arc<NuverseSchemaStore>> {
+        self.alternate
+            .lock()
+            .as_ref()
+            .filter(|alternate| alternate.serves(key))
+            .map(|alternate| alternate.selected.store.clone())
+    }
+
+    /// Move the selection to the live version when it calls for a scan,
+    /// waiting for a reselection in flight.
+    async fn follow(&self, dir: &Path, live: LiveVersion<'_>) {
+        if !self.needs_reselect(live().as_deref().and_then(minor_version)) {
+            return;
+        }
+        let guard = self.reselect.lock().await;
+        // Read again: the version may have moved, or another caller finished
+        // this scan, while this one waited.
+        let version = live();
+        let key = version.as_deref().and_then(minor_version);
+        if self.needs_reselect(key) {
+            self.reselect(guard, dir, key, version.as_deref()).await;
+        }
+    }
+
+    /// Whether the retry of a second-best choice for `key` is due.
+    fn retry_due(&self, key: Option<Minor>) -> bool {
+        let retry = *self.retry.lock();
+        retry.is_some_and(|(pending, at)| pending == key && Instant::now() >= at)
+    }
+
+    /// Whether a second-best (or failed) choice for `key` waits for a retry.
+    fn retry_pending(&self, key: Option<Minor>) -> bool {
+        let retry = *self.retry.lock();
+        retry.is_some_and(|(pending, _)| pending == key)
+    }
+
     /// Whether data of major.minor `key` calls for a scan: another
     /// major.minor than the choice was made for, unless a failed choice for
-    /// it waits; the same one when its choice was not the best and the wait
-    /// is over.
-    fn needs_reselect(&self, key: Minor) -> bool {
-        if let Some((pending, at)) = *self.retry.lock() {
+    /// it waits; the same one (or, with `None`, an unknown version) when its
+    /// choice was not the best and the wait is over.
+    fn needs_reselect(&self, key: Option<Minor>) -> bool {
+        let retry = *self.retry.lock();
+        if let Some((pending, at)) = retry {
             if pending == key {
                 return Instant::now() >= at;
             }
         }
-        self.selected.read().selected_for != Some(key)
+        key.is_some() && self.selected.read().selected_for != key
     }
 
     async fn reselect(
         &self,
         _guard: tokio::sync::MutexGuard<'_, ()>,
         dir: &Path,
-        key: Minor,
-        version: &str,
+        key: Option<Minor>,
+        version: Option<&str>,
     ) {
-        // Another caller may have finished this one meanwhile.
-        if !self.needs_reselect(key) {
-            return;
-        }
         let region = self.region;
+        let label = region.as_str().to_uppercase();
+        let shown = version.filter(|v| !v.is_empty()).unwrap_or("unknown");
         let result = choose_blocking(dir, region, key).await;
         match result {
             Ok((next, complete)) => {
-                *self.retry.lock() = match complete {
-                    true => None,
-                    false => Some((key, Instant::now() + RESELECT_RETRY)),
-                };
+                let next_retry = (!complete).then(|| Instant::now() + RESELECT_RETRY);
+                let previous_retry =
+                    std::mem::replace(&mut *self.retry.lock(), next_retry.map(|at| (key, at)));
                 let previous = self.selected.read().clone();
                 if next.path == previous.path {
-                    self.selected.write().selected_for = Some(key);
+                    self.selected.write().selected_for = key;
                     crate::telemetry::nuverse_schema_reload(region, "kept");
                     info!(
                         "{} Version {} still restores with Nuverse schema bundle {}",
-                        region.as_str().to_uppercase(),
-                        version,
+                        label,
+                        shown,
                         previous.path.display()
                     );
                     return;
                 }
-                log_selected(region, dir, &next, Some(version), Some(&previous));
+                log_selected(region, dir, &next, version, Some(&previous));
                 *self.selected.write() = next;
+                // Responses still in flight with the replaced version restore
+                // with it.
+                let retry_at = previous_retry
+                    .filter(|(pending, _)| *pending == previous.selected_for)
+                    .map(|(_, at)| at);
+                let replaced = previous.clone();
+                *self.alternate.lock() = Some(Alternate {
+                    selected: previous,
+                    retry_at,
+                });
                 crate::telemetry::nuverse_schema_reload(region, "switched");
-                self.publish_bundle_metric(Some(&previous));
+                self.publish_bundle_metric(Some(&replaced));
             }
             Err(e) => {
                 *self.retry.lock() = Some((key, Instant::now() + RESELECT_RETRY));
                 error!(
                     "{} Could not choose a Nuverse schema bundle for version {} from {}; keeping \
                      {} (retried in {} s): {}",
-                    region.as_str().to_uppercase(),
-                    version,
+                    label,
+                    shown,
                     dir.display(),
                     self.bundle_path().display(),
                     RESELECT_RETRY.as_secs(),
@@ -586,20 +704,20 @@ impl RegionSchema {
         }
     }
 
-    /// Judge the loaded bundle against data major.minor `key`.
-    fn observe(&self, key: Option<Minor>) {
-        let game_minor = self.selected.read().game_minor;
-        self.observe_bundle(game_minor, key);
-    }
-
-    /// Judge staleness of a bundle of major.minor `bundle_minor` against data
-    /// major.minor `key` (unknown: nothing to judge). Logs and sets the gauge
-    /// only when the verdict's inputs change.
-    fn observe_bundle(&self, bundle_minor: Option<Minor>, key: Option<Minor>) {
-        let Some(key) = key else {
+    /// Judge the loaded bundle against the live data version (unknown:
+    /// nothing to judge). Both are read under the verdict's lock, so a
+    /// verdict is never made from a selection or a version another caller
+    /// has already replaced. Logs and sets the gauge only when the verdict's
+    /// inputs change.
+    fn observe(&self, live: LiveVersion<'_>) {
+        let mut observed = self.observed.lock();
+        let Some(key) = live().as_deref().and_then(minor_version) else {
             return;
         };
-        let mut observed = self.observed.lock();
+        let (bundle_minor, game_version) = {
+            let selected = self.selected.read();
+            (selected.game_minor, selected.game_version.clone())
+        };
         let previous = observed.replace((bundle_minor, key));
         if previous == Some((bundle_minor, key)) {
             return;
@@ -607,7 +725,6 @@ impl RegionSchema {
         let was_stale = previous.is_some_and(|(bundle, data)| bundle.is_some_and(|b| b < data));
         let stale = bundle_minor.is_some_and(|bundle| bundle < key);
         crate::telemetry::nuverse_schema_stale(self.region, stale);
-        let game_version = self.game_version();
         let label = self.region.as_str().to_uppercase();
         if stale {
             warn!(
@@ -745,10 +862,10 @@ fn choose(dir: &Path, region: ServerRegion, key: Option<Minor>) -> Choice {
 async fn choose_blocking(
     dir: &Path,
     region: ServerRegion,
-    key: Minor,
+    key: Option<Minor>,
 ) -> Result<(Selected, bool), AppError> {
     let job_dir = dir.to_path_buf();
-    match tokio::task::spawn_blocking(move || choose(&job_dir, region, Some(key))).await {
+    match tokio::task::spawn_blocking(move || choose(&job_dir, region, key)).await {
         Ok(choice) => choice.counted(region),
         Err(e) => {
             crate::telemetry::nuverse_schema_reload(region, "failed");

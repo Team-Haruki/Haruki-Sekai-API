@@ -1027,13 +1027,18 @@ Rules:
   major.minor, else the newest older one; the region's own `sourceRegion`, then the highest
   `gameVersion`, then the last directory name break ties; a set that fails to load is passed
   over for the next (all failing: the region does not start). The region's selection and the
-  staleness verdict follow the data version it sends (`X-Data-Version`, a login moves it
-  first; `RegionContext::schema_for_api`); a master decode loads the set for the version being
-  produced without touching them (`schema_for_master`). A version of another major.minor
-  rescans the directory (concurrent requests keep the loaded bundle, never queue); a failed or
-  second-best choice is retried after 60 s. A bundle older (major.minor) than the data is a
-  warning and `haruki_sekai_nuverse_schema_stale`, never an error. Unresolved refs are logged
-  once per loaded file
+  staleness verdict follow the data version it sends now (`X-Data-Version`, a login moves it
+  first); a response is restored with the set for the data version its request was sent with
+  (`Sent::data_version` -> `RegionContext::schema_for_api`: the set a switch replaced, else
+  one loaded for it, never moving the selection); a master decode loads the set for the
+  version being produced without touching them (`schema_for_master`). A version of another
+  major.minor rescans the directory (concurrent requests wait for that scan); a failed or
+  second-best choice (an unknown version's too) is retried after 60 s, and is not reused for a
+  master decode once that retry is due. A verdict reads the selection and the live version
+  under its own lock. A bundle older (major.minor) than the data is a warning and
+  `haruki_sekai_nuverse_schema_stale`, never an error. Unresolved refs are logged once per
+  loaded file. `config/validate.rs` reports a bundles directory set on JP/EN (ignored) or
+  unusable (unreadable, no set) on a region that loads it
 - Changing a committed bundle changes master output bytes (field names and order) of every
   region that loads it: regenerate into a new `<game-version>/` set, never in place
 - Single schema source (`docs/schema.md`): `src/models` + `tools/schemagen/overrides.yaml` ->

@@ -149,6 +149,10 @@ Checks per binary:
   - an external account provider on a region that does not support one, without a valid
     `base_url`, a `group`, distinct nonempty `account_keys`, or exactly one of `token_env` /
     `token_file`
+  - `nuverse_schema_bundles_dir` on JP/EN (ignored: CP regions restore nothing with a bundle);
+    on TW/KR/CN regions that load their bundle (a client or a remote producer), a bundles
+    directory (that key, or a `nuverse_schema_bundle_path` naming a directory) that cannot be
+    read or holds no bundle set (the region would not start; [nuverse-schema-guide.md](nuverse-schema-guide.md))
   - a node-to-node URL (upstreams, egress routes, account and master sync peers, remote source)
     that is `http://` to a public IP literal: its token travels in clear (host names are not
     judged)

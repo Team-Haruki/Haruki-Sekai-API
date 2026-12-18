@@ -742,3 +742,87 @@ fn ingest_source_needs_its_inputs() {
     );
     assert_eq!(paths(&explicit, Program::Ingest), Vec::<String>::new());
 }
+
+#[test]
+fn a_schema_bundles_directory_is_checked_where_it_is_read() {
+    let root = std::env::temp_dir().join(format!("haruki_validate_sets_{}", uuid::Uuid::new_v4()));
+    let empty = root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let sets = root.join("sets");
+    crate::test_support::write_schema_set(&sets, "6.4.0", "6.4.0", "cn", "a");
+    let structures = concat!(env!("CARGO_MANIFEST_DIR"), "/Data/structures");
+    let missing = root.join("missing");
+    let region = |name: &str, enabled: bool, extra: &str| {
+        format!(
+            "  {name}:\n    enabled: {enabled}\n    api_url: 'https://game.example'\n    \
+             account_dir: /a\n    aes_key_hex: '00112233445566778899aabbccddeeff'\n    \
+             aes_iv_hex: 'ffeeddccbbaa99887766554433221100'\n{extra}"
+        )
+    };
+    let yaml = [
+        "backend: {}\nservers:\n".to_string(),
+        // CP regions ignore it, enabled or not.
+        region(
+            "jp",
+            true,
+            &format!("    nuverse_schema_bundles_dir: {sets:?}\n"),
+        ),
+        region(
+            "en",
+            false,
+            &format!("    nuverse_schema_bundles_dir: {missing:?}\n"),
+        ),
+        // Missing, and a directory without a set.
+        region(
+            "tw",
+            true,
+            &format!("    nuverse_schema_bundles_dir: {missing:?}\n"),
+        ),
+        region(
+            "kr",
+            true,
+            &format!("    nuverse_schema_bundle_path: {empty:?}\n"),
+        ),
+        // A usable directory, the committed one through the path, and a
+        // region that loads no bundle.
+        region(
+            "cn",
+            true,
+            &format!("    nuverse_schema_bundles_dir: {sets:?}\n"),
+        ),
+    ]
+    .concat();
+    let found = problems(&yaml, Program::Api);
+    assert_eq!(
+        paths(&yaml, Program::Api),
+        [
+            "servers.jp.nuverse_schema_bundles_dir",
+            "servers.en.nuverse_schema_bundles_dir",
+            "servers.tw.nuverse_schema_bundles_dir",
+            "servers.kr.nuverse_schema_bundle_path",
+        ],
+        "{found:?}"
+    );
+    assert!(found[0].contains("is ignored"), "{}", found[0]);
+    assert!(found[2].contains("does not start"), "{}", found[2]);
+    assert!(found[3].contains("holds no bundle set"), "{}", found[3]);
+    for extra in [
+        format!("    nuverse_schema_bundle_path: {structures:?}\n"),
+        format!("    nuverse_schema_bundles_dir: {structures:?}\n"),
+        format!("    nuverse_schema_bundles_dir: {sets:?}\n"),
+    ] {
+        let yaml = format!("backend: {{}}\nservers:\n{}", region("cn", true, &extra));
+        assert_eq!(paths(&yaml, Program::Api), Vec::<String>::new(), "{extra}");
+    }
+    // Not loaded (no client, no producer): not checked.
+    let yaml = format!(
+        "backend: {{}}\nservers:\n{}",
+        region(
+            "tw",
+            false,
+            &format!("    nuverse_schema_bundles_dir: {missing:?}\n")
+        )
+    );
+    assert_eq!(paths(&yaml, Program::Api), Vec::<String>::new());
+    std::fs::remove_dir_all(root).unwrap();
+}
