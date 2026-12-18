@@ -14,7 +14,7 @@ use tracing::{info, warn};
 
 use super::{
     AccountProviderConfig, BlobStoreKind, Config, ConfigFile, ExternalAccountProviderConfig,
-    MasterRole, ServeRole, ServerConfig, ServerRegion,
+    IngestSourceKind, MasterRole, ServeRole, ServerConfig, ServerRegion,
 };
 
 /// The binary a config is checked for: each reads different sections.
@@ -211,6 +211,51 @@ impl Config {
         let cron = ingest.reconcile_cron.trim();
         if !cron.is_empty() {
             problems.cron("ingest.reconcile_cron".into(), cron);
+        }
+        match ingest.source {
+            IngestSourceKind::Registry => {
+                if ingest.registry_url.trim().is_empty() {
+                    problems.push(
+                        "ingest.registry_url",
+                        "is empty: master_ingest refuses to start (or set ingest.source: local)",
+                    );
+                }
+            }
+            IngestSourceKind::Local => {
+                if !ingest.registry_url.trim().is_empty() {
+                    problems.push(
+                        "ingest.registry_url",
+                        "is ignored: ingest.source is local (the master directories are read)",
+                    );
+                }
+                let mut regions: Vec<ServerRegion> = ingest
+                    .targets
+                    .iter()
+                    .flat_map(|t| t.regions.iter().copied())
+                    .collect();
+                regions.sort();
+                regions.dedup();
+                for region in regions {
+                    let server = self.servers.get(&region);
+                    let master_dir = server.map(|s| s.master_dir.as_str()).unwrap_or("");
+                    let version_path = server.map(|s| s.version_path.as_str()).unwrap_or("");
+                    if master_dir.trim().is_empty() {
+                        problems.push(
+                            format!("{}.master_dir", base(region)),
+                            "is not set: ingest.source local reads the region's master files \
+                             from it, master_ingest refuses to start",
+                        );
+                    }
+                    if version_path.trim().is_empty() {
+                        problems.push(
+                            format!("{}.version_path", base(region)),
+                            "is not set: ingest.source local reads the region's versions from \
+                             it and waits while a master file is newer, master_ingest refuses \
+                             to start",
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -567,7 +612,8 @@ pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
 impl ConfigFile {
     /// What every binary does right after logging starts: warn about keys no
     /// setting takes and about secrets left unresolved in settings it does
-    /// not read, log each region's roles (API), log every
+    /// not read, log each region's roles (API), warn about every deprecated
+    /// feature the config uses ([`Config::deprecations`]), log every
     /// [`Config::validate`] problem, and with `strict_config: true` fail
     /// when there is one.
     pub fn startup_check(&self, program: Program) -> anyhow::Result<()> {
@@ -594,6 +640,11 @@ impl ConfigFile {
                     server.roles().describe()
                 );
             }
+        }
+        // Logged once per start, never refused (strict_config included):
+        // each still works as before until the next major version.
+        for deprecated in self.config.deprecations(program) {
+            warn!("Deprecated: {}", deprecated);
         }
         let problems = self.config.validate(program);
         if problems.is_empty() {

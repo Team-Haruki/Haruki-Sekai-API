@@ -132,8 +132,10 @@ impl RegistryClient {
         let expected = sha256.to_string();
         tokio::spawn(pump(resp, expected, size, tx));
         Ok(BlobReader {
-            rx,
-            current: Bytes::new(),
+            inner: Inner::Stream {
+                rx,
+                current: Bytes::new(),
+            },
         })
     }
 }
@@ -176,24 +178,88 @@ async fn pump(
     }
 }
 
-/// Blocking `Read` over a streamed blob (use from `spawn_blocking` only).
+/// Blocking `Read` over a blob (use from `spawn_blocking` only): a streamed
+/// registry body, or a local master file. Either fails at its end unless the
+/// bytes had the manifest's size and SHA-256.
 pub struct BlobReader {
-    rx: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
-    current: Bytes,
+    inner: Inner,
+}
+
+enum Inner {
+    Stream {
+        rx: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
+        current: Bytes,
+    },
+    File(VerifiedFile),
+}
+
+impl BlobReader {
+    /// Read `file` from its current position to its end, checking that
+    /// those bytes have `size` and `sha256`.
+    pub(crate) fn from_file(file: std::fs::File, sha256: &str, size: u64) -> Self {
+        Self {
+            inner: Inner::File(VerifiedFile {
+                file,
+                hasher: sha2::Sha256::new(),
+                read: 0,
+                expected_sha: sha256.to_string(),
+                expected_size: size,
+                checked: false,
+            }),
+        }
+    }
 }
 
 impl Read for BlobReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while self.current.is_empty() {
-            match self.rx.blocking_recv() {
-                Some(Ok(chunk)) => self.current = chunk,
-                Some(Err(e)) => return Err(e),
-                None => return Ok(0),
+        match &mut self.inner {
+            Inner::Stream { rx, current } => {
+                while current.is_empty() {
+                    match rx.blocking_recv() {
+                        Some(Ok(chunk)) => *current = chunk,
+                        Some(Err(e)) => return Err(e),
+                        None => return Ok(0),
+                    }
+                }
+                let n = buf.len().min(current.len());
+                buf[..n].copy_from_slice(&current[..n]);
+                *current = current.slice(n..);
+                Ok(n)
+            }
+            Inner::File(file) => file.read(buf),
+        }
+    }
+}
+
+/// A local file hashed as it is read; at its end a size or digest other than
+/// the manifest's (the file was rewritten in place meanwhile) is an error.
+struct VerifiedFile {
+    file: std::fs::File,
+    hasher: sha2::Sha256,
+    read: u64,
+    expected_sha: String,
+    expected_size: u64,
+    checked: bool,
+}
+
+impl Read for VerifiedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.read += n as u64;
+            return Ok(n);
+        }
+        if !buf.is_empty() && !self.checked {
+            self.checked = true;
+            let digest = hex::encode(std::mem::take(&mut self.hasher).finalize());
+            if self.read != self.expected_size || digest != self.expected_sha {
+                return Err(std::io::Error::other(format!(
+                    "blob {}: got {} bytes with digest {digest}",
+                    self.expected_sha, self.read
+                )));
             }
         }
-        let n = buf.len().min(self.current.len());
-        buf[..n].copy_from_slice(&self.current[..n]);
-        self.current = self.current.slice(n..);
-        Ok(n)
+        Ok(0)
     }
 }

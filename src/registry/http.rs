@@ -1708,6 +1708,50 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The single-node registry (state and content in one SQLite file, as
+    /// `master_registry` opens them) serves what `master_ingest` reads: its
+    /// `/health` reports the database blob store and the ingest client gets
+    /// `current` and every verified blob.
+    #[tokio::test]
+    async fn sqlite_registry_serves_the_ingest_client() {
+        use std::io::Read;
+        let root = temp_dir();
+        let mut config = base_config(&root, "");
+        config.registry.music_metas.enabled = false;
+        std::fs::write(root.join("master/cards.json"), "[{\"id\":1}]").unwrap();
+        std::fs::write(root.join("master/events.json"), "[{\"id\":2}]").unwrap();
+        write_version(&root, "5.6.1.11");
+        let db = root.join("state.db");
+        let registry = blob_registry(&config, &format!("sqlite://{}?mode=rwc", db.display())).await;
+        registry.publish_missing().await;
+        let (base, server) = serve(router(registry)).await;
+
+        let client = crate::ingest::RegistryClient::new(&base);
+        assert_eq!(client.blob_store().await.unwrap(), "pg");
+        let current = client.current(ServerRegion::Jp).await.unwrap().unwrap();
+        assert_eq!(current.data_version, "5.6.1.11");
+        assert_eq!(current.files.len(), 2);
+        for file in &current.files {
+            let mut reader = client
+                .open_blob(ServerRegion::Jp, &file.sha256, file.size)
+                .await
+                .unwrap();
+            let body = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                reader.read_to_end(&mut out).map(|_| out)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                body,
+                std::fs::read(root.join("master").join(&file.name)).unwrap()
+            );
+        }
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn blob_store_on_sqlite_matches_the_directory() {
         let db = std::env::temp_dir().join(format!("haruki_blobs_{}.db", uuid::Uuid::new_v4()));

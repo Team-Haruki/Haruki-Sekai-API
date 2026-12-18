@@ -25,7 +25,7 @@ amount of data in memory at once.
 
 | key | default | meaning |
 |---|---|---|
-| `registry.blob_store` | `fs` | `fs`: serve from the master directories (current behaviour). `pg`: serve from `registry_blobs` |
+| `registry.blob_store` | `fs` | `fs`: serve from the master directories (deprecated, see `docs/deprecations.md`). `pg`: serve from `registry_blobs` (in the state database: PostgreSQL, or SQLite on a single node) |
 | `registry.blob_gc_grace_secs` | `86400` | an unreferenced blob is deleted only after no publish has referenced it for this long (minimum 300; smaller values are raised with a warning) |
 
 `pg` requires `registry.state_dsn`, and startup fails without it. There is no
@@ -308,6 +308,33 @@ ingest:
 mapping hash, so every table of the target is rewritten once to fill
 `master_raw`; turning it off again leaves the existing `master_raw` rows in
 place (drop them by hand).
+
+### Local source (`ingest.source: local`)
+
+A single node without a registry can run the same ingester over its own master
+directories, which replaces the deprecated in-sync ingest and `run_ingest`
+(`docs/deprecations.md`). The source is a pair of traits in
+`src/ingest/source.rs`: `ManifestSource` (`ready`, `current`) and `BlobSource`
+(`open_blob`); a run (`run.rs`) only talks to them. `RegistryClient` is the
+registry source; `LocalSource` reads, for every region a target ingests,
+`servers.<region>.master_dir` and `version_path` of the same config file:
+
+- `current` is `build_master_manifest` of the directory (what the registry would
+  publish from it: every `*.json` with its SHA-256, the versions from the
+  version file, the worktree's `gitCommit`); no `*.json` yet is "not published",
+  a missing directory or version file skips the region with
+  `local master directory unavailable: ...`
+- `open_blob` opens the file and checks it is still the listed one (size and
+  the digest cached for its mtime and size); a file removed or rewritten since
+  the manifest is `Gone`, so the run restarts from the directory's new state,
+  as it does when a registry prunes a manifest. The reader hashes what it
+  reads and fails at the end on a mismatch (a file rewritten in place)
+
+`registry_url` is unused (a validate problem when set), `check_source` does not
+wait for anything, and `/health` reports `"registry": null, "source": "local"`
+(a registry source's body is unchanged). Triggers are the same: startup,
+`reconcile_cron`, and the webhook, sent here by an owner's `master_sync.notify`
+entry (token = `webhook_token`).
 
 ### Triggers
 
@@ -663,8 +690,9 @@ Where the implementation refines the design above:
 - **Failure recording.** `status=failed` keeps the last good `content_hash`
   and `data_version`; `error` names the attempted `contentHash`.
 - **`/health`** of the ingester lists the last outcome per target and region
-  (`upToDate`, `ingested`, `busy`, `skipped`, `failed`) and reports `degraded`
-  when any is `skipped` or `failed`.
+  (`upToDate`, `ingested`, `busy`, `skipped`, `failed`, and `waiting` for a
+  local source whose directory is being written: docs/deprecations.md) and
+  reports `degraded` when any is `skipped` or `failed`.
 - **Equivalence.** Tests ingest a real-data fixture through the new role into
   two targets and compare every table (row count and a digest of all rows
   except the serial `id`) with the old path's output; the same check over a

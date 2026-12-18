@@ -140,7 +140,7 @@ per region `lastCheckAt`, `lastResult`, `lastSuccessAt`, `lastError` (`step`, `k
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `haruki_sekai_ingest_runs_total` | counter | `target`, `region`, `result` | Per-target outcome of a region run: `up_to_date`, `ingested`, `busy`, `skipped`, `failed` |
+| `haruki_sekai_ingest_runs_total` | counter | `target`, `region`, `result` | Per-target outcome of a region run: `up_to_date`, `ingested`, `busy`, `skipped`, `failed`, `waiting` (`ingest.source: local` only: the master directory is mid-update) |
 | `haruki_sekai_ingest_last_run_timestamp_seconds` | gauge | `target`, `region` | Unix time of the last run for that target |
 | `haruki_sekai_ingest_rows_written_total` | counter | `target`, `region` | Rows written by runs that committed (a failed staged run's committed tables are not counted) |
 | `haruki_sekai_ingest_run_duration_seconds` | histogram | `region` | Duration of a region run (all targets) |

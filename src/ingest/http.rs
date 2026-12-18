@@ -1,7 +1,8 @@
 //! Ingester HTTP surface:
 //! - `GET /health`                                    last outcome per target and region
 //! - `POST /internal/master-updated`                  the registry's publish webhook
-//!   (bearer `ingest.webhook_token`): reconcile that region
+//!   (or an owner's `master_sync.notify`, with a local source; bearer
+//!   `ingest.webhook_token`): reconcile that region
 //! - `POST /v1/ingest/{target}/{region}/allow-shrink` `{"contentHash","tables"}`
 //!   (same token): allow those tables of that version to shrink past `min_ratio`
 //!
@@ -24,7 +25,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use super::run::TargetOutcome;
-use super::Ingester;
+use super::{IngestSource, Ingester};
 use crate::config::ServerRegion;
 
 type Shared = Arc<Ingester>;
@@ -86,13 +87,18 @@ async fn health(State(ingester): State<Shared>) -> Response {
             TargetOutcome::Failed { .. } | TargetOutcome::Skipped { .. }
         )
     });
-    Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "status": if failed { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
-        "registry": ingester.registry.base(),
+        "registry": ingester.source.registry_base(),
         "targets": status,
-    }))
-    .into_response()
+    });
+    // A local source has no registry (`null`) and says what it reads; a
+    // registry source's body is unchanged.
+    if let IngestSource::Local(_) = &ingester.source {
+        body["source"] = serde_json::json!("local");
+    }
+    Json(body).into_response()
 }
 
 #[derive(Deserialize)]

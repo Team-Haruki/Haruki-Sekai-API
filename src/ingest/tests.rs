@@ -1738,3 +1738,327 @@ async fn metrics_are_gated_and_runs_counted() {
     let base = serve(super::http::router_with_metrics(ing, String::new())).await;
     assert_eq!(status(base, "").await, 404);
 }
+
+// ---------------------------------------------------------------- local source
+
+/// A master directory with `files` and a version file at `data_version`.
+fn local_dir(files: &BTreeMap<String, Vec<u8>>, data_version: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("haruki_ingest_dir_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("master")).unwrap();
+    write_local(&root, files, data_version);
+    root
+}
+
+fn write_local(root: &std::path::Path, files: &BTreeMap<String, Vec<u8>>, data_version: &str) {
+    for (name, bytes) in files {
+        std::fs::write(root.join("master").join(name), bytes).unwrap();
+    }
+    std::fs::write(
+        root.join("version.json"),
+        format!(
+            r#"{{"appVersion":"6.0.0","appHash":"h","dataVersion":"{data_version}","assetVersion":"{data_version}","cdnVersion":0}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn local_source(root: &std::path::Path) -> super::IngestSource {
+    super::IngestSource::Local(super::LocalSource::new([(
+        JP,
+        super::LocalDir {
+            master_dir: root.join("master").to_string_lossy().into_owned(),
+            version_path: root.join("version.json").to_string_lossy().into_owned(),
+        },
+    )]))
+}
+
+/// A source that runs `update` once, right after handing out its first
+/// manifest (an update lands while a run reads the directory), and counts
+/// the manifests it handed out.
+struct MovesAfterManifest {
+    inner: super::IngestSource,
+    update: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    manifests: std::sync::atomic::AtomicUsize,
+}
+
+impl MovesAfterManifest {
+    fn new(inner: super::IngestSource, update: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            inner,
+            update: parking_lot::Mutex::new(Some(Box::new(update))),
+            manifests: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn manifests(&self) -> usize {
+        self.manifests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl super::ManifestSource for MovesAfterManifest {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    async fn ready(&self) -> Result<(), String> {
+        self.inner.ready().await
+    }
+
+    async fn current(&self, region: ServerRegion) -> anyhow::Result<Option<MasterManifest>> {
+        let manifest = self.inner.current(region).await;
+        self.manifests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let update = self.update.lock().take();
+        if let Some(update) = update {
+            update();
+        }
+        manifest
+    }
+}
+
+impl super::BlobSource for MovesAfterManifest {
+    async fn open_blob(
+        &self,
+        region: ServerRegion,
+        file: &MasterManifestFile,
+    ) -> anyhow::Result<super::registry_client::BlobReader> {
+        self.inner.open_blob(region, file).await
+    }
+}
+
+/// Without files (the producer has not written its first dump) a local
+/// region is not published yet; without its directory it is unavailable.
+/// Neither touches the target. `/health` names no registry.
+#[tokio::test]
+async fn local_source_skips_until_the_directory_has_files() {
+    let root = local_dir(&BTreeMap::new(), "1.0.0.1");
+    let mut cfg = ingest_cfg("", 25);
+    cfg.source = crate::config::IngestSourceKind::Local;
+    super::validate(&IngestConfig {
+        targets: vec![target_cfg("main", "postgres://unused/x")],
+        ..cfg.clone()
+    })
+    .unwrap();
+    let ing = Arc::new(Ingester::with_source(
+        cfg,
+        vec![lazy_target("main")],
+        local_source(&root),
+    ));
+    ing.check_source().await.unwrap();
+    let outcomes = ing.reconcile_region(JP).await;
+    assert_eq!(
+        outcome(&outcomes, "main"),
+        &TargetOutcome::Skipped {
+            reason: "region not published".into()
+        }
+    );
+    std::fs::remove_dir_all(root.join("master")).unwrap();
+    let outcomes = ing.reconcile_region(JP).await;
+    match outcome(&outcomes, "main") {
+        TargetOutcome::Skipped { reason } => assert!(
+            reason.starts_with("local master directory unavailable: "),
+            "{reason}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let base = serve(super::http::router(ing)).await;
+    let health: serde_json::Value = reqwest::get(format!("{base}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["registry"], serde_json::Value::Null);
+    assert_eq!(health["source"], "local");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A local directory the producer is writing (a `*.json` newer than the
+/// version file) is `waiting`, not skipped: nothing is read, the target is
+/// not touched, and `/health` stays `ok`. Once the version file is written
+/// last, the region is read again.
+#[tokio::test]
+async fn local_source_waits_while_the_directory_is_written() {
+    let mut files = BTreeMap::new();
+    files.insert("cards.json".to_string(), b"[]".to_vec());
+    files.insert("events.json".to_string(), b"[]".to_vec());
+    let root = local_dir(&files, "1.0.0.1");
+    let mut cfg = ingest_cfg("", 25);
+    cfg.source = crate::config::IngestSourceKind::Local;
+    let ing = Arc::new(Ingester::with_source(
+        cfg,
+        vec![lazy_target("main")],
+        local_source(&root),
+    ));
+    // The previous version's version file, then one new table renamed in.
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for name in ["master/cards.json", "master/events.json", "version.json"] {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(name))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+    }
+    std::fs::write(root.join("master/cards.json"), b"[{\"id\":1}]").unwrap();
+
+    let outcomes = ing.reconcile_region(JP).await;
+    let waiting = outcome(&outcomes, "main");
+    match waiting {
+        TargetOutcome::Waiting { reason } => assert!(
+            reason.starts_with("master directory is not settled: cards.json is newer"),
+            "{reason}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(waiting.label(), "waiting");
+    let base = serve(super::http::router(ing.clone())).await;
+    let health: serde_json::Value = reqwest::get(format!("{base}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["targets"]["main"]["jp"]["outcome"], "waiting");
+
+    // The update completes (version file last): the run reaches the target
+    // (which has no database here, so it fails preparing).
+    write_local(&root, &files, "1.0.0.2");
+    let outcomes = ing.reconcile_region(JP).await;
+    assert!(
+        matches!(outcome(&outcomes, "main"), TargetOutcome::Failed { .. }),
+        "{outcomes:?}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A registry source's `/health` keeps its keys and order (no `source`).
+#[tokio::test]
+async fn registry_source_health_is_unchanged() {
+    let (url, _mock) = mock_registry("pg").await;
+    let ing = Arc::new(Ingester::with_targets(
+        ingest_cfg(&url, 25),
+        vec![lazy_target("main")],
+    ));
+    let base = serve(super::http::router(ing)).await;
+    let body = reqwest::get(format!("{base}/health"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        body,
+        format!(r#"{{"status":"ok","version":"{version}","registry":"{url}","targets":{{}}}}"#)
+    );
+}
+
+/// Ingesting a master directory directly writes exactly the rows a
+/// registry-fed ingest of the same files writes; an update rewrites only the
+/// changed file; a file changed after the manifest was built restarts the
+/// run (through `reconcile_region`) from the directory's new state.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL (HARUKI_TEST_INGEST_DSN)
+async fn local_source_matches_the_registry_postgres() {
+    let mut dbs = Dbs::new().await;
+    let (dsn_reg, db_reg) = dbs.create("ing_reg").await;
+    let (dsn_loc, db_loc) = dbs.create("ing_loc").await;
+    let (url, mock) = mock_registry("pg").await;
+    let files = fixture();
+    let mapped = mapped_tables(&files);
+    let v1 = publish(&mock, &files, "1.0.0.1");
+    let root = local_dir(&files, "1.0.0.1");
+
+    let registry = ingester(&url, 8, vec![target_cfg("main", &dsn_reg)]).await;
+    let mut cfg = ingest_cfg("", 8);
+    cfg.source = crate::config::IngestSourceKind::Local;
+    let target = Arc::new(Target::open(target_cfg("main", &dsn_loc), 5).await.unwrap());
+    let local = Ingester::with_source(cfg, vec![target], local_source(&root));
+
+    let from_registry = registry.reconcile_region(JP).await;
+    let from_dir = local.reconcile_region(JP).await;
+    assert_eq!(
+        written(outcome(&from_dir, "main")),
+        written(outcome(&from_registry, "main"))
+    );
+    match outcome(&from_dir, "main") {
+        TargetOutcome::Ingested {
+            content_hash,
+            data_version,
+            ..
+        } => {
+            assert_eq!(content_hash, &v1.content_hash);
+            assert_eq!(data_version, "1.0.0.1");
+        }
+        other => panic!("{other:?}"),
+    }
+    for table in mapped.values() {
+        let expected = digest(&db_reg, table).await;
+        assert!(expected.0 > 0, "{table}");
+        assert_eq!(digest(&db_loc, table).await, expected, "{table}");
+    }
+    assert!(matches!(
+        outcome(&local.reconcile_region(JP).await, "main"),
+        TargetOutcome::UpToDate { .. }
+    ));
+
+    // An update: only the changed file is written.
+    let v2_files = with_rows(&files, "cards.json", |rows| {
+        rows.pop();
+        rows[0]["prefix"] = serde_json::json!("changed prefix");
+    });
+    publish(&mock, &v2_files, "1.0.0.2");
+    write_local(&root, &v2_files, "1.0.0.2");
+    registry.reconcile_region(JP).await;
+    let outcomes = local.reconcile_region(JP).await;
+    assert_eq!(written(outcome(&outcomes, "main")), (1, 0, false));
+    assert_eq!(
+        digest(&db_loc, "cards").await,
+        digest(&db_reg, "cards").await
+    );
+
+    // An update lands right after a run took its manifest: reading the
+    // changed file is Gone, the targets abandon, and the run restarts once
+    // from the new directory state and ingests it.
+    let v3_files = with_rows(&v2_files, "events.json", |rows| rows.truncate(8));
+    let v4_files = with_rows(&v2_files, "events.json", |rows| rows.truncate(6));
+    write_local(&root, &v3_files, "1.0.0.3");
+    let update_root = root.clone();
+    let source = MovesAfterManifest::new(local_source(&root), move || {
+        write_local(&update_root, &v4_files, "1.0.0.4")
+    });
+    let outcomes = super::run::reconcile_region(
+        &source,
+        &local.targets,
+        JP,
+        local.config.stage_tables,
+        local.config.stage_bytes,
+    )
+    .await;
+    assert_eq!(source.manifests(), 2, "one restart");
+    let v4 = sekai_core::manifest::build_master_manifest(
+        JP,
+        &root.join("master").to_string_lossy(),
+        &root.join("version.json").to_string_lossy(),
+    )
+    .unwrap();
+    match outcome(&outcomes, "main") {
+        TargetOutcome::Ingested {
+            content_hash,
+            data_version,
+            written,
+            ..
+        } => {
+            assert_eq!(content_hash, &v4.content_hash);
+            assert_eq!(data_version, "1.0.0.4");
+            assert_eq!(*written, 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(digest(&db_loc, "events").await.0, 6);
+
+    std::fs::remove_dir_all(root).unwrap();
+    dbs.drop_all().await;
+}
