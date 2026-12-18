@@ -97,37 +97,73 @@ fn render(
     }
     let presented = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    let authorized = presented.is_some_and(|p| {
-        // Every token is compared (no early exit), so timing does not tell
-        // which one matched.
-        tokens
-            .iter()
-            .fold(false, |hit, token| token_matches(p, token) | hit)
-    });
-    if !authorized {
+        .and_then(|v| v.to_str().ok());
+    if !bearer_authorized(tokens, presented) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Some(refresh) = refresh {
         refresh();
     }
-    let body = HANDLE
-        .get()
-        .map(PrometheusHandle::render)
-        .unwrap_or_default();
     (
         StatusCode::OK,
         [
-            (
-                header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            ),
+            (header::CONTENT_TYPE, CONTENT_TYPE),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        body,
+        render_installed(),
     )
         .into_response()
+}
+
+/// The `Content-Type` of a `/metrics` body.
+pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Whether `authorization` (an `Authorization` header value) is `Bearer
+/// <token>` for one of `tokens`. Every token is compared in constant time
+/// with no early exit, so timing does not tell which one matched. Empty
+/// tokens never match.
+pub fn bearer_authorized(tokens: &[String], authorization: Option<&str>) -> bool {
+    let Some(presented) = authorization.and_then(|v| v.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    tokens.iter().fold(false, |hit, token| {
+        (!token.is_empty() && token_matches(presented, token)) | hit
+    })
+}
+
+/// The installed recorder's text exposition (empty without one), with
+/// retired info series left out ([`drop_retired_info_series`]).
+pub fn render_installed() -> String {
+    HANDLE
+        .get()
+        .map(|handle| drop_retired_info_series(&handle.render()))
+        .unwrap_or_default()
+}
+
+/// Leave out every sample of an `_info` metric whose value is 0. An info
+/// metric carries 1 on the series that describes the present (a version, a
+/// bundle); when that moves, the emitter sets the old series to 0, as the
+/// recorder cannot delete a series, and it is dropped here so only the
+/// current one is exported. The `# HELP`/`# TYPE` lines stay.
+pub fn drop_retired_info_series(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        if !is_retired_info_sample(line.trim_end_matches('\n')) {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn is_retired_info_sample(line: &str) -> bool {
+    if line.starts_with('#') {
+        return false;
+    }
+    let name_end = line.find(['{', ' ']).unwrap_or(line.len());
+    if !line[..name_end].ends_with("_info") {
+        return false;
+    }
+    matches!(line.rsplit_once(' '), Some((_, "0" | "-0")))
 }
 
 /// Constant-time token comparison ([`sekai_core::secret::token_matches`]).
@@ -212,6 +248,31 @@ mod tests {
         }
         let none = router_any(vec![String::new()], None);
         assert_eq!(get(none, Some("Bearer ")).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn retired_info_series_are_left_out() {
+        let body = "# HELP x_info help\n# TYPE x_info gauge\n\
+x_info{v=\"1 0\"} 0\nx_info{v=\"2\"} 1\nx_info -0\nother_total 0\n\
+y_info_total{a=\"b\"} 0\nz_info 0\n";
+        assert_eq!(
+            drop_retired_info_series(body),
+            "# HELP x_info help\n# TYPE x_info gauge\nx_info{v=\"2\"} 1\nother_total 0\n\
+y_info_total{a=\"b\"} 0\n"
+        );
+        assert_eq!(drop_retired_info_series(""), "");
+        assert_eq!(drop_retired_info_series("a_info 0"), "");
+    }
+
+    #[test]
+    fn bearer_authorization_checks_every_token() {
+        let tokens = ["".to_string(), "a".to_string(), "b".to_string()];
+        assert!(bearer_authorized(&tokens, Some("Bearer a")));
+        assert!(bearer_authorized(&tokens, Some("Bearer b")));
+        assert!(!bearer_authorized(&tokens, Some("Bearer ")));
+        assert!(!bearer_authorized(&tokens, Some("Bearer c")));
+        assert!(!bearer_authorized(&tokens, Some("a")));
+        assert!(!bearer_authorized(&tokens, None));
     }
 
     #[test]

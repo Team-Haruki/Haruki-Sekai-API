@@ -45,6 +45,16 @@ pub use super::publish::{GitPushFailure, GitPushState};
 /// A bundle's embedded version (when present) and its master file names.
 type UnpackedBundle = (Option<VersionInfo>, HashSet<String>);
 
+/// How a sync cycle that did not fail ended.
+enum SyncDone {
+    /// Another sync of the region was running.
+    Skipped,
+    /// Nothing new from the owner; whether the export backfill changed files.
+    UpToDate { exports_changed: bool },
+    /// A bundle was pulled and published.
+    Synced,
+}
+
 /// Decide whether the remote (owner) master state warrants a pull: the owner
 /// is authoritative, so any dataVersion difference counts, as does a newer
 /// Nuverse cdnVersion.
@@ -111,6 +121,27 @@ impl MasterSyncer {
     /// Pull-and-apply one sync cycle. Returns Ok(true) when new master data
     /// was applied, Ok(false) when already up to date or a sync is running.
     pub async fn sync_once(&self) -> Result<bool, AppError> {
+        use crate::telemetry::MasterSyncResult;
+        let started = std::time::Instant::now();
+        let outcome = self.run_sync().await;
+        let (result, failed_step) = match &outcome {
+            Ok(SyncDone::Skipped) => (MasterSyncResult::Skipped, None),
+            Ok(SyncDone::UpToDate { .. }) => (MasterSyncResult::UpToDate, None),
+            Ok(SyncDone::Synced) => (MasterSyncResult::Synced, None),
+            Err((step, _)) => (MasterSyncResult::Failed, Some(*step)),
+        };
+        crate::telemetry::master_sync(self.region, result, failed_step, started.elapsed());
+        match outcome {
+            Ok(SyncDone::Skipped) => Ok(false),
+            Ok(SyncDone::UpToDate { exports_changed }) => Ok(exports_changed),
+            Ok(SyncDone::Synced) => Ok(true),
+            Err((_, error)) => Err(error),
+        }
+    }
+
+    /// One sync cycle; a failure names its step (the `step` label of
+    /// `haruki_sekai_master_sync_failures_total`).
+    async fn run_sync(&self) -> Result<SyncDone, (&'static str, AppError)> {
         let _guard = match self.sync_lock.try_lock() {
             Ok(g) => g,
             Err(_) => {
@@ -119,15 +150,21 @@ impl MasterSyncer {
                     "{} Master sync already in progress, skipping",
                     self.region.as_str().to_uppercase()
                 );
-                return Ok(false);
+                return Ok(SyncDone::Skipped);
             }
         };
-        let remote = self.fetch_remote_version().await?;
+        let remote = self
+            .fetch_remote_version()
+            .await
+            .map_err(|e| ("owner_version", e))?;
         let local = self.load_local_version().await;
+        crate::telemetry::master_data_version(self.region, &local.data_version);
         let need = need_sync(&remote, &local);
         let retry_ingest = !need && self.publisher.ingest_failed();
         if !need && !retry_ingest {
-            self.follow_owner_app_identity(&remote).await?;
+            self.follow_owner_app_identity(&remote)
+                .await
+                .map_err(|e| ("identity", e))?;
             // The version is saved before pushing. After a crash the commit may
             // still be local, even though the in-memory failure state was lost.
             // Reconcile once after every start, then retry failures on each tick
@@ -146,8 +183,10 @@ impl MasterSyncer {
             self.publisher
                 .run(&mut publication)
                 .await
-                .map_err(|e| e.error)?;
-            return Ok(publication.exports_changed);
+                .map_err(|e| ("publish", e.error))?;
+            return Ok(SyncDone::UpToDate {
+                exports_changed: publication.exports_changed,
+            });
         }
         if retry_ingest {
             warn!(
@@ -171,7 +210,7 @@ impl MasterSyncer {
         // time; prefer it over the separately fetched version so the recorded
         // version always matches the files actually written.
         self.unpack_incomplete.store(true, Ordering::Release);
-        let (bundle_version, produced) = self.pull_and_unpack().await?;
+        let (bundle_version, produced) = self.pull_and_unpack().await.map_err(|e| ("bundle", e))?;
         let version = bundle_version.unwrap_or(remote);
         let mut publication = Publication {
             produced: Some(produced),
@@ -198,20 +237,24 @@ impl MasterSyncer {
         self.publisher
             .run(&mut publication)
             .await
-            .map_err(|e| e.error)?;
+            .map_err(|e| ("publish", e.error))?;
         // The version file is written (the stages after it never fail), so
         // the directory is a complete unpack again. The sync lock is held
         // until this returns, so nobody reads the directory in between.
         self.unpack_incomplete.store(false, Ordering::Release);
-        let merged = publication
-            .published
-            .ok_or_else(|| AppError::Internal("sync published no version".to_string()))?;
+        let merged = publication.published.ok_or_else(|| {
+            (
+                "publish",
+                AppError::Internal("sync published no version".to_string()),
+            )
+        })?;
+        crate::telemetry::master_data_version(self.region, &merged.data_version);
         info!(
             "{} Master sync complete (dataVersion {})",
             self.region.as_str().to_uppercase(),
             merged.data_version
         );
-        Ok(true)
+        Ok(SyncDone::Synced)
     }
 
     /// Adopt the owner's app identity from `owner` (its version file or the
@@ -344,10 +387,18 @@ impl MasterSyncer {
                 tokio::fs::File::create(&tmp_tar).await?,
             );
             let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| AppError::NetworkError(e.to_string()))?;
-                file.write_all(&chunk).await?;
+            let mut received = 0u64;
+            let streamed = async {
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|e| AppError::NetworkError(e.to_string()))?;
+                    received += chunk.len() as u64;
+                    file.write_all(&chunk).await?;
+                }
+                Ok::<(), AppError>(())
             }
+            .await;
+            crate::telemetry::master_sync_bundle_bytes(self.region, received);
+            streamed?;
             file.flush().await?;
             drop(file);
 
@@ -1452,6 +1503,32 @@ mod tests {
             other => panic!("{:?}", other.map(|(v, files)| (v.is_some(), files))),
         }
         assert!(!root.join("master").exists(), "nothing unpacked");
+
+        // A whole cycle fails at the owner's version, and says so.
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        assert!(syncer.sync_once().await.is_err());
+        let jp = ("region", "jp");
+        assert_eq!(
+            capture.counter(names::MASTER_SYNCS, &[jp, ("result", "failed")]),
+            1
+        );
+        assert_eq!(
+            capture.counter(
+                names::MASTER_SYNC_FAILURES,
+                &[jp, ("step", "owner_version")]
+            ),
+            1
+        );
+        // A cycle that finds another one running is folded into it.
+        let paused = syncer.try_pause().unwrap();
+        assert!(!syncer.sync_once().await.unwrap());
+        drop(paused);
+        assert!(syncer.take_skipped_sync());
+        assert_eq!(
+            capture.counter(names::MASTER_SYNCS, &[jp, ("result", "skipped")]),
+            1
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

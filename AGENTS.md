@@ -119,7 +119,8 @@ src/
   test_support.rs          – Test-only helpers shared across modules (fake Redis, fake peer
                              node, bare AppState)
   relay.rs                 – Egress relay (`egress_relay` binary): token-gated CONNECT
-                             tunnel to allowlisted game hosts, nothing else
+                             tunnel to allowlisted game hosts, plus bearer-gated
+                             `GET /metrics`; nothing else
   upstream.rs              – RegionRouter: multi-upstream routing with priority-ordered
                              targets (local client + remote Haruki nodes), circuit breakers,
                              per-target status for /health
@@ -655,7 +656,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - The relay (`src/relay.rs`) is deliberately not a general proxy: CONNECT only, exact
   `host:port` allowlist (port 443 unless an entry names one), token as the Basic
   password, nothing logged about tunnel contents. TLS is end to end, so a relay holds
-  no accounts, keys or tokens. Keep it that way: no plain-HTTP forwarding, no wildcards
+  no accounts, keys or tokens. Keep it that way: no plain-HTTP forwarding, no wildcards.
+  The one non-CONNECT request it answers is `GET /metrics` (metrics token or legacy
+  internal token, never the relay token; 404 with neither)
 - A route URL can carry the relay token (`http://relay:<token>@host:9996`); never log a
   route URL, only its `name`
 - Accounts move in one direction only: the master pushes its whole set to
@@ -729,18 +732,27 @@ See `docs/failover.md` for the three roles and their config. Rules:
   library users only. Test `AppState`s ask for open mode explicitly (`Auth::open()`)
 
 ### Metrics (`telemetry.rs`, `docs/metrics.md`)
-- `haruki-sekai-api`, `master_registry` and `master_ingest` call `telemetry::install` (over
+- `haruki-sekai-api`, `master_registry`, `master_ingest` and `egress_relay` call
+  `telemetry::install` (over
   `sekai_http::telemetry::install`) once at
   startup and serve `GET /metrics`, gated like `/internal`: bearer
   `backend.internal_tokens.metrics` or `backend.internal_token` (registry/ingest with
-  neither: `registry.token` / `ingest.webhook_token`; `telemetry::metrics_tokens`), 404 when
-  no token, 401 on a wrong one. Never add an unauthenticated metrics path. On the API it moves
+  neither: `registry.token` / `ingest.webhook_token`, relay with neither: none;
+  `telemetry::metrics_tokens`), 404 when no token, 401 on a wrong one. Never add an unauthenticated metrics path. On the API it moves
   with `/internal/*` to `backend.internal_listen` when that is set
 - Emit through the helpers in `telemetry.rs` (names live in `telemetry::names`) and add every
   new metric to `docs/metrics.md`. Labels are bounded sets only: region, config names (route,
-  target, ingest target; an unnamed upstream is `upstream<n>`, never its URL), error kinds,
-  fixed kinds. Never a user id, uid, token, URL or raw path (`telemetry::endpoint_kind` maps
-  game paths to a fixed set)
+  target, ingest target; router target labels are unique, `upstream::target_labels`: an
+  unnamed or clashing upstream is `upstream<n>`, never its URL), error kinds, fixed kinds
+  (`LockPurpose`, `LoginPurpose`, `auth_failure_reason`, ...). Never a user id, uid, token,
+  URL, raw path or free-form message (`telemetry::endpoint_kind` maps game paths to a fixed
+  set)
+- An `_info` gauge is retired by setting its old series to 0; `/metrics` leaves zero-valued
+  `_info` samples out (`sekai_http::telemetry::drop_retired_info_series`). Set info gauges
+  from persisted state at startup, not only on the next change
+- Every wait on an account lock goes through `telemetry::timed_lock` (api lock, login lock,
+  image slot, with a `LockPurpose`); every login request through `send_login` with its
+  `LoginPurpose`
 - State that changes with time alone (gate backoff, breaker cooldown) is set at the
   transition and refreshed on every scrape (`api::routes::refresh_metrics`)
 - Tests capture metrics with `telemetry::testing::capture()` (a thread-local recorder; works in

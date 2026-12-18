@@ -241,7 +241,15 @@ pub(super) fn reads(program: Program, path: &str) -> bool {
                         | "master_database.dsn"
                 )
         }
-        Program::Relay => section == "egress_relay",
+        // `/metrics` on the relay takes the `metrics` capability or the
+        // legacy token (never the relay token).
+        Program::Relay => {
+            section == "egress_relay"
+                || matches!(
+                    path,
+                    "backend.internal_token" | "backend.internal_tokens.metrics"
+                )
+        }
     }
 }
 
@@ -833,7 +841,7 @@ registry: {token_env: REGISTRY_TOKEN}
         // keys are still not unknown.
         let file = load_for(
             Some(Program::Relay),
-            "backend: {internal_token_env: T, internal_token_file: /t}\negress_relay: {listen: '10.0.0.1:9996', token_env: R, allow_hosts: [h]}\n",
+            "backend: {}\nregistry: {token_env: T, token_file: /t}\negress_relay: {listen: '10.0.0.1:9996', token_env: R, allow_hosts: [h]}\n",
             &[("R", "relay")],
             &[],
         )
@@ -841,7 +849,7 @@ registry: {token_env: REGISTRY_TOKEN}
         assert!(file.unknown_keys.is_empty(), "{:?}", file.unknown_keys);
         assert_eq!(file.unresolved_secrets.len(), 1);
         assert!(file.unresolved_secrets[0].contains("set only one of"));
-        assert_eq!(file.config.backend.internal_token, "");
+        assert_eq!(file.config.registry.token, "");
     }
 
     #[test]
@@ -885,7 +893,7 @@ registry: {token_env: REGISTRY_TOKEN}
                 false, false, false, false, false, true, true, false, true, false, false]),
             (Program::Ingest, [false, false, true, true, false, false, true, false, false,
                 false, false, false, false, false, false, false, false, false, true, false]),
-            (Program::Relay, [false, false, false, false, false, false, false, false, false,
+            (Program::Relay, [false, false, true, true, false, false, false, false, false,
                 false, false, false, false, false, false, false, false, false, false, true]),
         ];
         for (program, expected) in expected {

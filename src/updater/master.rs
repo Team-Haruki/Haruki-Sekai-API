@@ -94,6 +94,10 @@ impl MasterUpdater {
             .build()
             .unwrap_or_default();
 
+        // The version this node holds from before a restart: the info
+        // series is there before the first check (re-read at every check).
+        crate::telemetry::master_data_version(region, &ctx.version_state().current().data_version);
+
         let config = ctx.config();
         let publisher = MasterPublisher::new(PublisherConfig {
             target: PublishTarget {
@@ -203,6 +207,7 @@ impl MasterUpdater {
                 return CheckOutcome::failed("version_file", Some(e.kind()));
             }
         };
+        crate::telemetry::master_data_version(self.region, &current_version.data_version);
         let started = std::time::Instant::now();
         let check = match self.versions.check().await {
             Ok(check) => check,
