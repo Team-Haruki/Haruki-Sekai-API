@@ -1,0 +1,130 @@
+[
+  {
+    "kind": "session_error",
+    "message": "Session expired",
+    "httpStatus": 403,
+    "targetFault": true
+  },
+  {
+    "kind": "cookie_expired",
+    "message": "Cookie expired",
+    "httpStatus": 403,
+    "targetFault": true
+  },
+  {
+    "kind": "upgrade_required",
+    "message": "Upgrade required",
+    "httpStatus": 426,
+    "targetFault": true
+  },
+  {
+    "kind": "under_maintenance",
+    "message": "Server under maintenance",
+    "httpStatus": 503,
+    "targetFault": false
+  },
+  {
+    "kind": "signature_error",
+    "message": "Invalid signature",
+    "httpStatus": 500,
+    "targetFault": true
+  },
+  {
+    "kind": "no_account",
+    "message": "No accounts configured",
+    "httpStatus": 503,
+    "targetFault": true
+  },
+  {
+    "kind": "no_client",
+    "message": "No client available",
+    "httpStatus": 503,
+    "targetFault": true
+  },
+  {
+    "kind": "invalid_server_region",
+    "message": "Invalid server region: d",
+    "httpStatus": 400,
+    "targetFault": false
+  },
+  {
+    "kind": "invalid_http_status",
+    "envelopeStatus": 418,
+    "message": "Invalid HTTP status: 418",
+    "httpStatus": 502,
+    "targetFault": true
+  },
+  {
+    "kind": "crypto",
+    "message": "Crypto error: d",
+    "httpStatus": 500,
+    "targetFault": true
+  },
+  {
+    "kind": "parse",
+    "message": "Parse error: d",
+    "httpStatus": 400,
+    "targetFault": false
+  },
+  {
+    "kind": "upstream_data",
+    "message": "Upstream data error: d",
+    "httpStatus": 502,
+    "targetFault": true
+  },
+  {
+    "kind": "network",
+    "message": "Network error: d",
+    "httpStatus": 502,
+    "targetFault": true
+  },
+  {
+    "kind": "database",
+    "message": "Database error: d",
+    "httpStatus": 500,
+    "targetFault": true
+  },
+  {
+    "kind": "redis",
+    "message": "Redis error: d",
+    "httpStatus": 500,
+    "targetFault": true
+  },
+  {
+    "kind": "io",
+    "message": "IO error: d",
+    "httpStatus": 500,
+    "targetFault": true
+  },
+  {
+    "kind": "auth",
+    "message": "Authentication error: d",
+    "httpStatus": 401,
+    "targetFault": false
+  },
+  {
+    "kind": "not_found",
+    "message": "Not found: d",
+    "httpStatus": 404,
+    "targetFault": false
+  },
+  {
+    "kind": "forbidden",
+    "message": "Forbidden: d",
+    "httpStatus": 403,
+    "targetFault": false
+  },
+  {
+    "kind": "internal",
+    "message": "Internal error: d",
+    "httpStatus": 500,
+    "targetFault": true
+  },
+  {
+    "kind": "unknown",
+    "envelopeStatus": 520,
+    "message": "Unknown error: status=520, body=d",
+    "httpStatus": 502,
+    "targetFault": false
+  }
+]

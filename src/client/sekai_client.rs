@@ -1364,6 +1364,69 @@ impl SekaiClient {
         }
     }
 
+    /// A version-check login (the producer's every-minute check, or
+    /// `/internal/login-probe` on behalf of a remote producer), with the
+    /// caller holding the account's API lock.
+    ///
+    /// It logs in like [`Self::login_locked`] (same route, cookie and
+    /// provider recovery) but stays out of the serving route's verdicts: a
+    /// failure is not counted toward the egress failure streak, probes no
+    /// standby and never closes the login gate; nothing here counts toward
+    /// futility. The login gate applies as it does to any login: closed, it
+    /// fails the check fast; once its backoff has run out the check may be
+    /// the half-open probe, which re-arms the gate with a doubled backoff, so
+    /// a route that keeps rejecting sees at most one login per backoff (up to
+    /// 5 min) from version checks, however quiet serving traffic is. A
+    /// success is reported like any login: it proves logins work on the
+    /// route, and a login-caused gate reopens (a futility gate does not). A
+    /// Provider account the game rejects ambiguously (403/500) after its
+    /// credential re-read is deferred like on a serving login. The outcome
+    /// is logged and counted in `haruki_sekai_version_probe_logins_total`.
+    pub(crate) async fn probe_login_locked(
+        &self,
+        session: &AccountSession,
+    ) -> Result<LoginResponse, AppError> {
+        if let Err(gated) = self.egress.check_gate() {
+            telemetry::version_probe_login(self.region, "gated");
+            return Err(gated);
+        }
+        let (epoch, http) = self.egress.active();
+        let mut result = match self.login_via(session, &http, None).await {
+            Err(error @ AppError::InvalidHttpStatus(403 | 500)) if session.provider().is_some() => {
+                self.retry_provider_login(session, &http, error).await
+            }
+            result => result,
+        };
+        if matches!(result, Err(AppError::CookieExpired)) && self.recover_cookies().await.is_ok() {
+            result = self.login_via(session, &http, None).await;
+        }
+        match &result {
+            Ok(_) => {
+                session.mark_logged_in(epoch);
+                self.egress.note_login_success(epoch);
+                telemetry::version_probe_login(self.region, "ok");
+            }
+            Err(error) => {
+                warn!(
+                    "{} Version-check login failed (not counted against the egress route): {}",
+                    self.region.as_str().to_uppercase(),
+                    error
+                );
+                telemetry::version_probe_login(self.region, "failed");
+                // The credential was re-read and is still rejected: keep the
+                // account out of rotation for a poll interval, as a serving
+                // login would, instead of letting the next caller resend it.
+                if session.provider().is_some()
+                    && matches!(error, AppError::InvalidHttpStatus(403 | 500))
+                    && epoch == self.egress.epoch()
+                {
+                    self.defer_provider_login(session, error);
+                }
+            }
+        }
+        result
+    }
+
     /// Log `session` in through each standby route of `evaluation`. The first
     /// one that accepts the login becomes the active route; otherwise the
     /// evaluation is handed back for the caller's verdict.
@@ -2968,6 +3031,67 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // A version check whose Provider credential is rejected (403/500) and
+    // whose re-read brings the same fingerprint defers the account like a
+    // serving login does: nobody sends that credential again for a poll
+    // interval, neither serving traffic nor the next check.
+    #[tokio::test]
+    async fn version_check_defers_a_rejected_provider_account() {
+        let provider = ProviderStub::default();
+        let game = GameLoginStub::default();
+        let (provider_url, provider_task) = spawn_app(
+            Router::new()
+                .route("/v1/account", axum::routing::get(provider_stub))
+                .with_state(provider.clone()),
+        )
+        .await;
+        let (game_url, game_task) = spawn_app(
+            Router::new()
+                .route("/api/user/auth", axum::routing::post(game_login_stub))
+                .with_state(game.clone()),
+        )
+        .await;
+        let (client, root) =
+            make_provider_client(ServerRegion::Tw, &game_url, &provider_url, &["one"]).await;
+        let view = provider_response(ServerRegion::Tw, "one", 1, 101, 10);
+        game.replies.lock().insert(
+            view["access_token"].as_str().unwrap().to_string(),
+            ("101", StatusCode::FORBIDDEN),
+        );
+        provider
+            .accounts
+            .lock()
+            .insert("one".into(), (StatusCode::OK, view));
+        client.init().await.unwrap();
+        let session = client.get_session().unwrap();
+        let reads = provider.reads.lock().len();
+        {
+            let _api = session.lock_api().await;
+            assert!(matches!(
+                client.probe_login_locked(&session).await,
+                Err(AppError::InvalidHttpStatus(403))
+            ));
+        }
+        assert_eq!(game.logins.lock().len(), 1);
+        assert_eq!(provider.reads.lock().len(), reads + 1, "credential re-read");
+        assert!(!client.egress.is_gated(), "a version check never gates");
+
+        assert!(client.get_session().is_none(), "the account sits out");
+        assert!(matches!(
+            client.login(&session).await,
+            Err(AppError::NoAccountError)
+        ));
+        {
+            let _api = session.lock_api().await;
+            assert!(client.probe_login_locked(&session).await.is_err());
+        }
+        assert_eq!(game.logins.lock().len(), 1, "no second login within 60 s");
+        assert_eq!(provider.reads.lock().len(), reads + 1);
+        provider_task.abort();
+        game_task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn provider_login_tries_standby_and_a_rejected_probe_preserves_that_session() {
         let region = ServerRegion::Kr;
@@ -3775,6 +3899,140 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // The producer's every-minute version check logs in with a serving
+    // account. Its failures must not count against the serving egress route:
+    // before, two failed checks across two accounts probed the standbys and
+    // closed the login gate for the region's real traffic.
+    #[tokio::test]
+    async fn version_check_logins_never_close_the_gate_or_probe_standbys() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let primary = spawn_route(200, 200).await;
+        let standby = spawn_route(200, 200).await;
+        let (client, root) =
+            make_egress_client(&[("primary", &primary.url), ("standby", &standby.url)]).await;
+        write_accounts(&root, &["10", "11"]);
+        client.reload_accounts().await.unwrap();
+        assert_eq!((primary.logins(), standby.logins()), (2, 0));
+
+        primary.set_login_status(403);
+        for _ in 0..4 {
+            let session = client.get_session().unwrap();
+            let _api = session.lock_api().await;
+            assert!(client.probe_login_locked(&session).await.is_err());
+        }
+        let status = client.egress.status();
+        assert_eq!(status.active, "primary");
+        assert!(!status.gated, "version checks never close the gate");
+        assert_eq!(status.switches, 0);
+        assert_eq!(standby.logins(), 0, "and never probe a standby");
+        assert_eq!(primary.logins(), 6);
+        let en = ("region", "en");
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
+            4
+        );
+
+        // Serving logins still do: two failures across two accounts probe
+        // the standby, which accepts the account, so the region moves.
+        for _ in 0..2 {
+            let session = client.get_session().unwrap();
+            let _ = client.login(&session).await;
+        }
+        assert_eq!(client.egress.active_name(), "standby");
+        assert_eq!(standby.logins(), 1);
+        let session = client.get_session().unwrap();
+        let _api = session.lock_api().await;
+        client.probe_login_locked(&session).await.unwrap();
+        assert_eq!(
+            standby.logins(),
+            2,
+            "a version check follows the active route"
+        );
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "ok")]),
+            1
+        );
+        primary.task.abort();
+        standby.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A closed gate still stops a version check (no login leaves the node).
+    // Once the backoff runs out the check is the half-open probe like any
+    // login: it re-arms the gate with a doubled backoff, so a route that
+    // keeps rejecting sees one version-check login per backoff, not one a
+    // minute, even with no serving traffic to take the probe. A success
+    // reopens a gate a login failure closed.
+    #[tokio::test]
+    async fn version_check_logins_are_rationed_by_a_closed_gate() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let game = spawn_route(403, 200).await;
+        let (client, root) = make_client(ServerRegion::En, &game.url).await;
+        write_accounts(&root, &["10", "11"]);
+        client.reload_accounts().await.unwrap();
+        assert!(
+            client.egress.is_gated(),
+            "uniform rejection closes the gate"
+        );
+        let logins = game.logins();
+        let probe = || async {
+            let session = client.get_session().unwrap();
+            let _api = session.lock_api().await;
+            client.probe_login_locked(&session).await
+        };
+
+        for _ in 0..3 {
+            assert!(probe().await.is_err());
+        }
+        assert_eq!(game.logins(), logins, "no login behind a closed gate");
+        let en = ("region", "en");
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "gated")]),
+            3
+        );
+
+        // Backoff over: one check logs in (and fails) and re-arms the gate
+        // with a doubled backoff; the checks after it are refused again.
+        let mut backoffs = Vec::new();
+        for round in 1..=2 {
+            client.egress.expire_timers_for_test();
+            for _ in 0..5 {
+                assert!(probe().await.is_err());
+            }
+            assert_eq!(
+                game.logins(),
+                logins + round,
+                "one login per expired backoff"
+            );
+            let status = client.egress.status();
+            assert!(status.gated, "a failed check leaves the gate re-armed");
+            backoffs.push(status.gate_secs_left.unwrap());
+        }
+        assert!(
+            backoffs[0] > 30 && backoffs[1] > backoffs[0],
+            "the backoff doubles: {backoffs:?}"
+        );
+        assert_eq!(
+            capture.counter(names::VERSION_PROBE_LOGINS, &[en, ("result", "failed")]),
+            2
+        );
+        assert!(
+            client.egress.check_gate().is_err(),
+            "serving logins stay behind the re-armed gate"
+        );
+
+        // A successful check reopens a login-caused gate.
+        game.set_login_status(200);
+        client.egress.expire_timers_for_test();
+        probe().await.unwrap();
+        assert!(!client.egress.is_gated());
+        client.get_game_api(PROFILE, None).await.unwrap();
+        game.task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // Relogins by trigger, futile recoveries, the futility gate and the
     // logins it refuses.
     #[tokio::test]
@@ -3982,6 +4240,192 @@ mod tests {
             client.import_accounts(&exported, false).await,
             Err(AppError::Forbidden(_))
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The account set pushed to standbys must be byte-identical between runs
+    // whatever order the directory lists files in, because the standby skips
+    // a push whose bytes it already holds: files sorted by path, objects with
+    // their own key order.
+    #[tokio::test]
+    async fn exported_account_push_is_byte_stable() {
+        let (client, root) = make_client(ServerRegion::En, "http://127.0.0.1:1").await;
+        for (file, body) in [
+            (
+                "b.json",
+                r#"{"credential":"c","userId":"20","deviceId":"d"}"#,
+            ),
+            (
+                "a.json",
+                r#"[{"userId":"10","credential":"c","deviceId":"d"},{"deviceId":"d","userId":"11","credential":"c"}]"#,
+            ),
+            (
+                "c.json",
+                r#"{"userId":"30","deviceId":"d","credential":"c"}"#,
+            ),
+        ] {
+            std::fs::write(root.join("accounts").join(file), body).unwrap();
+        }
+        let push = |accounts| {
+            serde_json::to_string(&crate::upstream::AccountPushRequest {
+                server: "en".to_string(),
+                accounts,
+                clear: false,
+            })
+            .unwrap()
+        };
+        let (first, _) = client.export_accounts().unwrap();
+        let expected = concat!(
+            r#"{"server":"en","accounts":["#,
+            r#"{"userId":"10","credential":"c","deviceId":"d"},"#,
+            r#"{"deviceId":"d","userId":"11","credential":"c"},"#,
+            r#"{"credential":"c","userId":"20","deviceId":"d"},"#,
+            r#"{"userId":"30","deviceId":"d","credential":"c"}"#,
+            r#"],"clear":false}"#
+        );
+        assert_eq!(push(first), expected);
+        // Rewriting the files in another order changes nothing on the wire.
+        for file in ["c.json", "a.json", "b.json"] {
+            let path = root.join("accounts").join(file);
+            let body = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, body).unwrap();
+        }
+        assert_eq!(push(client.export_accounts().unwrap().0), expected);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A server that accepts connections, reads the request and closes the
+    /// socket without answering (a call that never got an HTTP response),
+    /// counting the requests by method.
+    async fn dropping_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = methods.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&head);
+                    if let Some(method) = line.split(' ').next().filter(|m| !m.is_empty()) {
+                        seen.lock().push(method.to_string());
+                    }
+                    drop(socket);
+                });
+            }
+        });
+        (format!("http://{address}"), methods)
+    }
+
+    // Only GET is retried at the network layer. A POST that timed out or
+    // lost its connection may already have run on the game server (an entry,
+    // a purchase), so it is sent exactly once.
+    #[tokio::test]
+    async fn only_get_is_retried_at_the_network_layer() {
+        let (url, methods) = dropping_server().await;
+        let (client, root) = make_client(ServerRegion::En, &url).await;
+        client.sessions.write().push(session(ServerRegion::En, "1"));
+        let error = client.get_game_api("/game", None).await.unwrap_err();
+        assert_eq!(error.kind(), "network");
+        assert_eq!(methods.lock().clone(), ["GET", "GET"]);
+        methods.lock().clear();
+        let error = client
+            .post_game_api_body("/game", &json!({"entry": true}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), "network");
+        assert_eq!(methods.lock().clone(), ["POST"], "a POST is never resent");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Game request bodies must be msgpack MAPs. rmp_serde encodes a Rust
+    // struct as an ARRAY, which the game rejects or misreads; bodies reach
+    // the cryptor as JSON values (the router converts with
+    // `serde_json::to_value`), and login bodies use `to_vec_named`.
+    #[tokio::test]
+    async fn request_bodies_are_msgpack_maps() {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            is_back_number: bool,
+            submitted_at: i64,
+        }
+        let entry = Entry {
+            is_back_number: false,
+            submitted_at: 7,
+        };
+        let is_map = |bytes: &[u8]| matches!(bytes[0], 0x80..=0x8f | 0xde | 0xdf);
+        let cryptor = SekaiCryptor::from_hex(KEY, IV).unwrap();
+        // The trap itself: a struct packed directly is an array.
+        let direct = cryptor
+            .decrypt_msgpack(&cryptor.pack(&entry).unwrap())
+            .unwrap();
+        assert!(matches!(direct[0], 0x90..=0x9f), "struct -> msgpack array");
+
+        // (path, encrypted body) of each request the game received.
+        type Received = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+        let bodies: Received = Arc::default();
+        let seen = bodies.clone();
+        let reply = encrypted(json!({"ok": true}));
+        let app = Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let seen = seen.clone();
+            let reply = reply.clone();
+            async move {
+                seen.lock().push((uri.path().to_string(), body.to_vec()));
+                AxumResponse::builder()
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(reply))
+                    .unwrap()
+            }
+        });
+        let (url, server) = spawn_app(app).await;
+        let (client, root) = make_client(ServerRegion::En, &url).await;
+        client.sessions.write().push(session(ServerRegion::En, "1"));
+        let client = Arc::new(client);
+        let router = crate::upstream::RegionRouter::new(
+            ServerRegion::En,
+            Some((client.clone(), 0)),
+            &[],
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        router
+            .post_game_api_body("/user/{userId}/entry", &entry, None)
+            .await
+            .unwrap();
+        let (path, body) = bodies.lock().last().cloned().unwrap();
+        assert_eq!(path, "/api/user/1/entry");
+        let packed = cryptor.decrypt_msgpack(&body).unwrap();
+        assert!(is_map(&packed), "router POST body is a map");
+        assert_eq!(
+            crate::crypto::decode_msgpack_value(&packed).unwrap(),
+            json!({"isBackNumber": false, "submittedAt": 7})
+        );
+        // Login bodies of both families.
+        let cp = AccountType::CP(SekaiAccountCP {
+            user_id: "1".to_string(),
+            device_id: "d".to_string(),
+            credential: "c".to_string(),
+        });
+        let nuverse = AccountType::Nuverse(SekaiAccountNuverse {
+            user_id: "2".to_string(),
+            device_id: "d".to_string(),
+            access_token: "t".to_string(),
+        });
+        for account in [cp, nuverse] {
+            assert!(is_map(&account.dump().unwrap()), "login body is a map");
+        }
+        server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 

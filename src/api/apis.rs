@@ -152,7 +152,7 @@ struct CachePolicy {
 /// literal `{userId}` placeholder), so all callers share one entry. Only
 /// successful (200) responses are cached.
 async fn cache_get(state: &AppState, key: &str) -> Option<String> {
-    let mut conn = state.redis.as_ref()?.clone();
+    let mut conn = state.redis.get()?.clone();
     redis::AsyncCommands::get::<_, Option<String>>(&mut conn, key)
         .await
         .ok()
@@ -160,7 +160,7 @@ async fn cache_get(state: &AppState, key: &str) -> Option<String> {
 }
 
 async fn cache_set(state: &AppState, key: &str, json: &str, ttl_secs: f64, max_stale_secs: f64) {
-    if let Some(ref redis) = state.redis {
+    if let Some(redis) = state.redis.get() {
         let mut conn = redis.clone();
         let entry = encode_cache_entry(now_ms() + (ttl_secs * 1000.0) as u64, json);
         // Redis eviction only needs second granularity; freshness is decided by
@@ -732,7 +732,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: None,
+            master_db_pending: Default::default(),
+            redis: Default::default(),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         };
@@ -752,61 +753,14 @@ mod tests {
         assert_eq!(decode_cache_entry(r#"{"a":1}"#), None);
     }
 
-    /// A Redis stand-in that answers GET and SETEX from a shared map (and OK
-    /// to the client's connection setup), so the cache is exercised for real.
+    /// The shared Redis stand-in (`test_support::fake_redis`): its manager
+    /// and the map it serves.
     async fn fake_redis() -> (
         redis::aio::ConnectionManager,
-        Arc<parking_lot::Mutex<HashMap<String, String>>>,
+        crate::test_support::RedisStore,
     ) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-        let store = Arc::new(parking_lot::Mutex::new(HashMap::<String, String>::new()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let shared = store.clone();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let store = shared.clone();
-                tokio::spawn(async move {
-                    let (read, mut write) = socket.into_split();
-                    let mut read = tokio::io::BufReader::new(read);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                        let count: usize = line.trim().trim_start_matches('*').parse().unwrap();
-                        let mut args = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            line.clear();
-                            read.read_line(&mut line).await.unwrap();
-                            let len: usize = line.trim().trim_start_matches('$').parse().unwrap();
-                            let mut arg = vec![0u8; len + 2];
-                            read.read_exact(&mut arg).await.unwrap();
-                            arg.truncate(len);
-                            args.push(String::from_utf8(arg).unwrap());
-                        }
-                        let reply = match args[0].to_ascii_uppercase().as_str() {
-                            "GET" => match store.lock().get(&args[1]) {
-                                Some(value) => format!("${}\r\n{}\r\n", value.len(), value),
-                                None => "$-1\r\n".to_string(),
-                            },
-                            "SETEX" => {
-                                store.lock().insert(args[1].clone(), args[3].clone());
-                                "+OK\r\n".to_string()
-                            }
-                            _ => "+OK\r\n".to_string(),
-                        };
-                        if write.write_all(reply.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        let client = redis::Client::open(format!("redis://{address}")).unwrap();
-        let manager = redis::aio::ConnectionManager::new(client).await.unwrap();
-        (manager, store)
+        let fake = crate::test_support::fake_redis().await;
+        (fake.manager, fake.store)
     }
 
     /// A router whose upstream numbers its answers and records each request.
@@ -865,7 +819,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: Some(redis),
+            master_db_pending: Default::default(),
+            redis: crate::db::RedisSlot::connected(redis),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         };
@@ -1348,5 +1303,102 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    // The response cache key has no account in it (paths keep the literal
+    // `{userId}` and the caller is not part of it), so only answers that do
+    // not depend on the calling or the bot account may be cached. The
+    // endpoints whose answers do (housing entry, back-number lists, custom
+    // score search) must reach the game on every call and never touch Redis.
+    #[tokio::test]
+    async fn only_account_independent_answers_are_cached() {
+        let (state, store, requests) = counting_state("backend: {}").await;
+        let caller = || {
+            Some(crate::api::middleware::AuthUser {
+                id: "caller-42".to_string(),
+                credential: "credential".to_string(),
+            })
+        };
+        for round in 1..=2 {
+            let before = requests.lock().len();
+            post_mysekai_housing_competition_entry(
+                State(state.clone()),
+                Path(("jp".to_string(), "1".to_string(), "2".to_string())),
+                Query(MySekaiHousingCompetitionEntryQuery {
+                    is_back_number: None,
+                    mysekai_owner_user_submitted_at: 10,
+                }),
+            )
+            .await
+            .unwrap();
+            get_mysekai_housing_competition_back_number_top_list(
+                State(state.clone()),
+                Path("jp".to_string()),
+            )
+            .await
+            .unwrap();
+            get_mysekai_housing_competition_back_number_list(
+                State(state.clone()),
+                Path(("jp".to_string(), "7".to_string())),
+            )
+            .await
+            .unwrap();
+            get_custom_music_score_published_search(
+                State(state.clone()),
+                Path(("jp".to_string(), "%user_id".to_string(), "s".to_string())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(requests.lock().len() - before, 4, "round {round}");
+        }
+        assert!(store.lock().is_empty(), "uncached endpoints wrote to Redis");
+
+        // Every cached endpoint, called with an authenticated caller.
+        get_user_profile(
+            State(state.clone()),
+            axum::Extension(caller()),
+            Path(("jp".to_string(), "123".to_string())),
+            Query(CacheQuery::default()),
+        )
+        .await
+        .unwrap();
+        let region = || Path("jp".to_string());
+        let event = || Path(("jp".to_string(), "9".to_string()));
+        let query = || Query(CacheQuery::default());
+        get_system(State(state.clone()), region(), query())
+            .await
+            .unwrap();
+        get_information(State(state.clone()), region(), query())
+            .await
+            .unwrap();
+        get_event_ranking_top100(State(state.clone()), event(), query())
+            .await
+            .unwrap();
+        get_event_ranking_border(State(state.clone()), event(), query())
+            .await
+            .unwrap();
+        get_mysekai_housing_competition_list(
+            State(state.clone()),
+            Path(("jp".to_string(), "3".to_string())),
+            Query(MySekaiHousingCompetitionListQuery {
+                is_lottery: Some("false".to_string()),
+                cache: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let mut keys: Vec<String> = store.lock().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "haruki_sekai_resp:jp:/event/9/ranking-border",
+                "haruki_sekai_resp:jp:/information",
+                "haruki_sekai_resp:jp:/system",
+                "haruki_sekai_resp:jp:/user/{userId}/123/profile",
+                "haruki_sekai_resp:jp:/user/{userId}/event/9/ranking?rankingViewType=top100",
+                "haruki_sekai_resp:jp:/user/{userId}/mysekai/housing-competition/3/list?isLottery=False",
+            ]
+        );
     }
 }

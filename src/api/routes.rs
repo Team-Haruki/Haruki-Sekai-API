@@ -50,6 +50,11 @@ pub struct HealthResponse {
     /// breaker state. Informational: it does not change `status`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub routers: BTreeMap<&'static str, Vec<crate::upstream::RouterTargetStatus>>,
+    /// Optional dependencies that were down at startup and have not
+    /// answered yet (`redis`, `masterDatabase`: `"connecting"`). Listed only
+    /// while one is pending, which also makes `status` `degraded`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dependencies: BTreeMap<&'static str, &'static str>,
 }
 
 pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<HealthResponse> {
@@ -88,9 +93,17 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
             );
         }
     }
-    let serving = regions
-        .values()
-        .all(|region| region.sessions > 0 && !region.gated);
+    let mut dependencies = BTreeMap::new();
+    if state.redis.is_pending() {
+        dependencies.insert("redis", "connecting");
+    }
+    if state.master_db_pending.is_pending() {
+        dependencies.insert("masterDatabase", "connecting");
+    }
+    let serving = dependencies.is_empty()
+        && regions
+            .values()
+            .all(|region| region.sessions > 0 && !region.gated);
     let routers = state
         .routers
         .iter()
@@ -102,6 +115,7 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
         uptime_secs: uptime,
         regions,
         routers,
+        dependencies,
     })
 }
 
@@ -266,7 +280,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: None,
+            master_db_pending: Default::default(),
+            redis: Default::default(),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         })
@@ -384,6 +399,34 @@ mod tests {
                 "consecutiveFailures": 0
             }])
         );
+    }
+
+    // Redis or the master database down at startup no longer stops the
+    // server; /health says so (and is `degraded`) until they answer, and
+    // adds nothing once they have.
+    #[tokio::test]
+    async fn health_degrades_while_a_dependency_is_still_connecting() {
+        let mut state = Arc::try_unwrap(empty_state()).ok().unwrap();
+        state.redis = crate::db::RedisSlot::pending();
+        state.master_db_pending = crate::db::PendingConnection::pending();
+        let state = Arc::new(state);
+        let Json(health) = health_check(State(state.clone())).await;
+        assert_eq!(health.status, "degraded");
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(
+            json["dependencies"],
+            serde_json::json!({"masterDatabase": "connecting", "redis": "connecting"})
+        );
+
+        let mut state = Arc::try_unwrap(state).ok().unwrap();
+        state.redis = crate::db::RedisSlot::default();
+        state.master_db_pending = crate::db::PendingConnection::default();
+        let Json(health) = health_check(State(Arc::new(state))).await;
+        assert_eq!(health.status, "ok");
+        assert!(serde_json::to_value(&health)
+            .unwrap()
+            .get("dependencies")
+            .is_none());
     }
 
     async fn get_metrics(app: Router, auth: Option<&str>) -> axum::http::StatusCode {

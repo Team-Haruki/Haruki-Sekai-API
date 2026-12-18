@@ -155,6 +155,14 @@ pub enum ImageKind {
 }
 
 impl ImageKind {
+    /// Whether the image's whole path is content hashes, so a copy fetched
+    /// once cannot go stale: only the custom music score (two hashes). The
+    /// thumbnails are keyed by a user hash and an object id (housing,
+    /// profile card) that may survive an edit of the object.
+    pub fn content_addressed(&self) -> bool {
+        matches!(self, ImageKind::CpMusicScore)
+    }
+
     /// Content type of a successful fetch. Never `application/json`, which is
     /// what lets the internal endpoint disambiguate bytes from an error
     /// envelope on the same 200 status.
@@ -451,6 +459,8 @@ fn breaker_gauge(state: &str) -> f64 {
 pub struct RegionRouter {
     region: ServerRegion,
     targets: Vec<Target>,
+    /// Single-flight and short memory cache of the public image routes.
+    image_cache: crate::image_cache::ImageCache,
 }
 
 impl RegionRouter {
@@ -523,7 +533,11 @@ impl RegionRouter {
                 .collect::<Vec<_>>()
                 .join(" -> ")
         );
-        Some(Self { region, targets })
+        Some(Self {
+            region,
+            targets,
+            image_cache: crate::image_cache::ImageCache::default(),
+        })
     }
 
     pub async fn get_game_api(
@@ -591,6 +605,38 @@ impl RegionRouter {
             }
         }
         Err(last_err)
+    }
+
+    /// [`Self::get_image`] for the public (unauthenticated) image routes:
+    /// concurrent requests for the same image share one fetch, and a fetched
+    /// content-addressed image (the custom music score) is served from
+    /// memory for a minute ([`crate::image_cache`]); thumbnails are only
+    /// coalesced. Only successes are kept.
+    pub async fn get_public_image(
+        &self,
+        kind: ImageKind,
+        param1: &str,
+        param2: &str,
+    ) -> Result<bytes::Bytes, AppError> {
+        use crate::image_cache::ImageCacheOutcome;
+        let key = format!("{kind:?}/{param1}/{param2}");
+        let (result, outcome) = self
+            .image_cache
+            .get_or_fetch(&key, kind.content_addressed(), || async {
+                self.get_image(kind, param1, param2)
+                    .await
+                    .map(bytes::Bytes::from)
+            })
+            .await;
+        match outcome {
+            ImageCacheOutcome::Hit => telemetry::api_cache(self.region, "public_image", "hit"),
+            ImageCacheOutcome::Miss => telemetry::api_cache(self.region, "public_image", "miss"),
+            ImageCacheOutcome::Coalesced => {
+                telemetry::api_cache(self.region, "public_image", "miss");
+                telemetry::api_cache_coalesced(self.region, "public_image");
+            }
+        }
+        result
     }
 
     /// Every target in priority order with its breaker state.
@@ -885,6 +931,126 @@ mod tests {
         let router = RegionRouter::new(ServerRegion::Cn, None, &ups, http).unwrap();
         let names: Vec<_> = router.targets.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["b", "a"]);
+    }
+
+    /// One value of every `AppError` variant. The match below has no
+    /// wildcard: a new variant does not compile until it is listed here, and
+    /// then the wire table test fails until the table has its row.
+    fn one_of_each_app_error() -> Vec<AppError> {
+        let all = vec![
+            AppError::SessionError,
+            AppError::CookieExpired,
+            AppError::UpgradeRequired,
+            AppError::UnderMaintenance,
+            AppError::SignatureError,
+            AppError::NoAccountError,
+            AppError::NoClientAvailable,
+            AppError::InvalidServerRegion("d".to_string()),
+            AppError::InvalidHttpStatus(418),
+            AppError::CryptoError("d".to_string()),
+            AppError::ParseError("d".to_string()),
+            AppError::UpstreamData("d".to_string()),
+            AppError::NetworkError("d".to_string()),
+            AppError::DatabaseError("d".to_string()),
+            AppError::RedisError("d".to_string()),
+            AppError::IoError("d".to_string()),
+            AppError::AuthError("d".to_string()),
+            AppError::NotFound("d".to_string()),
+            AppError::Forbidden("d".to_string()),
+            AppError::Internal("d".to_string()),
+            AppError::Unknown {
+                status: 418,
+                body: "d".to_string(),
+            },
+        ];
+        let mut listed = 0;
+        for error in &all {
+            match error {
+                AppError::SessionError
+                | AppError::CookieExpired
+                | AppError::UpgradeRequired
+                | AppError::UnderMaintenance
+                | AppError::SignatureError
+                | AppError::NoAccountError
+                | AppError::NoClientAvailable
+                | AppError::InvalidServerRegion(_)
+                | AppError::InvalidHttpStatus(_)
+                | AppError::CryptoError(_)
+                | AppError::ParseError(_)
+                | AppError::UpstreamData(_)
+                | AppError::NetworkError(_)
+                | AppError::DatabaseError(_)
+                | AppError::RedisError(_)
+                | AppError::IoError(_)
+                | AppError::AuthError(_)
+                | AppError::NotFound(_)
+                | AppError::Forbidden(_)
+                | AppError::Internal(_)
+                | AppError::Unknown { .. } => listed += 1,
+            }
+        }
+        assert_eq!(listed, all.len());
+        all
+    }
+
+    /// Every `AppError` kind as it crosses the wire (`src/testdata/wire/
+    /// app_errors.json`): the kind string, the message a receiver rebuilds,
+    /// the HTTP status it maps to and whether the caller fails over on it.
+    /// A rolling update mixes node versions, so none of these may change.
+    #[test]
+    fn app_error_kinds_match_the_wire_table() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/testdata/wire/app_errors.json"
+        );
+        let table: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        // One row per AppError variant, and no two variants share a kind.
+        let variants: Vec<&str> = one_of_each_app_error().iter().map(AppError::kind).collect();
+        let kinds: std::collections::BTreeSet<&str> = variants.iter().copied().collect();
+        assert_eq!(kinds.len(), variants.len(), "duplicate kind: {variants:?}");
+        let rows: std::collections::BTreeSet<&str> = table
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(rows.len(), table.len(), "duplicate row in the wire table");
+        assert_eq!(
+            rows, kinds,
+            "the wire table and the AppError variants differ"
+        );
+        for row in &table {
+            let kind = row["kind"].as_str().unwrap();
+            let status = row["envelopeStatus"].as_u64().map(|s| s as u16);
+            let error = AppError::from_kind(kind, status, "d".to_string());
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string(),
+                row["message"].as_str().unwrap(),
+                "{kind}"
+            );
+            assert_eq!(
+                u64::from(error.status_code().as_u16()),
+                row["httpStatus"].as_u64().unwrap(),
+                "{kind}"
+            );
+            assert_eq!(
+                is_target_fault(&error),
+                row["targetFault"].as_bool().unwrap(),
+                "{kind}"
+            );
+            // What `error_envelope` puts on the wire survives the trip back.
+            let rebuilt = AppError::from_kind(error.kind(), status, "d".to_string());
+            assert_eq!(rebuilt.to_string(), error.to_string());
+        }
+        // A kind from a newer node degrades to Internal, which fails over.
+        let unknown = AppError::from_kind("future_kind", None, "m".to_string());
+        assert_eq!(unknown.kind(), "internal");
+        assert!(is_target_fault(&unknown));
+        assert_eq!(
+            AppError::from_kind("", None, "m".to_string()).kind(),
+            "internal",
+            "an envelope without a kind"
+        );
     }
 
     #[test]

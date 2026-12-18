@@ -1054,7 +1054,9 @@ async fn publish(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    match registry.publish(region).await {
+    // Tracked like a sync's publish: a success clears a pending retry, a
+    // failure is retried by the next refresh.
+    match registry.publish_tracked(region).await {
         Ok((manifest, changed)) => json(&serde_json::json!({
             "changed": changed,
             "dataVersion": manifest.data_version,
@@ -1106,13 +1108,29 @@ fn spawn_refresh(registry: Shared, region: ServerRegion, trigger: &'static str) 
                 trigger
             ),
             Err(e) => error!(
-                "{} {} sync failed (poll will retry): {}",
+                "{} {} sync failed ({}): {}",
                 region.as_str().to_uppercase(),
                 trigger,
+                retry_hint(&registry, region),
                 e
             ),
         }
     });
+}
+
+/// Who retries a failed refresh: a refresh re-pulls and republishes a
+/// directory that is ahead of `current`, but only the poll runs on its own.
+fn retry_hint(registry: &Registry, region: ServerRegion) -> &'static str {
+    let polled = registry
+        .config
+        .servers
+        .get(&region)
+        .is_some_and(|server| !server.master_sync.poll_cron.trim().is_empty());
+    if polled {
+        "poll will retry"
+    } else {
+        "no poll_cron: the next webhook retries"
+    }
 }
 
 #[cfg(test)]
@@ -1529,6 +1547,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 503);
         assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_eq!(resp.headers()["retry-after"], "5");
         let resp = client
             .get(format!("{down_base}/v1/master/jp/files/cards.json"))
             .send()
@@ -2392,6 +2411,362 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The fs store, failing every `store_manifest` while `fail` is set
+    /// (a publish failing after its sync: database down, blob write error).
+    /// `calls` counts `store_manifest` calls; holding `gate` parks them.
+    struct FlakyStore {
+        fail: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+        /// Calls that reached `gate` (parked or through).
+        entered: std::sync::atomic::AtomicUsize,
+        gate: tokio::sync::Mutex<()>,
+    }
+
+    impl FlakyStore {
+        fn new(fail: bool) -> Self {
+            Self {
+                fail: std::sync::atomic::AtomicBool::new(fail),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                entered: std::sync::atomic::AtomicUsize::new(0),
+                gate: tokio::sync::Mutex::new(()),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn entered(&self) -> usize {
+            self.entered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::registry::blobs::BlobStore for FlakyStore {
+        fn kind(&self) -> crate::config::BlobStoreKind {
+            crate::config::BlobStoreKind::Fs
+        }
+
+        fn store_manifest<'a>(
+            &'a self,
+            master_dir: &'a std::path::Path,
+            manifest: &'a crate::api::internal::MasterManifest,
+            mode: crate::registry::blobs::StoreMode,
+        ) -> futures::future::BoxFuture<'a, Result<crate::registry::blobs::StoreStats, AppError>>
+        {
+            Box::pin(async move {
+                self.entered
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(self.gate.lock().await);
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(AppError::DatabaseError("blob store down".to_string()));
+                }
+                crate::registry::blobs::FsBlobStore
+                    .store_manifest(master_dir, manifest, mode)
+                    .await
+            })
+        }
+
+        fn get<'a>(
+            &'a self,
+            sha256: &'a str,
+            local: Option<&'a std::path::Path>,
+        ) -> futures::future::BoxFuture<'a, Result<Option<crate::registry::blobs::Blob>, AppError>>
+        {
+            crate::registry::blobs::FsBlobStore.get(sha256, local)
+        }
+
+        fn missing<'a>(
+            &'a self,
+            digests: &'a [String],
+        ) -> futures::future::BoxFuture<'a, Result<std::collections::HashSet<String>, AppError>>
+        {
+            crate::registry::blobs::FsBlobStore.missing(digests)
+        }
+
+        fn load_all<'a>(
+            &'a self,
+            digests: &'a [String],
+        ) -> futures::future::BoxFuture<'a, Result<Option<crate::registry::blobs::BlobSet>, AppError>>
+        {
+            crate::registry::blobs::FsBlobStore.load_all(digests)
+        }
+
+        fn collect_garbage<'a>(
+            &'a self,
+            state: &'a crate::registry::state::RegistryState,
+        ) -> futures::future::BoxFuture<'a, Result<usize, AppError>> {
+            crate::registry::blobs::FsBlobStore.collect_garbage(state)
+        }
+    }
+
+    /// A publish that fails after its sync is retried by the next refresh
+    /// (the sync itself then has nothing to pull) and, after a restart, by
+    /// the startup pass. Before, `current` stayed behind until the owner's
+    /// next data version while the log promised a retry.
+    #[tokio::test]
+    async fn a_failed_publish_after_sync_is_retried_by_the_next_poll_and_at_startup() {
+        let root = temp_dir();
+        let owner_version = Arc::new(parking_lot::Mutex::new(String::new()));
+        let owner_bundle_bytes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let set_owner = |data_version: &str| {
+            *owner_version.lock() = format!(
+                r#"{{"appVersion":"5.6.0","appHash":"owner-hash","dataVersion":"{data_version}","assetVersion":"5.6.1.10","cdnVersion":0}}"#
+            );
+            *owner_bundle_bytes.lock() = owner_bundle(&root, data_version);
+        };
+        set_owner("9.0.0.1");
+        let owner_app = Router::new().fallback(any({
+            let owner_version = owner_version.clone();
+            let owner_bundle_bytes = owner_bundle_bytes.clone();
+            move |uri: axum::http::Uri| {
+                let owner_version = owner_version.clone();
+                let bundle = owner_bundle_bytes.lock().clone();
+                async move {
+                    if uri.path().ends_with("/version") {
+                        owner_version.lock().clone().into_response()
+                    } else {
+                        bundle.into_response()
+                    }
+                }
+            }
+        }));
+        let (owner_url, owner_server) = serve(owner_app).await;
+        let mut config = base_config(&root, "secret");
+        {
+            let server = config.servers.get_mut(&ServerRegion::Jp).unwrap();
+            server.master_sync.source_url = owner_url;
+            server.master_sync.poll_cron = "0 * * * * *".to_string();
+        }
+        let config = Arc::new(config);
+        let open = |fail: bool| {
+            let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+            let store = Arc::new(FlakyStore::new(fail));
+            let registry =
+                Arc::new(Registry::new(config.clone(), syncers).with_blob_store(store.clone()));
+            (registry, store)
+        };
+        let current_version = |registry: &Registry| {
+            let registry = registry.state.clone();
+            async move {
+                registry
+                    .current(ServerRegion::Jp)
+                    .await
+                    .unwrap()
+                    .map(|m| m.data_version)
+            }
+        };
+
+        // The sync lands on disk, the publish fails.
+        let (registry, store) = open(true);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        assert_eq!(current_version(&registry).await, None);
+        assert_eq!(retry_hint(&registry, ServerRegion::Jp), "poll will retry");
+        // The retry waits out its backoff: polls meanwhile do not hash and
+        // store the directory again.
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_none());
+        let calls = store.calls();
+        for _ in 0..3 {
+            assert!(!registry.refresh(ServerRegion::Jp).await.unwrap());
+        }
+        assert_eq!(store.calls(), calls);
+        // Still failing once it is due: the poll tries again and reports it.
+        registry.expire_publish_retry_for_test();
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_some());
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        assert_eq!(store.calls(), calls + 1);
+        registry.expire_publish_retry_for_test();
+        // The store is back, but a sync is running (a half-unpacked
+        // directory): the retry waits for it.
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let syncer = registry.syncers[&ServerRegion::Jp].clone();
+            let _running = syncer.try_pause().unwrap();
+            assert!(!registry.refresh(ServerRegion::Jp).await.unwrap());
+            assert_eq!(current_version(&registry).await, None);
+        }
+        // Then the next poll publishes without a new pull.
+        assert!(registry.refresh(ServerRegion::Jp).await.unwrap());
+        assert_eq!(current_version(&registry).await.as_deref(), Some("9.0.0.1"));
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_none());
+        assert!(!registry.refresh(ServerRegion::Jp).await.unwrap());
+
+        // A new version whose publish fails, then a restart: the startup pass
+        // sees the directory ahead of `current` and publishes it.
+        set_owner("9.0.0.2");
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        assert_eq!(current_version(&registry).await.as_deref(), Some("9.0.0.1"));
+        drop(registry);
+        let (restarted, _) = open(false);
+        let due = restarted.publish_due(ServerRegion::Jp).await.unwrap();
+        assert!(due.contains("9.0.0.2") && due.contains("9.0.0.1"), "{due}");
+        restarted.publish_missing().await;
+        assert_eq!(
+            current_version(&restarted).await.as_deref(),
+            Some("9.0.0.2")
+        );
+        assert!(restarted.publish_due(ServerRegion::Jp).await.is_none());
+        owner_server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The publish retry around the sync: it still runs while the owner is
+    /// unreachable (the directory is intact), a manual publish clears it, a
+    /// webhook that arrives while the retry holds the sync lock is run right
+    /// after it, and an empty directory at startup leaves nothing to retry.
+    #[tokio::test]
+    async fn the_publish_retry_survives_an_owner_outage_and_keeps_webhooks() {
+        let root = temp_dir();
+        let owner_version = Arc::new(parking_lot::Mutex::new(String::new()));
+        let owner_bundle_bytes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let owner_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bundle_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set_owner = |data_version: &str| {
+            *owner_version.lock() = format!(
+                r#"{{"appVersion":"5.6.0","appHash":"owner-hash","dataVersion":"{data_version}","assetVersion":"5.6.1.10","cdnVersion":0}}"#
+            );
+            *owner_bundle_bytes.lock() = owner_bundle(&root, data_version);
+        };
+        let owner_app = Router::new().fallback(any({
+            let owner_version = owner_version.clone();
+            let owner_bundle_bytes = owner_bundle_bytes.clone();
+            let owner_down = owner_down.clone();
+            let bundle_down = bundle_down.clone();
+            move |uri: axum::http::Uri| {
+                let owner_version = owner_version.clone();
+                let bundle = owner_bundle_bytes.lock().clone();
+                let down = owner_down.load(std::sync::atomic::Ordering::SeqCst);
+                let no_bundle = bundle_down.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if down {
+                        StatusCode::BAD_GATEWAY.into_response()
+                    } else if uri.path().ends_with("/version") {
+                        owner_version.lock().clone().into_response()
+                    } else if no_bundle {
+                        StatusCode::BAD_GATEWAY.into_response()
+                    } else {
+                        bundle.into_response()
+                    }
+                }
+            }
+        }));
+        let (owner_url, owner_server) = serve(owner_app).await;
+        let mut config = base_config(&root, "secret");
+        {
+            let server = config.servers.get_mut(&ServerRegion::Jp).unwrap();
+            server.master_sync.source_url = owner_url;
+            server.master_sync.poll_cron = "0 * * * * *".to_string();
+        }
+        let config = Arc::new(config);
+        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let store = Arc::new(FlakyStore::new(false));
+        let registry =
+            Arc::new(Registry::new(config.clone(), syncers).with_blob_store(store.clone()));
+        let current_version = || {
+            let state = registry.state.clone();
+            async move {
+                state
+                    .current(ServerRegion::Jp)
+                    .await
+                    .unwrap()
+                    .map(|m| m.data_version)
+            }
+        };
+
+        // Startup over an empty directory: nothing published, nothing to
+        // retry later.
+        registry.publish_missing().await;
+        registry.expire_publish_retry_for_test();
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_none());
+
+        // The sync lands, the publish fails, then the owner goes away: the
+        // poll still fails (and says so) but the retry publishes the
+        // complete directory.
+        set_owner("9.0.0.1");
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        owner_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        registry.expire_publish_retry_for_test();
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        assert_eq!(current_version().await.as_deref(), Some("9.0.0.1"));
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_none());
+        owner_down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // A failed publish fixed by hand: the manual publish clears the
+        // retry, so the next poll does not publish again.
+        set_owner("9.0.0.2");
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (base, server) = serve(router(registry.clone())).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/v1/master/jp/publish"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(current_version().await.as_deref(), Some("9.0.0.2"));
+        registry.expire_publish_retry_for_test();
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_none());
+        let calls = store.calls();
+        assert!(!registry.refresh(ServerRegion::Jp).await.unwrap());
+        assert_eq!(store.calls(), calls, "no second publish");
+
+        // A webhook for a new owner version arrives while a retry holds the
+        // sync lock: its sync is skipped, then run once the retry is done.
+        set_owner("9.0.0.3");
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        registry.expire_publish_retry_for_test();
+        let parked = store.gate.lock().await;
+        let waiting = store.entered();
+        let retry = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.refresh(ServerRegion::Jp).await }
+        });
+        while store.entered() == waiting {
+            tokio::task::yield_now().await;
+        }
+        set_owner("9.0.0.4");
+        let syncer = registry.syncers[&ServerRegion::Jp].clone();
+        assert!(
+            !syncer.sync_once().await.unwrap(),
+            "the webhook's sync is skipped"
+        );
+        drop(parked);
+        assert!(retry.await.unwrap().unwrap());
+        assert_eq!(current_version().await.as_deref(), Some("9.0.0.4"));
+        assert!(registry.publish_due(ServerRegion::Jp).await.is_none());
+
+        // A sync that fails once it started on a new bundle may have left
+        // the directory half unpacked: a due retry does not publish it.
+        set_owner("9.0.0.5");
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        registry.expire_publish_retry_for_test();
+        set_owner("9.0.0.6");
+        bundle_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let calls = store.calls();
+        assert!(registry.refresh(ServerRegion::Jp).await.is_err());
+        assert_eq!(
+            store.calls(),
+            calls,
+            "no publish over an unsettled directory"
+        );
+        assert_eq!(current_version().await.as_deref(), Some("9.0.0.4"));
+        bundle_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.refresh(ServerRegion::Jp).await.unwrap());
+        assert_eq!(current_version().await.as_deref(), Some("9.0.0.6"));
+        server.abort();
+        owner_server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn current_follows_the_app_identity_without_a_master_update() {
         let root = temp_dir();
@@ -2922,6 +3297,193 @@ mod tests {
         assert!(resp.headers().get("content-encoding").is_none());
         assert!(!untar(&resp.bytes().await.unwrap()).is_empty());
 
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `current`'s ETag formula, pinned against a value computed outside
+    /// this crate: `"<contentHash>-<dataVersion>-<first 16 hex of
+    /// sha256(dataVersion\ncdnVersion\nappVersion\nappHash\n)>"`. Consumers
+    /// revalidate on it, so the app identity must move it.
+    #[test]
+    fn current_etag_formula_is_fixed() {
+        let manifest: crate::api::internal::MasterManifest = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/testdata/wire/master_manifest.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::current_etag(&manifest),
+            "\"e55bcf4141cc51efbb6d5752f978c1b5f2b39e5b2aa4a864fd776b3a7fabca6e-6.0.0.48-ecb8555ca5b0e699\""
+        );
+        let mut newer_app = manifest.clone();
+        newer_app.app_version = "6.0.3".to_string();
+        assert_eq!(
+            super::current_etag(&newer_app),
+            "\"e55bcf4141cc51efbb6d5752f978c1b5f2b39e5b2aa4a864fd776b3a7fabca6e-6.0.0.48-b96b92d8895864f1\""
+        );
+        // The publish timestamp is not part of it.
+        let mut later = manifest.clone();
+        later.generated_at = "2030-01-01T00:00:00Z".to_string();
+        assert_eq!(super::current_etag(&later), super::current_etag(&manifest));
+        assert_eq!(etag("abc"), "\"abc\"");
+    }
+
+    /// Header contract of every pointer and digest URL as a CDN sees it:
+    /// Cache-Control per class, strong ETags with a `-gzip`/`-zstd` suffix
+    /// on coded bodies, 304s that carry the ETag, `no-cache` and
+    /// `Vary: Accept-Encoding`, `no-store` on digest misses.
+    #[tokio::test]
+    async fn cdn_header_contract() {
+        let root = temp_dir();
+        let mut config = base_config(&root, "");
+        config.registry.music_metas.enabled = false;
+        let rows: Vec<serde_json::Value> = (0..100)
+            .map(|i| serde_json::json!({"id": i, "name": format!("card {i}")}))
+            .collect();
+        std::fs::write(
+            root.join("master/cards.json"),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+        write_version(&root, "5.6.1.11");
+        let registry = Arc::new(Registry::new(Arc::new(config), HashMap::new()));
+        registry.publish_missing().await;
+        let manifest = registry
+            .state
+            .current(ServerRegion::Jp)
+            .await
+            .unwrap()
+            .unwrap();
+        let (base, server) = serve(router(registry.clone())).await;
+        let client = plain_client();
+        let get = |path: String, coding: Option<&'static str>, inm: Option<String>| {
+            let client = client.clone();
+            let url = format!("{base}/v1/master/jp/{path}");
+            async move {
+                let mut request = client.get(url);
+                if let Some(coding) = coding {
+                    request = request.header("accept-encoding", coding);
+                }
+                if let Some(inm) = inm {
+                    request = request.header("if-none-match", inm);
+                }
+                request.send().await.unwrap()
+            }
+        };
+        let header = |resp: &reqwest::Response, name: &str| {
+            resp.headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let bare = |tag: &str| tag.trim_matches('"').to_string();
+
+        let current_tag = super::current_etag(&manifest);
+        let sha = manifest.files[0].sha256.clone();
+        let content_hash = manifest.content_hash.clone();
+        // (path, base ETag, Cache-Control of a 200, answers 304). Digest
+        // URLs never change, so they do not evaluate If-None-Match at all.
+        let resources = [
+            ("current".to_string(), current_tag.clone(), "no-cache", true),
+            ("files/cards.json".to_string(), etag(&sha), "no-cache", true),
+            (format!("blob/{sha}"), etag(&sha), IMMUTABLE, false),
+            (
+                format!("manifests/{content_hash}"),
+                etag(&content_hash),
+                IMMUTABLE,
+                false,
+            ),
+        ];
+        for (path, tag, cache_control, conditional) in &resources {
+            let resp = get(path.clone(), None, None).await;
+            assert_eq!(resp.status(), 200, "{path}");
+            assert_eq!(
+                header(&resp, "etag").as_deref(),
+                Some(tag.as_str()),
+                "{path}"
+            );
+            assert_eq!(
+                header(&resp, "cache-control").as_deref(),
+                Some(*cache_control),
+                "{path}"
+            );
+            assert_eq!(
+                header(&resp, "content-type").as_deref(),
+                Some("application/json"),
+                "{path}"
+            );
+            for coding in ["gzip", "zstd"] {
+                let coded_tag = format!("\"{}-{coding}\"", bare(tag));
+                let resp = get(path.clone(), Some(coding), None).await;
+                assert_eq!(resp.status(), 200, "{path} {coding}");
+                assert_eq!(header(&resp, "content-encoding").as_deref(), Some(coding));
+                assert_eq!(
+                    header(&resp, "etag").as_deref(),
+                    Some(coded_tag.as_str()),
+                    "{path} {coding}"
+                );
+                assert!(super::super::encoding::vary_accept_encoding(resp.headers()));
+                // Any coding of the same content revalidates; the 304 names
+                // the coding a 200 would have used.
+                for inm in [tag.clone(), coded_tag.clone(), format!("W/{tag}")] {
+                    let resp = get(path.clone(), Some(coding), Some(inm.clone())).await;
+                    if !conditional {
+                        assert_eq!(resp.status(), 200, "{path} {coding} {inm}");
+                        continue;
+                    }
+                    assert_eq!(resp.status(), 304, "{path} {coding} {inm}");
+                    assert_eq!(
+                        header(&resp, "etag").as_deref(),
+                        Some(coded_tag.as_str()),
+                        "{path} {coding} {inm}"
+                    );
+                    assert!(
+                        super::super::encoding::vary_accept_encoding(resp.headers()),
+                        "{path} {coding}: a 304 carries Vary"
+                    );
+                    // Only the revalidated pointers answer 304, and they
+                    // must stay revalidated: never an immutable 304.
+                    assert_eq!(
+                        header(&resp, "cache-control").as_deref(),
+                        Some("no-cache"),
+                        "{path} {coding} {inm}"
+                    );
+                }
+            }
+            // An identity 304 names the base tag.
+            let resp = get(path.clone(), None, Some(tag.clone())).await;
+            if *conditional {
+                assert_eq!(resp.status(), 304, "{path}");
+                assert_eq!(header(&resp, "etag").as_deref(), Some(tag.as_str()));
+                assert_eq!(header(&resp, "cache-control").as_deref(), Some("no-cache"));
+            } else {
+                assert_eq!(resp.status(), 200, "{path}");
+            }
+        }
+        // `current` names its data version.
+        let resp = get("current".to_string(), None, None).await;
+        assert_eq!(
+            header(&resp, "x-haruki-data-version").as_deref(),
+            Some("5.6.1.11")
+        );
+        // Digest misses must never be cached.
+        let missing = "0".repeat(64);
+        for path in [format!("blob/{missing}"), format!("manifests/{missing}")] {
+            let resp = get(path.clone(), None, None).await;
+            assert_eq!(resp.status(), 404, "{path}");
+            assert_eq!(header(&resp, "cache-control").as_deref(), Some("no-store"));
+        }
+        // The bundle is never compressed.
+        let resp = get("bundle".to_string(), Some("gzip"), None).await;
+        assert_eq!(resp.status(), 200);
+        assert!(header(&resp, "content-encoding").is_none());
+        assert_eq!(
+            header(&resp, "content-type").as_deref(),
+            Some("application/x-tar")
+        );
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }

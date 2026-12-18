@@ -165,7 +165,8 @@ would stop being identical to the fs store's.
 
 ### Import (fs → pg on an existing deployment)
 
-At startup the registry runs `publish_missing` (unchanged), then imports in the
+At startup the registry runs `publish_missing` (it also republishes a region whose
+version file is ahead of `current`, a publish that failed before a restart), then imports in the
 background (`Registry::import_blobs`):
 
 - For each region, it takes the current manifest and then the retained

@@ -1082,6 +1082,64 @@ async fn absent_keys_take_the_column_default_like_the_old_path() {
     dbs.drop_all().await;
 }
 
+/// `resource_box_id` of the jp `resourceboxdetails` rows in serial-id
+/// (insertion) order.
+async fn resource_box_detail_order(db: &DatabaseConnection) -> Vec<i64> {
+    db.query_all_raw(Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT resource_box_id FROM resourceboxdetails WHERE server_region = 'jp' ORDER BY id",
+    ))
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.try_get_by_index::<i64>(0).unwrap())
+    .collect()
+}
+
+/// `resourceboxdetails` has no key, and Haruki-Cloud shows a box's contents
+/// in serial-id order: rows must be inserted in file order, on the first
+/// ingest and on every rewrite, by both ingest paths.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL (HARUKI_TEST_INGEST_DSN)
+async fn resource_box_details_keep_the_file_order() {
+    let details = |ids: &[i64]| -> Vec<u8> {
+        let rows: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({"resourceBoxPurpose": "shop_item", "resourceBoxId": id,
+                    "resourceType": "jewel", "resourceId": null, "resourceQuantity": id * 10,
+                    "resourceLevel": null})
+            })
+            .collect();
+        serde_json::to_vec(&rows).unwrap()
+    };
+    let first: &[i64] = &[5, 1, 9, 3, 7, 2, 8];
+    let second: &[i64] = &[2, 8, 6, 5, 1, 4];
+    let mut dbs = Dbs::new().await;
+    let (dsn, db) = dbs.create("ing_rbd").await;
+    let (_, old) = dbs.create("ing_rbd_old").await;
+    let (url, mock) = mock_registry("pg").await;
+    let ing = ingester(&url, 100, vec![target_cfg("main", &dsn)]).await;
+    for (version, ids) in [("1.0.0.1", first), ("1.0.0.2", second)] {
+        let mut files = fixture();
+        files.insert("resourceBoxDetails.json".to_string(), details(ids));
+        publish(&mock, &files, version);
+        let outcomes = ing.reconcile_region(JP).await;
+        assert!(
+            matches!(outcome(&outcomes, "main"), TargetOutcome::Ingested { .. }),
+            "{outcomes:?}"
+        );
+        assert_eq!(resource_box_detail_order(&db).await, ids, "{version}");
+        old_path_ingest(&old, &files).await;
+        assert_eq!(
+            resource_box_detail_order(&old).await,
+            ids,
+            "old path {version}"
+        );
+    }
+    dbs.drop_all().await;
+}
+
 /// A renamed file (the new name maps to the same table) keeps the table's
 /// rows; a vanished file whose table was dropped by hand drops its state.
 #[tokio::test]

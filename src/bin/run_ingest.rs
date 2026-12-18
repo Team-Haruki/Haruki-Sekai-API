@@ -25,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
         .connect_timeout(Duration::from_secs(5))
         .idle_timeout(Duration::from_secs(8))
         .sqlx_logging(true);
+    haruki_sekai_api::db::bounded_statement_cache(&mut opt);
 
     let db = Database::connect(opt).await?;
     println!("Connected! Initializing engine...");

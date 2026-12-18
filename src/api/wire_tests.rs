@@ -1,0 +1,751 @@
+//! Golden tests of the node-to-node wire contract: every `/internal` DTO and
+//! envelope against the committed bytes in `src/testdata/wire/`, the notices
+//! nodes send each other, and the exact responses the `/internal` handlers
+//! produce for their fixed outcomes.
+//!
+//! Nodes of different versions talk to each other during every rollout, so
+//! these bytes are a protocol: a field rename, a reordered struct field or a
+//! dropped `skip_serializing_if` changes them. If a test here fails, the
+//! change is a wire change; make it additive (new optional fields only) and
+//! update the fixture deliberately.
+
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use tower::ServiceExt;
+
+use crate::api::internal::{
+    manifest_content_hash, EgressSwitchRequest, MasterManifest, MasterUpdatedNotice,
+};
+use crate::client::egress::EgressStatus;
+use crate::client::helper::VersionInfo;
+use crate::config::ServerRegion;
+use crate::test_support::{app_state, fake_peer, remote_router};
+use crate::upstream::{
+    AccountPushRequest, AppIdentityRequest, GameStreamRequest, ImageKind, InternalApiRequest,
+    InternalApiResponse, InternalImageRequest, LoginProbeRequest, LoginProbeResponse,
+};
+use crate::AppState;
+
+/// The committed wire bytes of `name` (one line; the trailing newline is
+/// not part of the message).
+fn fixture(name: &str) -> String {
+    let path = format!("{}/src/testdata/wire/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+/// Parse the fixture and serialize it again: the bytes must not move.
+fn round_trip<T: Serialize + DeserializeOwned>(name: &str) -> T {
+    let wire = fixture(name);
+    let value: T = serde_json::from_str(&wire).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(serde_json::to_string(&value).unwrap(), wire, "{name}");
+    value
+}
+
+#[test]
+fn internal_api_envelopes_round_trip() {
+    let get: InternalApiRequest = round_trip("internal_api_request_get.json");
+    assert_eq!(get.method, "GET");
+    assert!(get.params.is_none() && get.body.is_none());
+    let post: InternalApiRequest = round_trip("internal_api_request_post.json");
+    assert_eq!(post.params.unwrap()["isLottery"], "True");
+
+    // Game data keeps the game's key order (serde_json preserve_order).
+    let ok: InternalApiResponse = round_trip("internal_api_response_ok.json");
+    let keys: Vec<&String> = ok
+        .data
+        .as_ref()
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(keys, ["zeta", "alpha", "list", "empty"]);
+    assert_eq!((ok.ok, ok.status), (true, Some(200)));
+
+    let error: InternalApiResponse = round_trip("internal_api_response_error.json");
+    assert_eq!(error.kind.as_deref(), Some("session_error"));
+    assert!(error.status.is_none() && error.data.is_none());
+    let with_status: InternalApiResponse = round_trip("internal_api_response_error_status.json");
+    assert_eq!(with_status.status, Some(418));
+}
+
+#[test]
+fn node_requests_round_trip() {
+    let image: InternalImageRequest = round_trip("internal_image_request.json");
+    assert_eq!(image.kind, ImageKind::NuverseMysekai);
+    let probe: LoginProbeRequest = round_trip("login_probe_request.json");
+    assert_eq!(probe.server, "cn");
+    let identity: AppIdentityRequest = round_trip("app_identity_request.json");
+    assert_eq!(identity.app_version, "6.1.0");
+    let push: AccountPushRequest = round_trip("account_push_request.json");
+    assert_eq!((push.accounts.len(), push.clear), (2, false));
+    // Account objects travel with their own key order.
+    let keys: Vec<&String> = push.accounts[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["userId", "deviceId", "accessToken"]);
+    let clear: AccountPushRequest = round_trip("account_push_clear.json");
+    assert!(clear.clear && clear.accounts.is_empty());
+    let stream: GameStreamRequest = round_trip("game_stream_request.json");
+    assert_eq!(stream.path, "/suite/master/split/1");
+}
+
+#[test]
+fn login_probe_responses_round_trip() {
+    let ok: LoginProbeResponse = round_trip("login_probe_response_ok.json");
+    assert_eq!(ok.cdn_version, 12);
+    assert_eq!(ok.suite_master_split_path.len(), 2);
+    // The error form is what `post_login_probe` emits: every version field
+    // present and empty.
+    let error: LoginProbeResponse = round_trip("login_probe_response_error.json");
+    assert_eq!(error.kind.as_deref(), Some("no_account"));
+}
+
+#[test]
+fn master_manifests_and_version_files_round_trip() {
+    let manifest: MasterManifest = round_trip("master_manifest.json");
+    assert_eq!(manifest.files.len(), 2);
+    // contentHash = sha256 over "name:sha256\n" lines in file-name order
+    // (the fixture's value was computed independently of this crate).
+    assert_eq!(
+        manifest_content_hash(&manifest.files),
+        manifest.content_hash
+    );
+    assert_eq!(
+        crate::registry::state::content_hash(&manifest),
+        manifest.content_hash
+    );
+    let mut unhashed = manifest.clone();
+    unhashed.content_hash.clear();
+    assert_eq!(
+        crate::registry::state::content_hash(&unhashed),
+        manifest.content_hash,
+        "a manifest without contentHash (older snapshot) gets the same digest"
+    );
+    // No gitCommit outside a repository: the key is omitted, contentHash is not.
+    let bare: MasterManifest = round_trip("master_manifest_no_git.json");
+    assert!(bare.git_commit.is_none());
+    // The version file (and `__haruki_version__.json` in a bundle, and
+    // GET /internal/master/{server}/version).
+    let version: VersionInfo = round_trip("version_info.json");
+    assert_eq!(version.cdn_version, 7);
+}
+
+#[test]
+fn image_kinds_and_content_types() {
+    let cases = [
+        (ImageKind::CpMysekai, "cp_mysekai", "image/png"),
+        (
+            ImageKind::CpProfileCardThumbnail,
+            "cp_profile_card_thumbnail",
+            "image/png",
+        ),
+        (
+            ImageKind::CpMusicScore,
+            "cp_music_score",
+            "application/octet-stream",
+        ),
+        (
+            ImageKind::CpHousingThumbnail,
+            "cp_housing_thumbnail",
+            "image/png",
+        ),
+        (
+            ImageKind::NuverseHousingThumbnail,
+            "nuverse_housing_thumbnail",
+            "image/png",
+        ),
+        (ImageKind::NuverseMysekai, "nuverse_mysekai", "image/png"),
+    ];
+    for (kind, wire, content_type) in cases {
+        assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{wire}\""));
+        // Never JSON: that is what tells image bytes from an error envelope.
+        assert_eq!(kind.content_type(), content_type);
+    }
+}
+
+/// Peers of other versions: unknown fields are ignored and missing optional
+/// fields take their defaults, which is what makes additive changes safe.
+#[test]
+fn receivers_tolerate_older_and_newer_peers() {
+    let response: InternalApiResponse =
+        serde_json::from_str(r#"{"ok":true,"data":{"a":1},"newField":"x"}"#).unwrap();
+    assert!(response.ok && response.status.is_none());
+    let probe: LoginProbeResponse =
+        serde_json::from_str(r#"{"ok":false,"kind":"network","message":"m"}"#).unwrap();
+    assert_eq!((probe.cdn_version, probe.app_version.as_str()), (0, ""));
+    let push: AccountPushRequest =
+        serde_json::from_str(r#"{"server":"jp","accounts":[]}"#).unwrap();
+    assert!(!push.clear, "an empty set without clear is not a clear");
+    let identity: AppIdentityRequest = serde_json::from_str(r#"{"server":"jp"}"#).unwrap();
+    assert!(identity.app_version.is_empty() && identity.app_hash.is_empty());
+    let request: InternalApiRequest =
+        serde_json::from_str(r#"{"server":"jp","method":"GET","path":"/system","extra":1}"#)
+            .unwrap();
+    assert!(request.params.is_none());
+    let manifest: MasterManifest = serde_json::from_str(
+        r#"{"server":"jp","appVersion":"","appHash":"","dataVersion":"1","assetVersion":"",
+            "assetHash":"","cdnVersion":0,"generatedAt":"t","files":[]}"#,
+    )
+    .unwrap();
+    assert!(manifest.content_hash.is_empty() && manifest.git_commit.is_none());
+    let version: VersionInfo = serde_json::from_str(
+        r#"{"appVersion":"1","appHash":"h","dataVersion":"d","assetVersion":"a"}"#,
+    )
+    .unwrap();
+    assert_eq!((version.asset_hash.as_str(), version.cdn_version), ("", 0));
+}
+
+#[test]
+fn receivers_read_egress_switches_and_both_update_notices() {
+    let switch: EgressSwitchRequest =
+        serde_json::from_str(&fixture("egress_switch_request.json")).unwrap();
+    assert_eq!(
+        (
+            switch.server.as_str(),
+            switch.egress.as_deref(),
+            switch.hold
+        ),
+        ("cn", Some("relay-a"), Some(true))
+    );
+    let hold_only: EgressSwitchRequest =
+        serde_json::from_str(r#"{"server":"cn","hold":false}"#).unwrap();
+    assert!(hold_only.egress.is_none());
+    // The owner's notice and the registry's richer one both parse.
+    for name in [
+        "master_updated_notice_owner.json",
+        "registry_publish_notice.json",
+    ] {
+        let notice: MasterUpdatedNotice = serde_json::from_str(&fixture(name)).unwrap();
+        assert_eq!(
+            (notice.server.as_str(), notice.data_version.as_str()),
+            ("jp", "6.0.0.48"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn egress_status_serializes_every_field_in_order() {
+    let status = EgressStatus {
+        active: "relay-a".to_string(),
+        primary: false,
+        routes: vec!["local".to_string(), "relay-a".to_string()],
+        hold: true,
+        gated: true,
+        gate_secs_left: Some(42),
+        last_success_at: Some(1_700_000_000_000),
+        last_error: Some("login refused".to_string()),
+        switches: 3,
+        last_switch_at: Some(1_700_000_000_001),
+        last_switch_reason: Some("operator".to_string()),
+        failback_in_secs: Some(1800),
+    };
+    assert_eq!(
+        serde_json::to_string(&status).unwrap(),
+        fixture("egress_status.json")
+    );
+}
+
+#[test]
+fn registry_publish_notice_bytes() {
+    let manifest: MasterManifest = serde_json::from_str(&fixture("master_manifest.json")).unwrap();
+    let mut previous = manifest.clone();
+    previous.files[1].sha256 = "0".repeat(64);
+    previous
+        .files
+        .push(crate::api::internal::MasterManifestFile {
+            name: "gone.json".to_string(),
+            size: 1,
+            sha256: "1".repeat(64),
+        });
+    let notice = crate::registry::service::publish_notice(&manifest, Some(&previous));
+    assert_eq!(
+        serde_json::to_string(&notice).unwrap(),
+        fixture("registry_publish_notice.json")
+    );
+}
+
+/// Path, bearer and body of each request a fake peer received.
+type Received = Arc<parking_lot::Mutex<Vec<(String, Option<String>, String)>>>;
+
+#[tokio::test]
+async fn owner_notice_bytes_and_bearer() {
+    let seen: Received = Arc::default();
+    let record = seen.clone();
+    let app = axum::Router::new().fallback(
+        move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+            let record = record.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                record.lock().push((uri.path().to_string(), auth, body));
+                StatusCode::OK
+            }
+        },
+    );
+    let url = crate::test_support::serve(app).await;
+    let peers = [
+        crate::config::MasterSyncPeer {
+            url: format!("{url}/"),
+            token: "peer-token".to_string(),
+        },
+        crate::config::MasterSyncPeer {
+            url,
+            token: String::new(),
+        },
+    ];
+    crate::updater::master::notify_sync_peers(
+        &reqwest::Client::new(),
+        ServerRegion::Jp,
+        &peers,
+        "6.0.0.48",
+    )
+    .await;
+    let seen = seen.lock().clone();
+    let expected = fixture("master_updated_notice_owner.json");
+    assert_eq!(
+        seen,
+        [
+            (
+                "/internal/master-updated".to_string(),
+                Some("Bearer peer-token".to_string()),
+                expected.clone()
+            ),
+            ("/internal/master-updated".to_string(), None, expected),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------- handlers
+
+const TOKEN: &str = "internal-secret";
+
+async fn call(
+    state: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> (StatusCode, Option<String>, String) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = bearer {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(body) => {
+            request = request.header("content-type", "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = crate::api::create_router(state.clone())
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        content_type,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// Each `/internal` route with a body its extractor accepts.
+const ROUTES: &[(&str, &str, Option<&str>)] = &[
+    (
+        "POST",
+        "/internal/sekai-api",
+        Some(r#"{"server":"jp","method":"GET","path":"/system"}"#),
+    ),
+    (
+        "POST",
+        "/internal/sekai-image",
+        Some(r#"{"server":"jp","kind":"cp_mysekai","param1":"a","param2":"b"}"#),
+    ),
+    ("POST", "/internal/login-probe", Some(r#"{"server":"jp"}"#)),
+    (
+        "POST",
+        "/internal/game-stream",
+        Some(r#"{"server":"jp","path":"/x"}"#),
+    ),
+    (
+        "POST",
+        "/internal/app-identity",
+        Some(r#"{"server":"jp","appVersion":"1.0.0"}"#),
+    ),
+    (
+        "POST",
+        "/internal/accounts",
+        Some(r#"{"server":"jp","accounts":[]}"#),
+    ),
+    ("GET", "/internal/egress", None),
+    (
+        "PUT",
+        "/internal/egress",
+        Some(r#"{"server":"jp","hold":true}"#),
+    ),
+    ("GET", "/internal/master/jp/version", None),
+    ("GET", "/internal/master/jp/bundle", None),
+    ("GET", "/internal/master/jp/manifest", None),
+    (
+        "POST",
+        "/internal/master-updated",
+        Some(r#"{"server":"jp","dataVersion":"1"}"#),
+    ),
+];
+
+// No token configured: every route is indistinguishable from an unknown
+// one. A wrong or missing bearer is 401. Both have empty bodies.
+#[tokio::test]
+async fn internal_auth_answers_404_or_401_with_empty_bodies() {
+    let open = Arc::new(app_state("backend: {}"));
+    let mut gated = app_state("backend: {}");
+    gated.config.backend.internal_token = TOKEN.to_string();
+    let gated = Arc::new(gated);
+    for (method, path, body) in ROUTES {
+        let (status, _, text) = call(&open, method, path, Some(TOKEN), *body).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::NOT_FOUND, ""),
+            "{path}"
+        );
+        for bearer in [None, Some("wrong")] {
+            let (status, _, text) = call(&gated, method, path, bearer, *body).await;
+            assert_eq!(
+                (status, text.as_str()),
+                (StatusCode::UNAUTHORIZED, ""),
+                "{method} {path} {bearer:?}"
+            );
+        }
+    }
+}
+
+// Request-level failures still answer 200 with an error envelope: a non-200
+// transport status means "this node is broken" to the caller and triggers
+// failover, a game or request problem must not.
+#[tokio::test]
+async fn internal_error_envelopes_are_exact() {
+    let mut state = app_state("backend: {}\nservers:\n  en: {}");
+    state.config.backend.internal_token = TOKEN.to_string();
+    let state = Arc::new(state);
+    let invalid =
+        r#"{"ok":false,"kind":"invalid_server_region","message":"Invalid server region: xx"}"#;
+    let no_client = r#"{"ok":false,"kind":"no_client","message":"No client available"}"#;
+    let cases: &[(&str, &str, Option<&str>, &str)] = &[
+        (
+            "POST",
+            "/internal/sekai-api",
+            Some(r#"{"server":"xx","method":"GET","path":"/system"}"#),
+            invalid,
+        ),
+        (
+            "POST",
+            "/internal/sekai-api",
+            Some(r#"{"server":"jp","method":"GET","path":"/system"}"#),
+            no_client,
+        ),
+        (
+            "POST",
+            "/internal/sekai-image",
+            Some(r#"{"server":"jp","kind":"cp_mysekai","param1":"a","param2":"b"}"#),
+            no_client,
+        ),
+        (
+            "POST",
+            "/internal/login-probe",
+            Some(r#"{"server":"xx"}"#),
+            invalid,
+        ),
+        (
+            "POST",
+            "/internal/login-probe",
+            Some(r#"{"server":"jp"}"#),
+            no_client,
+        ),
+        (
+            "POST",
+            "/internal/game-stream",
+            Some(r#"{"server":"jp","path":"/x"}"#),
+            no_client,
+        ),
+        (
+            "POST",
+            "/internal/accounts",
+            Some(r#"{"server":"jp","accounts":[]}"#),
+            no_client,
+        ),
+        (
+            "PUT",
+            "/internal/egress",
+            Some(r#"{"server":"jp","hold":true}"#),
+            no_client,
+        ),
+        (
+            "POST",
+            "/internal/app-identity",
+            Some(r#"{"server":"jp","appVersion":"1.0.0"}"#),
+            r#"{"ok":false,"kind":"not_found","message":"Not found: region jp not configured"}"#,
+        ),
+        (
+            "POST",
+            "/internal/app-identity",
+            Some(r#"{"server":"en","appVersion":"1.0.0"}"#),
+            r#"{"ok":false,"kind":"not_found","message":"Not found: version_path not configured"}"#,
+        ),
+        ("GET", "/internal/master/xx/version", None, invalid),
+        (
+            "GET",
+            "/internal/master/en/manifest",
+            None,
+            r#"{"ok":false,"kind":"not_found","message":"Not found: master_dir not configured"}"#,
+        ),
+        (
+            "GET",
+            "/internal/master/en/bundle",
+            None,
+            r#"{"ok":false,"kind":"not_found","message":"Not found: master_dir not configured"}"#,
+        ),
+        (
+            "POST",
+            "/internal/master-updated",
+            Some(r#"{"server":"jp","dataVersion":"1"}"#),
+            r#"{"ok":false,"kind":"not_found","message":"Not found: no master sync configured for region jp"}"#,
+        ),
+        (
+            "GET",
+            "/internal/egress",
+            None,
+            r#"{"ok":true,"status":200,"data":{}}"#,
+        ),
+    ];
+    for (method, path, body, expected) in cases {
+        let (status, content_type, text) = call(&state, method, path, Some(TOKEN), *body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}");
+        assert_eq!(content_type.as_deref(), Some("application/json"), "{path}");
+        assert_eq!(text, *expected, "{method} {path} {body:?}");
+    }
+}
+
+// The version endpoint answers the bare version file (re-serialized in
+// field order), not an envelope.
+#[tokio::test]
+async fn master_version_endpoint_serves_the_bare_version_file() {
+    let root = std::env::temp_dir().join(format!("haruki_wire_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("version.json");
+    // Reordered keys and pretty layout on disk.
+    std::fs::write(
+        &path,
+        r#"{
+  "cdnVersion": 7,
+  "dataVersion": "6.0.0.48",
+  "appVersion": "6.0.2",
+  "appHash": "app-hash",
+  "assetVersion": "6.0.0.1",
+  "assetHash": "asset-hash"
+}"#,
+    )
+    .unwrap();
+    let mut state = app_state("backend: {}\nservers:\n  jp: {}");
+    state.config.backend.internal_token = TOKEN.to_string();
+    state
+        .config
+        .servers
+        .get_mut(&ServerRegion::Jp)
+        .unwrap()
+        .version_path = path.to_string_lossy().into_owned();
+    let state = Arc::new(state);
+    let (status, content_type, text) = call(
+        &state,
+        "GET",
+        "/internal/master/jp/version",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type.as_deref(), Some("application/json"));
+    assert_eq!(text, fixture("version_info.json"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// Internal handlers execute on `state.clients` only, never through
+// `state.routers`: a region this node routes to a peer but has no local
+// client for is "no client" here, and nothing is forwarded. That is what
+// keeps forwarding to one hop (no loops between nodes).
+#[tokio::test]
+async fn internal_handlers_never_use_the_region_router() {
+    let (url, hits) = fake_peer(serde_json::json!({"forwarded": true})).await;
+    let mut state = app_state("backend: {}\nservers:\n  jp: {}");
+    state.config.backend.internal_token = TOKEN.to_string();
+    state
+        .routers
+        .insert(ServerRegion::Jp, remote_router(ServerRegion::Jp, &url));
+    let state = Arc::new(state);
+    // The public API does use the router (the fake peer is reachable).
+    let (status, _, text) = call(&state, "GET", "/api/jp/system", None, None).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (StatusCode::OK, r#"{"forwarded":true}"#)
+    );
+    let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(before, 1);
+    for (method, path, body) in ROUTES {
+        if path.starts_with("/internal/master/") {
+            continue; // config-only endpoints, no game access
+        }
+        let (status, _, text) = call(&state, method, path, Some(TOKEN), *body).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(!text.contains("forwarded"), "{path}: {text}");
+    }
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        before,
+        "an internal call reached the peer"
+    );
+}
+
+/// A JP game server stand-in: every `/auth` login answers `login` (packed
+/// with the test key), anything else an empty object.
+async fn fake_game(key: &str, iv: &str, login: serde_json::Value) -> String {
+    let cryptor = crate::crypto::SekaiCryptor::from_hex(key, iv).unwrap();
+    let login = cryptor.pack(&login).unwrap();
+    let other = cryptor.pack(&serde_json::json!({})).unwrap();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let body = if uri.path().contains("/auth") {
+            login.clone()
+        } else {
+            other.clone()
+        };
+        async move { ([("content-type", "application/octet-stream")], body) }
+    });
+    crate::test_support::serve(app).await
+}
+
+// The success bodies each `/internal` handler emits, byte for byte. The
+// shapes differ on purpose and callers depend on them: accounts and egress
+// use the data envelope with `status`, app-identity (the sekai-apphash
+// timer) has no `status`, master-updated carries only a message, and the
+// login probe is the bare probe object, not an envelope.
+#[tokio::test]
+async fn internal_success_bodies_are_exact() {
+    const KEY: &str = "00112233445566778899aabbccddeeff";
+    const IV: &str = "ffeeddccbbaa99887766554433221100";
+    let root = std::env::temp_dir().join(format!("haruki_wire_{}", uuid::Uuid::new_v4()));
+    let accounts = root.join("accounts");
+    let master = root.join("master");
+    std::fs::create_dir_all(&accounts).unwrap();
+    std::fs::create_dir_all(&master).unwrap();
+    let version_path = root.join("version.json");
+    std::fs::write(
+        &version_path,
+        r#"{"appVersion":"6.4.1","appHash":"app-hash","dataVersion":"d","assetVersion":"a"}"#,
+    )
+    .unwrap();
+    let game = fake_game(
+        KEY,
+        IV,
+        serde_json::json!({
+            "sessionToken": "token",
+            "dataVersion": "6.4.0.10",
+            "assetVersion": "6.4.0.20",
+            "assetHash": "asset-hash",
+            "cdnVersion": 12,
+            "suiteMasterSplitPath": ["/suite/master/a", "/suite/master/b"]
+        }),
+    )
+    .await;
+
+    let mut state = app_state("backend: {}");
+    state.config.backend.internal_token = TOKEN.to_string();
+    let mut jp: crate::config::ServerConfig =
+        serde_yaml::from_str("account_sync: {receive: true}").unwrap();
+    jp.aes_key_hex = KEY.to_string();
+    jp.aes_iv_hex = IV.to_string();
+    jp.api_url = game;
+    jp.account_dir = accounts.to_string_lossy().into_owned();
+    jp.version_path = version_path.to_string_lossy().into_owned();
+    jp.master_dir = master.to_string_lossy().into_owned();
+    // A region this node pulls from an owner (unreachable here: the sync the
+    // webhook starts fails in the background, the answer does not wait).
+    let mut kr = jp.clone();
+    kr.account_sync.receive = false;
+    kr.master_sync.source_url = "http://127.0.0.1:9".to_string();
+    state.config.servers.insert(ServerRegion::Jp, jp.clone());
+    state.config.servers.insert(ServerRegion::Kr, kr);
+    let client = crate::client::SekaiClient::new(
+        ServerRegion::Jp,
+        jp,
+        None,
+        None,
+        crate::client::SekaiClient::build_http_client(None).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    client.init().await.unwrap();
+    state.clients.insert(ServerRegion::Jp, Arc::new(client));
+    state.syncers = crate::updater::sync::build_syncers(
+        &state.config,
+        &std::collections::HashMap::new(),
+        None,
+        &std::collections::HashMap::new(),
+    );
+    let state = Arc::new(state);
+
+    let cases: &[(&str, &str, Option<&str>, &str)] = &[
+        // Before any login: no last success, no switch, no gate.
+        ("GET", "/internal/egress", None, "internal_egress_get.json"),
+        (
+            "PUT",
+            "/internal/egress",
+            Some(r#"{"server":"jp","hold":true}"#),
+            "internal_egress_put.json",
+        ),
+        (
+            "POST",
+            "/internal/accounts",
+            Some(
+                r#"{"server":"jp","accounts":[{"userId":"1","deviceId":"device","credential":"credential"}]}"#,
+            ),
+            "internal_accounts_ok.json",
+        ),
+        (
+            "POST",
+            "/internal/login-probe",
+            Some(r#"{"server":"jp"}"#),
+            "login_probe_response_ok.json",
+        ),
+        (
+            "POST",
+            "/internal/app-identity",
+            Some(r#"{"server":"jp","appVersion":"6.5.0","appHash":"new-hash"}"#),
+            "internal_app_identity_ok.json",
+        ),
+        (
+            "POST",
+            "/internal/master-updated",
+            Some(r#"{"server":"kr","dataVersion":"6.0.0.48"}"#),
+            "internal_master_updated_ok.json",
+        ),
+    ];
+    for (method, path, body, name) in cases {
+        let (status, content_type, text) = call(&state, method, path, Some(TOKEN), *body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}");
+        assert_eq!(content_type.as_deref(), Some("application/json"), "{path}");
+        assert_eq!(text, fixture(name), "{method} {path}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS master_ingest_allow_shrink (
     PRIMARY KEY (target, region, content_hash));";
 
 /// Prepared statements kept per pooled connection (see `Target::open`).
-pub const STATEMENT_CACHE_CAPACITY: usize = 1;
+pub use crate::db::STATEMENT_CACHE_CAPACITY;
 
 /// Session settings for a target's connections (`statement_timeout`,
 /// `idle_in_transaction_session_timeout`), when configured.

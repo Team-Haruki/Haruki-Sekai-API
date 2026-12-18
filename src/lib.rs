@@ -4,6 +4,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod image_cache;
 pub mod ingest;
 pub mod ingest_engine;
 pub mod models;
@@ -11,6 +12,8 @@ pub mod registry;
 pub mod relay;
 pub mod server;
 pub mod telemetry;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod updater;
 pub mod upstream;
 pub mod utils;
@@ -111,7 +114,12 @@ pub struct AppState {
     pub version_locks: HashMap<crate::config::ServerRegion, Arc<tokio::sync::Mutex<()>>>,
     pub db: Option<DatabaseConnection>,
     pub master_db: Option<DatabaseConnection>,
-    pub redis: Option<redis::aio::ConnectionManager>,
+    /// Set while a configured master database that was down at startup has
+    /// not answered yet (`/health` reports `degraded`).
+    pub master_db_pending: crate::db::PendingConnection,
+    /// Empty when Redis is disabled, or until a Redis that was down at
+    /// startup answers (`RedisSlot::is_pending`, `/health` degraded).
+    pub redis: crate::db::RedisSlot,
     pub jwt_secret: Option<String>,
     pub coalescer: Arc<RequestCoalescer>,
 }

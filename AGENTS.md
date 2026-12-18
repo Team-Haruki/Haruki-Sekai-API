@@ -14,6 +14,7 @@ src/
   lib.rs                   – Public modules, AppState struct, RequestCoalescer (single-flight)
   config.rs                – YAML config structs with serde defaults
   error.rs                 – AppError enum (thiserror), HTTP status mapping, IntoResponse
+  image_cache.rs           – Single-flight (+ 60 s memory for content-hashed paths) for the public image routes
   utils.rs                 – retry_async(), CachedResource<T>
   ingest_engine.rs         – Bulk JSON→DB ingestion using schema_info.json (the in-sync path);
                              `MasterSchema` (table map, file→table resolution) shared with ingest/
@@ -26,9 +27,12 @@ src/
     registry_client.rs     – current / blob fetch with retries and streamed SHA-256 check
     http.rs                – /health, publish webhook, allow-shrink
   server.rs                – Shared HTTP/1 accept loop of every listening binary: TCP
-                             keepalive, header-read (idle) timeout, graceful shutdown
+                             keepalive, header-read (idle) timeout, graceful shutdown;
+                             `shutdown_signal` (Ctrl-C or SIGTERM) for every binary
   telemetry.rs             – Prometheus metrics: recorder install, token-gated GET /metrics
                              router, every metric name and its emit helper (docs/metrics.md)
+  test_support.rs          – Test-only helpers shared across modules (fake Redis, fake peer
+                             node, bare AppState)
   relay.rs                 – Egress relay (`egress_relay` binary): token-gated CONNECT
                              tunnel to allowlisted game hosts, nothing else
   upstream.rs              – RegionRouter: multi-upstream routing with priority-ordered
@@ -39,11 +43,14 @@ src/
     apis.rs                – Handler functions (profile, system, ranking proxies)
     middleware.rs           – JWT auth middleware with Redis caching
     image.rs               – Image/blob proxies (MySekai, housing/profile-card
-                             thumbnails, custom music score) via RegionRouter
+                             thumbnails, custom music score) via RegionRouter; the public
+                             (no-auth) routes go through `RegionRouter::get_public_image`
     internal.rs            – Node-to-node /internal/* API (sekai-api relay, login probe,
                              game byte stream, master version/bundle, update webhook,
                              app-identity push, egress status/switch, account
                              push); gated by backend.internal_token
+    wire_tests.rs          – Golden tests of the /internal wire contract against
+                             src/testdata/wire/ (DTOs, envelopes, handler responses)
   client/
     sekai_client.rs        – Core game client (login, encrypted API calls, retry)
     egress.rs              – EgressPool: per-region egress routes, differential
@@ -58,7 +65,8 @@ src/
   crypto/
     sekai_cryptor.rs       – AES-128-CBC encryption with MessagePack serialization
   db.rs                    – init_db, init_master_db, init_registry_state_db,
-                             init_registry_blob_table, init_redis
+                             init_registry_blob_table, init_redis; the shared PostgreSQL
+                             statement-cache bound
   db/entity/               – SeaORM entities: sekai_user, sekai_user_server,
                              registry_state, registry_publish_history, registry_blob
   updater/
@@ -66,6 +74,8 @@ src/
                              remote-account), master sync poll; warns that the old
                              app-hash polling settings are ignored
     master.rs              – MasterUpdater: version check, download, git push, DB ingest
+    master_fixture_tests.rs – Byte-equality harness of the decoder on private real
+                             payloads (`HARUKI_MASTER_FIXTURES_DIR`, docs/master-fixtures.md)
     account_sync.rs        – Master-side account push to standby nodes
                              (`account_sync.peers`): startup, account reload, 10 min
     sync.rs                – MasterSyncer: pull master bundles from an owner node
@@ -114,6 +124,8 @@ tools/
 docs/
   nuverse-schema-guide.md  – Nuverse schema assets: layout, field naming, update workflow
   metrics.md               – Every Prometheus metric, its labels, access and suggested alerts
+  master-fixtures.md       – Private real-payload fixtures for the master byte-equality harness:
+                             layout, case.json, how to capture a case
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
   migrations/              – Hand-written, idempotent DDL for ingest targets that run with
@@ -123,9 +135,12 @@ Data/registry/             – Default `registry.state_dir` (runtime, git-ignore
                              JSON state (per-region manifests); music_metas blobs
 Data/structures/           – Committed Nuverse schema assets (nuverse_schema_bundle.json,
                              *.avsc; versioned copies under 6.0.0/ and 6.4.0/)
+src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
+                             kind table (kind, message, HTTP status, failover class)
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
 tests/http_server.rs       – Integration test of the shared server loop (idle close,
                              long streamed responses, graceful shutdown)
+tests/shutdown_signal.rs   – SIGTERM ends `server::serve` gracefully (own process)
 tools/generate_mysekai_followups.py – Generates MySekai follow-up models from an il2cpp
                              dump (see docs/mysekai-followups.md); tested by CI (Python tools)
 schema_info.json           – Authoritative DB schema used by ingest engine
@@ -183,6 +198,15 @@ thumbnails keep the node's default client. Rules to keep when touching this code
 - Call failures (no HTTP response) and login failures are separate streaks. Any HTTP
   answer clears the call streak; a login that never reached the game (`NetworkError`)
   never closes the gate; on a single-route region call failures are not counted at all
+- Version-check logins (the producer's `login_with_version_refresh`, `/internal/login-probe`) go
+  through `probe_login_locked`, never `login_locked`: a failure is logged and counted
+  (`haruki_sekai_version_probe_logins_total`) but never enters the failure streak, probes no
+  standby and never closes the gate. The gate rations them like any login (`check_gate`): closed,
+  it fails them fast; expired, the check is the half-open probe and re-arms it with a doubled
+  backoff, so a rejecting route gets one check login per backoff even without serving traffic. A
+  success is reported like any login (a login-caused gate reopens, a futility gate does not); a
+  Provider account rejected with 403/500 after its re-read is deferred (`defer_provider_login`)
+  as on a serving login
 - Lock order is `login_lock` then `api_lock` wherever both are held (`egress_tick`, the
   metadata fetch inside a recovery). No parking_lot guard is held across an `.await`
 - A switch invalidates every other session (`needs_login`); they log in through the
@@ -197,7 +221,9 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated.
   It also lists each region router's targets (`routers`: name, priority, kind, breaker,
   consecutiveFailures); that part is informational and never changes `status`. Kuma
-  matches the `degraded` keyword: only ever add fields to `/health`
+  matches the `degraded` keyword: only ever add fields to `/health`. While Redis or the master
+  database, down at startup, has not answered yet, `/health` lists it under `dependencies`
+  (`"connecting"`) and reports `degraded`; the key is absent otherwise
 
 ### Egress Relay and Standby Nodes
 See `docs/failover.md` for the three roles and their config. Rules:
@@ -256,7 +282,10 @@ See `docs/failover.md` for the three roles and their config. Rules:
   (their mtime stays, so git and digest caches stay valid); the `produced` set
   still lists every bundle file, so pruning is unaffected.
   `master_sync.compress_bundle: false` asks the owner for an uncompressed bundle
-  (same host or network)
+  (same host or network). A syncer on a node that also serves the region applies the
+  merged version with `apply_version` under the version lock, exactly like the producer's
+  `save_and_apply_version`: the data/asset headers must follow a sync, not only the
+  in-memory version
 - Remote-account master production: a node with `master_remote_source.url` runs
   the region's master pipeline locally but borrows a peer's accounts for the
   login probe and (CP) the encrypted master-split fetch, relayed as untouched
@@ -296,6 +325,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   The payload carries `app_version`, the appVersion the check logged in with (the account
   node's for a remote login), so an updater 7.3.0+ adopts a new Nuverse app version for the
   job it starts (after its own CDN probe); older updaters ignore the field
+- A version whose production fails (download, decode, save) is held back per region and version
+  (`VersionBackoff` in `master.rs`: 1 min doubling to 30 min; the key is the login's
+  data/asset version, asset hash and cdnVersion). The version check (login) still runs every
+  tick; only the download/decode/save and the asset updater calls wait. Another version, or
+  a check with nothing to produce, starts afresh. Held-back checks count as `backoff` runs
 - Downloaded payloads are decoded table by table with rows streamed (`master_stream.rs`),
   so the producer's peak memory is bounded by one row rather than the whole payload.
   Keep new master consumers on that path — never `unpack_ordered` a whole master.
@@ -332,8 +366,20 @@ See `docs/failover.md` for the three roles and their config. Rules:
   only by that instance's own writes). Tables are created `IF NOT EXISTS`; there is no
   migration path, so a column change needs hand-written DDL. Rolling back to files: stop
   the registry, delete `<state_dir>/manifests/*/current.json` (startup `publish_missing`
-  skips regions that already have a current, which would serve the pre-DB manifest), clear
-  `state_dsn`, restart
+  skips regions that already have a current at the directory's versions, which would serve the
+  pre-DB manifest), clear `state_dsn`, restart
+- A publish that fails after its sync is retried: the region is marked pending
+  (`Registry::publish_tracked`, also used by the manual `POST .../publish`, so a manual success
+  clears it) and a refresh (poll, webhook, `refresh` endpoint) publishes it again once its backoff
+  has run out (1 min doubling to 30 min, so a publish that always fails does not hash the
+  directory every poll). The retry runs over a settled directory only: after a sync that
+  completed or failed before unpacking (the owner unreachable), never after one that failed
+  mid-unpack (`MasterSyncer::directory_settled`), and never while another sync holds the region
+  (`MasterSyncer::try_pause`). A sync skipped while the retry holds the lock (a webhook) is run
+  right after it (`take_skipped_sync`). `Registry::publish_due` additionally compares the version
+  file's data/asset/cdn fields with `current`, which catches the same state after a restart
+  (`publish_missing` runs it at startup; an empty directory there is not marked pending).
+  The failed-refresh log says who retries: the poll, or only the next webhook without `poll_cron`
 - Master file content is served from the master directories (`registry.blob_store: fs`,
   default) or from `registry_blobs` in the state database (`pg`, requires `state_dsn`):
   zstd blobs keyed by SHA-256, stored before the manifest that lists them commits (the
@@ -415,10 +461,16 @@ See `docs/failover.md` for the three roles and their config. Rules:
   cost of the allocation-heavy msgpack -> JSON decode); keep it when adding a `bin`.
   The image sets `MIMALLOC_ARENA_EAGER_COMMIT=0` (idle RSS +2 MB instead of +12 MB)
 - Axum for HTTP, SeaORM for database, tracing for logging
+- Every PostgreSQL pool goes through `db::bounded_statement_cache` (one prepared statement per
+  connection, `db::STATEMENT_CACHE_CAPACITY`; never 0, which leaks named statements). sqlx's
+  default of 100 grew an ingest backend to 520 MB. `db::tests` checks each pool `db` opens
+  (PostgreSQL-gated)
 - Serve through `server::serve`, never `axum::serve`: it enables TCP keepalive on accepted
   sockets and an HTTP/1 header-read timeout (also the idle timeout between requests), so
   half-open connections cannot pile up until the process runs out of file descriptors.
-  Never add a total-request timeout: the registry and the API stream long responses
+  Never add a total-request timeout: the registry and the API stream long responses.
+  Every listening binary (API, registry, ingest, relay) passes `server::shutdown_signal()`:
+  `docker stop` sends SIGTERM, and a binary that only waits for Ctrl-C is SIGKILLed 10 s later
 - sonic-rs for fast JSON, serde_json when key order matters
 
 ### Error Handling
@@ -461,6 +513,17 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `updater::master_stream::tests::peak_memory_probe` (~500 MB msgpack) and
   `ingest_engine::test_direct_ingestion` (hard-coded local DSN), so CI filters to
   `--ignored --test-threads=1 ingest::tests postgres`
+- A PostgreSQL test outside `src/ingest/tests.rs` must have `postgres` in its name, or CI's
+  filter never runs it
+- `src/testdata/wire/` is the node-to-node protocol: a failing `api::wire_tests` or
+  `upstream::tests::app_error_kinds_match_the_wire_table` means a wire change. Make it additive
+  (new optional fields) and update the fixture on purpose; never edit a fixture to make an
+  unintended change pass
+- Router-level behaviour (auth, `/internal` gating) is tested through
+  `create_router(state).oneshot(...)`; `test_support` has a fake Redis, a fake peer node and a
+  bare `AppState`
+- Master decoder changes: run the byte-equality harness on the private fixtures
+  (`docs/master-fixtures.md`) before shipping
 - Return type: `anyhow::Result<()>` for tests with fallible operations
 
 ## Building
@@ -544,6 +607,15 @@ the current `v3.24` index.
    `Query<CacheQuery>` so `?cache=false` skips the cache read for that request (the default
    uses the cache); only user-independent data may share an entry
 
+5. The public image routes (housing and profile-card thumbnails, custom music score) take no
+   caller auth on purpose (consumers fetch them without a token; paths are content hashes) but
+   CP ones use a bot session, so they go through `RegionRouter::get_public_image`: concurrent
+   requests for one image share a fetch (a cancelled caller hands the fetch to those still
+   waiting), and a success is kept in memory for 60 s (8 MiB per region router, 2 MiB per image)
+   only when the whole path is content hashes (`ImageKind::content_addressed`: the music score).
+   Thumbnails are keyed by an object id that may survive an edit, so they are never kept. Never
+   add per-user data to that cache; the mysekai route stays authenticated and uncached
+
 ### Adding a New Error Variant
 1. Add variant to `AppError` enum in `src/error.rs`
 2. Add `#[error("...")]` message
@@ -565,7 +637,11 @@ The config file path comes from the `CONFIG_PATH` env var (default
 account directories, master data paths and cron schedules. Two separate databases are
 configured: `database` (users; `sekai_users` / `sekai_user_servers` are created with
 `create_table_from_entity().if_not_exists()`) and `master_database` (master data tables
-from `schema_info.json`). `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
+from `schema_info.json`). At startup (`db::connect_dependencies`) Redis and the master database
+may be down: Redis starts as an empty `RedisSlot` (caches skipped, as if disabled) filled by a
+background reconnect, the master pool connects lazily with a background ping
+(`PendingConnection`). The users database must stay fail-closed: with `database.enabled` an
+unreachable one stops the server, because `db: None` is open mode. `apphash_sources` and `servers.<region>.enable_app_hash_updater` /
 `app_hash_updater_cron` are deprecated and ignored (a startup warning names them).
 
 1. Add field to relevant struct in `src/config.rs` with `#[serde(default = "...")]`

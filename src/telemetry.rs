@@ -33,6 +33,7 @@ pub mod names {
     pub const LOGIN_SUCCESS: &str = "haruki_sekai_login_success_total";
     pub const LOGIN_FAILURES: &str = "haruki_sekai_login_failures_total";
     pub const LOGIN_GATE_REJECTIONS: &str = "haruki_sekai_login_gate_rejections_total";
+    pub const VERSION_PROBE_LOGINS: &str = "haruki_sekai_version_probe_logins_total";
     pub const RELOGINS: &str = "haruki_sekai_relogins_total";
     pub const FUTILE_RECOVERIES: &str = "haruki_sekai_futile_recoveries_total";
     pub const SESSIONS: &str = "haruki_sekai_sessions";
@@ -273,6 +274,14 @@ pub fn login_gate_rejection(region: ServerRegion) {
     counter!(names::LOGIN_GATE_REJECTIONS, "region" => region.as_str()).increment(1);
 }
 
+/// A version-check login (producer, `/internal/login-probe`), which never
+/// feeds the egress verdicts. `result`: `ok`, `failed`, `gated` (the login
+/// gate was closed, so no login was attempted).
+pub fn version_probe_login(region: ServerRegion, result: &'static str) {
+    counter!(names::VERSION_PROBE_LOGINS, "region" => region.as_str(), "result" => result)
+        .increment(1);
+}
+
 /// Why a session logged in again (or refreshed cookies) during a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloginTrigger {
@@ -472,16 +481,20 @@ pub enum MasterRunResult {
     Ok,
     NoChange,
     Failed,
+    /// A new version was found but its production is held back after
+    /// earlier failures (per-version backoff); nothing was downloaded.
+    Backoff,
 }
 
 impl MasterRunResult {
-    const ALL: [Self; 3] = [Self::Ok, Self::NoChange, Self::Failed];
+    const ALL: [Self; 4] = [Self::Ok, Self::NoChange, Self::Failed, Self::Backoff];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::NoChange => "no_change",
             Self::Failed => "failed",
+            Self::Backoff => "backoff",
         }
     }
 }

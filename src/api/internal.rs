@@ -276,10 +276,12 @@ pub async fn post_login_probe(
     let _api_guard = session.lock_api().await;
     // Mirror the master updater's own login recovery: a 426 means the version
     // file moved on, so refresh it and retry once.
-    let login = match client.login_locked(&session).await {
+    // A version-check login: it never counts against this node's serving
+    // egress route or closes its login gate (`probe_login_locked`).
+    let login = match client.probe_login_locked(&session).await {
         Ok(r) => Ok(r),
         Err(AppError::UpgradeRequired) => match client.refresh_version().await {
-            Ok(()) => client.login_locked(&session).await,
+            Ok(()) => client.probe_login_locked(&session).await,
             Err(e) => Err(e),
         },
         Err(e) => Err(e),
@@ -1008,7 +1010,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: None,
+            master_db_pending: Default::default(),
+            redis: Default::default(),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         })
@@ -1381,7 +1384,8 @@ mod tests {
             version_locks: HashMap::new(),
             db: None,
             master_db: None,
-            redis: None,
+            master_db_pending: Default::default(),
+            redis: Default::default(),
             jwt_secret: None,
             coalescer: Arc::new(RequestCoalescer::default()),
         });
