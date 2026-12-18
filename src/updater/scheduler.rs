@@ -5,7 +5,7 @@ use sea_orm::DatabaseConnection;
 use tokio_cron_scheduler::{Job, JobScheduler, JobSchedulerError};
 use tracing::{error, info, warn};
 
-use super::master::{LocalAccounts, MasterUpdater, RemoteMasterSource};
+use super::master::{LocalAccounts, MasterUpdater, ProducerStatuses, RemoteMasterSource};
 use super::sync::MasterSyncer;
 use crate::client::{RegionContext, SekaiClient, VersionState};
 use crate::config::{Config, ServerRegion};
@@ -29,10 +29,24 @@ pub async fn start_scheduler(
     version_states: &VersionStates,
     syncers: &SyncerMap,
 ) -> Result<JobScheduler, JobSchedulerError> {
+    let producers = ProducerStatuses::default();
+    start_scheduler_with_producers(clients, config, db, version_states, syncers, &producers).await
+}
+
+/// [`start_scheduler`], registering every master producer it starts in
+/// `producers` (`AppState::producers`, which `/health` lists).
+pub async fn start_scheduler_with_producers(
+    clients: &ClientMap,
+    config: &Config,
+    db: Option<DatabaseConnection>,
+    version_states: &VersionStates,
+    syncers: &SyncerMap,
+    producers: &ProducerStatuses,
+) -> Result<JobScheduler, JobSchedulerError> {
     let scheduler = JobScheduler::new().await?;
     let proxy = (!config.proxy.is_empty()).then(|| config.proxy.clone());
     schedule_cookie_refreshes(&scheduler, clients).await;
-    schedule_local_master_updates(&scheduler, clients, config, db.clone(), &proxy).await;
+    schedule_local_master_updates(&scheduler, clients, config, db.clone(), &proxy, producers).await;
     for setting in config.deprecated_app_hash_settings() {
         warn!(
             "{} is deprecated and ignored: the polling AppHash updater was removed; push app \
@@ -40,7 +54,16 @@ identity to POST /internal/app-identity instead",
             setting
         );
     }
-    schedule_remote_master_updates(&scheduler, clients, config, db, version_states, &proxy).await;
+    schedule_remote_master_updates(
+        &scheduler,
+        clients,
+        config,
+        db,
+        version_states,
+        &proxy,
+        producers,
+    )
+    .await;
     schedule_master_syncs(&scheduler, config, syncers).await;
     scheduler.start().await?;
     info!("Scheduler started");
@@ -104,6 +127,7 @@ async fn schedule_local_master_updates(
     config: &Config,
     db: Option<DatabaseConnection>,
     proxy: &Option<String>,
+    producers: &ProducerStatuses,
 ) {
     for (region, client) in clients {
         let server = client.config();
@@ -120,6 +144,7 @@ async fn schedule_local_master_updates(
             db.clone(),
             config.master_database.ingest_concurrency,
         ));
+        producers.insert(*region, updater.status().clone());
         info!(
             "{} Master updater scheduled: {}",
             region.as_str().to_uppercase(),
@@ -140,6 +165,7 @@ async fn schedule_remote_master_updates(
     db: Option<DatabaseConnection>,
     version_states: &VersionStates,
     proxy: &Option<String>,
+    producers: &ProducerStatuses,
 ) {
     let mut shared_http = None;
     for (region, server) in &config.servers {
@@ -171,6 +197,7 @@ async fn schedule_remote_master_updates(
             db.clone(),
             config.master_database.ingest_concurrency,
         ));
+        producers.insert(*region, updater.status().clone());
         let job = Job::new_async(cron.as_str(), move |_uuid, _lock| {
             let updater = updater.clone();
             Box::pin(async move { updater.check_update().await })
@@ -485,8 +512,17 @@ mod tests {
         let syncers = super::super::sync::build_syncers(&config, &clients, None, &states);
         let scheduler = JobScheduler::new().await.unwrap();
         schedule_cookie_refreshes(&scheduler, &clients).await;
-        schedule_local_master_updates(&scheduler, &clients, &config, None, &None).await;
-        schedule_remote_master_updates(&scheduler, &clients, &config, None, &states, &None).await;
+        let producers = ProducerStatuses::default();
+        schedule_local_master_updates(&scheduler, &clients, &config, None, &None, &producers).await;
+        schedule_remote_master_updates(
+            &scheduler, &clients, &config, None, &states, &None, &producers,
+        )
+        .await;
+        // Both producers (local JP, remote-account CN) are listed for /health.
+        assert_eq!(
+            producers.snapshot().keys().copied().collect::<Vec<_>>(),
+            ["cn", "jp"]
+        );
         schedule_master_syncs(&scheduler, &config, &syncers).await;
         add_job(
             &scheduler,

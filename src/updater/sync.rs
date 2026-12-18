@@ -8,9 +8,9 @@
 //! versions, so a missed webhook self-heals. The bundle is a plain tar of the
 //! owner's master directory plus its version file (transport compression is
 //! negotiated per-request via Accept-Encoding, unless `compress_bundle` is
-//! off); after unpacking, the same ingest / version-merge / git-push pipeline
-//! as a locally downloaded update runs, so a pulling node can still be the git
-//! publisher. Unpacking leaves a file whose bytes did not change untouched, so
+//! off); after unpacking, the same publish pipeline as a locally downloaded
+//! update runs (`updater::publish`: exports, prune, ingest, version, git), so a
+//! pulling node can still be the git publisher. Unpacking leaves a file whose bytes did not change untouched, so
 //! its mtime (and with it git's index and the digest caches) stays valid.
 
 use std::collections::{HashMap, HashSet};
@@ -21,11 +21,15 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use super::git::GitHelper;
 use super::master::{is_safe_path_component, AppIdentity};
-use super::prune::{prune_stale_master_files, PrunePolicy};
+use super::prune::PrunePolicy;
+use super::publish::{
+    AdoptIdentity, MasterPublisher, Publication, PublishRole, PublishTarget, PublisherConfig,
+    VersionUpdate,
+};
 use crate::client::{SekaiClient, VersionError, VersionEvent, VersionState};
 use crate::config::{Config, ServerRegion};
 use crate::error::AppError;
@@ -34,6 +38,9 @@ use sekai_core::version::VersionInfo;
 /// Name of the tar entry carrying the owner's version file (defined with the
 /// bundle format in `sekai-core`).
 pub use sekai_core::manifest::BUNDLE_VERSION_ENTRY;
+
+/// The git push state moved to the shared publish pipeline.
+pub use super::publish::{GitPushFailure, GitPushState};
 
 /// A bundle's embedded version (when present) and its master file names.
 type UnpackedBundle = (Option<VersionInfo>, HashSet<String>);
@@ -54,10 +61,6 @@ pub struct MasterSyncer {
     source: sekai_internal::InternalClient,
     /// Let the owner compress the bundle (see `MasterSyncConfig`).
     compress_bundle: bool,
-    master_db: Option<sea_orm::DatabaseConnection>,
-    /// Files ingested at once when `master_db` is set.
-    ingest_concurrency: usize,
-    git_helper: Option<GitHelper>,
     /// The local client, when this node also serves the region itself (its
     /// version state is then `version_state`).
     client: Option<Arc<SekaiClient>>,
@@ -73,55 +76,13 @@ pub struct MasterSyncer {
     /// Set from the start of a bundle unpack until its version file is
     /// written: the directory may be half unpacked meanwhile.
     unpack_incomplete: AtomicBool,
-    /// Set when the last DB ingest failed so the next trigger retries even
-    /// with an unchanged version (same contract as MasterUpdater).
-    ingest_failed: AtomicBool,
-    /// Outcome of the last git push attempt, so an operator-facing endpoint can
-    /// report a mirror that stopped moving. A failed push is otherwise invisible:
-    /// publishing continues and only a log line records it.
-    git_state: parking_lot::Mutex<Option<GitPushState>>,
-    /// Stale-file pruning after a complete bundle unpack (the bundle is the
-    /// owner's whole master directory, so it is the authoritative file set).
-    prune: PrunePolicy,
-}
-
-/// What happened the last time this region's mirror was pushed. `reason` is a
-/// closed set rather than the git error text: this is reported by `/health`,
-/// and git's stderr carries remote URLs and local paths. The full error is in
-/// the log line emitted next to it.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitPushState {
-    pub ok: bool,
-    pub at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<GitPushFailure>,
-}
-
-/// Why a push did not land, in terms an operator can act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GitPushFailure {
-    /// The mirror carries commits this clone does not have; reconcile by hand.
-    RemoteDiverged,
-    /// Transport, credentials or the git invocation itself failed.
-    PushFailed,
-}
-
-impl GitPushFailure {
-    fn of(error: &AppError) -> Self {
-        match error {
-            AppError::UpstreamData(message) if message.contains("diverged") => Self::RemoteDiverged,
-            _ => Self::PushFailed,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RemoteDiverged => "remote_diverged",
-            Self::PushFailed => "push_failed",
-        }
-    }
+    /// Everything after the unpack (`updater::publish`): the JP exports,
+    /// stale-file pruning (the bundle is the owner's whole master directory,
+    /// so it is the authoritative file set), the in-sync ingest (its failure
+    /// makes the next trigger re-pull at an unchanged version), the version,
+    /// git (its last outcome reported on `/health`; a failed push is retried
+    /// at the same version and a restarted node reconciles once).
+    publisher: MasterPublisher,
 }
 
 impl MasterSyncer {
@@ -164,24 +125,29 @@ impl MasterSyncer {
         let remote = self.fetch_remote_version().await?;
         let local = self.load_local_version().await;
         let need = need_sync(&remote, &local);
-        let retry_ingest = !need && self.ingest_failed.load(Ordering::Relaxed);
+        let retry_ingest = !need && self.publisher.ingest_failed();
         if !need && !retry_ingest {
             self.follow_owner_app_identity(&remote).await?;
-            let (changed, _) = self.ensure_compact_exports(None).await?;
             // The version is saved before pushing. After a crash the commit may
             // still be local, even though the in-memory failure state was lost.
-            // Reconcile once after every start, then retry failures on each tick.
-            let pending = self.git_push_pending();
-            if pending {
+            // Reconcile once after every start, then retry failures on each tick
+            // (the git stage pushes while pending, or after an export change).
+            if self.git_push_pending() {
                 info!(
                     "{} Reconciling git mirror at the current version...",
                     self.region.as_str().to_uppercase()
                 );
             }
-            if changed || pending {
-                self.git_push(&local.data_version).await;
-            }
-            return Ok(changed);
+            // No new files: only the export backfill and git run.
+            let mut publication = Publication {
+                current_data_version: local.data_version,
+                ..Publication::default()
+            };
+            self.publisher
+                .run(&mut publication)
+                .await
+                .map_err(|e| e.error)?;
+            return Ok(publication.exports_changed);
         }
         if retry_ingest {
             warn!(
@@ -205,54 +171,47 @@ impl MasterSyncer {
         // time; prefer it over the separately fetched version so the recorded
         // version always matches the files actually written.
         self.unpack_incomplete.store(true, Ordering::Release);
-        let (bundle_version, mut produced) = self.pull_and_unpack().await?;
+        let (bundle_version, produced) = self.pull_and_unpack().await?;
         let version = bundle_version.unwrap_or(remote);
-        let (_, exports) = self.ensure_compact_exports(Some(produced.clone())).await?;
-        produced.extend(exports);
-        self.prune_stale_files(produced).await?;
-
-        self.ingest().await;
-
-        // The owner's appVersion/appHash (what its accounts logged in with)
-        // replace this node's before the merge, which otherwise lets on-disk
-        // values win; forward only, like every peer adoption.
-        match self.adopt_owner_app_identity(&version).await {
-            // Written; the merge below applies the file.
-            Ok(_) | Err(VersionError::Apply { .. }) => {}
-            Err(VersionError::Persist(e)) => return Err(e),
-        }
-        // Like the producer (`save_and_apply_version`): serving requests need
-        // the synced data/asset headers too, not only a new app identity, or
-        // every call goes out with the old data version and the game answers
-        // 426 until a relogin supplies the new one.
-        let merged = self
-            .version_state
-            .apply(VersionEvent::Published(version))
-            .await?
-            .version;
+        let mut publication = Publication {
+            produced: Some(produced),
+            version: Some(VersionUpdate {
+                // The owner's appVersion/appHash (what its accounts logged in
+                // with) replace this node's before the merge, which otherwise
+                // lets on-disk values win; forward only, like every peer
+                // adoption.
+                adopt: Some(AdoptIdentity {
+                    identity: AppIdentity {
+                        app_version: version.app_version.clone(),
+                        app_hash: version.app_hash.clone(),
+                    },
+                    source: "owner",
+                    require_file: true,
+                }),
+                // Like the producer: serving requests get the synced
+                // data/asset headers too (`VersionEvent::Published`).
+                version,
+            }),
+            current_data_version: local.data_version,
+            ..Publication::default()
+        };
+        self.publisher
+            .run(&mut publication)
+            .await
+            .map_err(|e| e.error)?;
+        // The version file is written (the stages after it never fail), so
+        // the directory is a complete unpack again. The sync lock is held
+        // until this returns, so nobody reads the directory in between.
         self.unpack_incomplete.store(false, Ordering::Release);
-        self.git_push(&merged.data_version).await;
+        let merged = publication
+            .published
+            .ok_or_else(|| AppError::Internal("sync published no version".to_string()))?;
         info!(
             "{} Master sync complete (dataVersion {})",
             self.region.as_str().to_uppercase(),
             merged.data_version
         );
         Ok(true)
-    }
-
-    async fn ensure_compact_exports(
-        &self,
-        sources: Option<HashSet<String>>,
-    ) -> Result<(bool, HashSet<String>), AppError> {
-        if self.region != ServerRegion::Jp {
-            return Ok((false, HashSet::new()));
-        }
-        let master_dir = PathBuf::from(&self.master_dir);
-        tokio::task::spawn_blocking(move || {
-            super::compact::ensure_exports(&master_dir, sources.as_ref())
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("compact master export task: {e}")))?
     }
 
     /// Adopt the owner's app identity from `owner` (its version file or the
@@ -407,117 +366,16 @@ impl MasterSyncer {
         result
     }
 
-    /// Delete master files the bundle just unpacked did not carry. Runs only
-    /// after the whole bundle unpacked without error.
-    async fn prune_stale_files(&self, produced: HashSet<String>) -> Result<(), AppError> {
-        let policy = self.prune.clone();
-        let master_dir = PathBuf::from(&self.master_dir);
-        let version_path = self.version_path.clone();
-        let region_upper = self.region.as_str().to_uppercase();
-        tokio::task::spawn_blocking(move || {
-            prune_stale_master_files(
-                &master_dir,
-                &version_path,
-                &produced,
-                &policy,
-                &region_upper,
-            )
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("prune task: {}", e)))??;
-        Ok(())
-    }
-
-    /// Best-effort DB ingestion, same contract as the local updater: failures
-    /// are loud but do not fail the sync (files on disk are already valid),
-    /// and `ingest_failed` makes the next trigger retry.
-    async fn ingest(&self) {
-        let Some(db) = self.master_db.clone() else {
-            return;
-        };
-        let region_upper = self.region.as_str().to_uppercase();
-        info!(
-            "{} Starting database ingestion for synced master data...",
-            region_upper
-        );
-        let ok = match crate::ingest_engine::IngestionEngine::new(db).await {
-            Ok(engine) => match engine
-                .with_concurrency(self.ingest_concurrency)
-                .ingest_master_data(&self.master_dir, self.region.as_str())
-                .await
-            {
-                Ok(()) => {
-                    info!("{} Synced master data ingested into database", region_upper);
-                    true
-                }
-                Err(e) => {
-                    error!(
-                        "{} Synced master data DB ingestion failed (files saved; will retry on \
-next trigger): {e:#}",
-                        region_upper
-                    );
-                    false
-                }
-            },
-            Err(e) => {
-                error!(
-                    "{} Failed to initialize ingestion engine for sync (will retry on next \
-trigger): {e:#}",
-                    region_upper
-                );
-                false
-            }
-        };
-        self.ingest_failed.store(!ok, Ordering::Relaxed);
-    }
-
     /// The last git push outcome for this region, `None` before the first
     /// attempt or when this node does not push at all.
     pub fn git_state(&self) -> Option<GitPushState> {
-        self.git_state.lock().clone()
+        self.publisher.git_state()
     }
 
     /// An enabled mirror needs reconciliation until its first successful check
     /// in this process, including when a previous process died during a push.
     pub fn git_push_pending(&self) -> bool {
-        self.git_helper.is_some() && self.git_state.lock().as_ref().is_none_or(|state| !state.ok)
-    }
-
-    fn record_git_state(&self, ok: bool, reason: Option<GitPushFailure>) {
-        *self.git_state.lock() = Some(GitPushState {
-            ok,
-            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            reason,
-        });
-    }
-
-    async fn git_push(&self, data_version: &str) {
-        let Some(ref git_helper) = self.git_helper else {
-            return;
-        };
-        let git_helper = git_helper.clone();
-        let master_dir = self.master_dir.clone();
-        let data_version = data_version.to_string();
-        let region_upper = self.region.as_str().to_uppercase();
-        let push = tokio::task::spawn_blocking(move || {
-            git_helper.push_changes(&master_dir, &data_version)
-        })
-        .await;
-        match push {
-            Ok(Ok(true)) => {
-                info!("{} Git pushed synced changes successfully", region_upper);
-                self.record_git_state(true, None);
-            }
-            Ok(Ok(false)) => self.record_git_state(true, None),
-            Ok(Err(e)) => {
-                error!("{} Git push after sync failed: {}", region_upper, e);
-                self.record_git_state(false, Some(GitPushFailure::of(&e)));
-            }
-            Err(e) => {
-                error!("{} Git push task after sync failed: {}", region_upper, e);
-                self.record_git_state(false, Some(GitPushFailure::PushFailed));
-            }
-        }
+        self.publisher.git_push_pending()
     }
 }
 
@@ -627,6 +485,60 @@ fn same_file_contents(path: &Path, expected: &[u8]) -> bool {
     }
 }
 
+/// What a syncer's publish pipeline writes to besides the directory.
+struct SyncPublishing {
+    master_db: Option<sea_orm::DatabaseConnection>,
+    /// Files ingested at once when `master_db` is set.
+    ingest_concurrency: usize,
+    git_helper: Option<GitHelper>,
+}
+
+impl MasterSyncer {
+    fn new(
+        region: ServerRegion,
+        server_config: &crate::config::ServerConfig,
+        source: sekai_internal::InternalClient,
+        publishing: SyncPublishing,
+        client: Option<Arc<SekaiClient>>,
+        version_state: Arc<VersionState>,
+    ) -> Self {
+        let publisher = MasterPublisher::new(PublisherConfig {
+            target: PublishTarget {
+                region,
+                role: PublishRole::Syncer,
+                master_dir: server_config.master_dir.clone(),
+                version_path: server_config.version_path.clone(),
+                version_state: version_state.clone(),
+            },
+            // The compact catalog exports exist for JP only
+            // (docs/compact-catalog-exports.md).
+            exports: region == ServerRegion::Jp,
+            // Guards and protect list; no two-dump rule (the owner applied it).
+            prune: PrunePolicy::from_config(server_config),
+            db: publishing.master_db,
+            ingest_concurrency: publishing.ingest_concurrency,
+            git: publishing.git_helper,
+            git_reconcile: true,
+            // The registry fans out its own notices; a syncer notifies no one.
+            notify_http: reqwest::Client::new(),
+            notify: Vec::new(),
+        });
+        Self {
+            region,
+            master_dir: server_config.master_dir.clone(),
+            version_path: server_config.version_path.clone(),
+            source,
+            compress_bundle: server_config.master_sync.compress_bundle,
+            client,
+            version_state,
+            sync_lock: tokio::sync::Mutex::new(()),
+            skipped_sync: AtomicBool::new(false),
+            unpack_incomplete: AtomicBool::new(false),
+            publisher,
+        }
+    }
+}
+
 /// Build the per-region syncers for every region that configures a
 /// `master_sync.source_url`. `version_states` must be the same instances
 /// handed to the scheduler and `AppState`, so version-file writers stay
@@ -677,28 +589,22 @@ pub fn build_syncers(
             .unwrap_or_else(|| Arc::new(VersionState::for_server(*region, server_config)));
         syncers.insert(
             *region,
-            Arc::new(MasterSyncer {
-                region: *region,
-                master_dir: server_config.master_dir.clone(),
-                version_path: server_config.version_path.clone(),
-                source: sekai_internal::InternalClient::new(
+            Arc::new(MasterSyncer::new(
+                *region,
+                server_config,
+                sekai_internal::InternalClient::new(
                     http.clone(),
                     &sync.source_url,
                     &sync.source_token,
                 ),
-                compress_bundle: sync.compress_bundle,
-                master_db: master_db.clone(),
-                ingest_concurrency: config.master_database.ingest_concurrency,
-                git_helper: git_helper.clone(),
-                client: clients.get(region).cloned(),
+                SyncPublishing {
+                    master_db: master_db.clone(),
+                    ingest_concurrency: config.master_database.ingest_concurrency,
+                    git_helper: git_helper.clone(),
+                },
+                clients.get(region).cloned(),
                 version_state,
-                sync_lock: tokio::sync::Mutex::new(()),
-                skipped_sync: AtomicBool::new(false),
-                unpack_incomplete: AtomicBool::new(false),
-                ingest_failed: AtomicBool::new(false),
-                git_state: parking_lot::Mutex::new(None),
-                prune: PrunePolicy::from_config(server_config),
-            }),
+            )),
         );
     }
     syncers
@@ -1044,12 +950,9 @@ mod tests {
         let guard = syncer.sync_lock.lock().await;
         assert!(!syncer.sync_once().await.unwrap());
         drop(guard);
-        syncer.ingest().await;
-        assert!(syncer.git_state().is_none(), "no push attempted yet");
+        // Without a git helper nothing is pushed or recorded.
+        assert!(syncer.git_state().is_none(), "no push attempted");
         assert!(!syncer.git_push_pending());
-        syncer.git_push("2.0.0.1").await;
-        // Without a git helper the push is a no-op and records nothing.
-        assert!(syncer.git_state().is_none());
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1564,32 +1467,25 @@ mod tests {
         config.servers.insert(ServerRegion::Tw, incomplete);
         assert!(build_syncers(&config, &HashMap::new(), None, &HashMap::new()).is_empty());
 
-        let syncer = MasterSyncer {
-            region: ServerRegion::Jp,
-            master_dir: root.join("master").to_string_lossy().into_owned(),
-            version_path: root.join("missing.json").to_string_lossy().into_owned(),
-            source: sekai_internal::InternalClient::new(
-                reqwest::Client::new(),
-                "http://127.0.0.1:1",
-                "",
-            ),
-            compress_bundle: true,
-            master_db: None,
-            ingest_concurrency: crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
-            git_helper: None,
-            client: None,
-            version_state: Arc::new(VersionState::new(
+        let mut settings: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
+        settings.master_dir = root.join("master").to_string_lossy().into_owned();
+        settings.version_path = root.join("missing.json").to_string_lossy().into_owned();
+        let syncer = MasterSyncer::new(
+            ServerRegion::Jp,
+            &settings,
+            sekai_internal::InternalClient::new(reqwest::Client::new(), "http://127.0.0.1:1", ""),
+            SyncPublishing {
+                master_db: None,
+                ingest_concurrency: crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
+                git_helper: None,
+            },
+            None,
+            Arc::new(VersionState::new(
                 ServerRegion::Jp,
                 &root.join("missing.json").to_string_lossy(),
                 false,
             )),
-            sync_lock: tokio::sync::Mutex::new(()),
-            skipped_sync: AtomicBool::new(false),
-            unpack_incomplete: AtomicBool::new(false),
-            ingest_failed: AtomicBool::new(false),
-            git_state: parking_lot::Mutex::new(None),
-            prune: PrunePolicy::default(),
-        };
+        );
         assert_eq!(syncer.load_local_version().await.data_version, "");
         assert!(syncer.fetch_remote_version().await.is_err());
         assert!(syncer.pull_and_unpack().await.is_err());

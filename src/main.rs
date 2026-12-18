@@ -102,12 +102,13 @@ async fn main() -> anyhow::Result<()> {
     };
     let app = create_router(state.clone());
     let internal_app = create_internal_router(state.clone());
-    let _scheduler = match updater::start_scheduler(
+    let _scheduler = match updater::start_scheduler_with_producers(
         &state.clients,
         &state.config,
         state.master_db.clone(),
         &state.version_states,
         &state.syncers,
+        &state.producers,
     )
     .await
     {
@@ -213,6 +214,7 @@ async fn init_app_state(
         clients,
         routers,
         syncers,
+        producers: Default::default(),
         version_states,
         db,
         master_db,

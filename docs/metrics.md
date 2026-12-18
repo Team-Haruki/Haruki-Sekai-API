@@ -119,6 +119,14 @@ not counted.
 | `haruki_sekai_master_run_duration_seconds` | histogram | `region` | Check duration |
 | `haruki_sekai_master_data_version_info` | gauge | `region`, `data_version` | 1 for the data version last written to the version file; the version it replaced (in this process) drops to 0. Query with `== 1` |
 | `haruki_sekai_master_download_bytes_total` | counter | `region` | Encrypted master payload bytes downloaded (CP splits, Nuverse blob) |
+| `haruki_sekai_master_failures_total` | counter | `region`, `step` | Failed checks by where they failed: `version_file` (the version file could not be read), `version_check` (the login probe), `download` (download or decode), or the publish stage (`exports`, `prune`, `version`; `updater::publish`) |
+| `haruki_sekai_master_consecutive_failures` | gauge | `region` | Checks that failed in a row (a held-back `backoff` check neither adds nor resets; `ok`/`no_change` resets). Set after every check |
+| `haruki_sekai_master_backoff_until_timestamp_seconds` | gauge | `region` | Unix time a failing version is attempted again; 0 when nothing is held back. Set after every check |
+| `haruki_sekai_asset_updater_calls_total` | counter | `region`, `outcome` | Asset-updater notifications (they run in the background, so the master never waits for them): `ok`, `error_status` (a non-2xx other than 409), `disabled` (409 "is disabled", not retried), `busy_gave_up` (409 after every retry), `network_error`, `already_running` (that version's calls were still running; not started again), `superseded` (a newer asset version stopped the older one's calls) |
+
+The same state is on `/health` under `producers` (informational; it never changes `status`):
+per region `lastCheckAt`, `lastResult`, `lastSuccessAt`, `lastError` (`step`, `kind`, `at`),
+`consecutiveFailures`, `backoffUntil` (unix ms) and the last published `dataVersion`.
 
 ### Registry (`master_registry`)
 
@@ -164,5 +172,7 @@ rising means the schema bundle is behind the game: regenerate it
 - `increase(haruki_sekai_internal_standby_refusals_total[15m]) > 0` (a peer forwards to a
   standby)
 - `haruki_sekai_master_last_result{result=~"failed|backoff"} == 1` for several checks, or
-  `time() - haruki_sekai_master_last_run_timestamp_seconds` far above the cron interval
+  `time() - haruki_sekai_master_last_run_timestamp_seconds` far above the cron interval, or
+  `haruki_sekai_master_consecutive_failures >= 3`
+- `increase(haruki_sekai_asset_updater_calls_total{outcome=~"busy_gave_up|network_error|error_status"}[1h]) > 0`
 - `increase(haruki_sekai_nuverse_unmapped_array_positions_total[1h]) > 0`

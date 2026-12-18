@@ -56,6 +56,12 @@ pub struct HealthResponse {
     /// while one is pending, which also makes `status` `degraded`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub dependencies: BTreeMap<&'static str, &'static str>,
+    /// Each master producer on this node (`updater::ProducerSnapshot`): the
+    /// last check, its result and error step, the failure streak and the
+    /// backoff of a failing version. Informational: it does not change
+    /// `status`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub producers: BTreeMap<&'static str, crate::updater::ProducerSnapshot>,
     /// Public API auth (`crate::auth::Auth::health`): `{"mode":"open"}` when
     /// no scheme is on, the Hydra signing keys when Hydra is on; absent on a
     /// simple-JWT-only node. Informational: it does not change `status`.
@@ -122,6 +128,7 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
         regions,
         routers,
         dependencies,
+        producers: state.producers.snapshot(),
         auth: state.auth.health(),
     })
 }
@@ -339,6 +346,7 @@ mod tests {
             clients: HashMap::new(),
             routers: HashMap::new(),
             syncers: HashMap::new(),
+            producers: Default::default(),
             version_states: HashMap::new(),
             db: None,
             master_db: None,
@@ -479,6 +487,36 @@ mod tests {
                 "consecutiveFailures": 0
             }])
         );
+    }
+
+    // A failing producer is visible on /health (Phase 6) without changing
+    // `status`: Kuma's `degraded` keyword keeps its meaning.
+    #[tokio::test]
+    async fn health_lists_producers_without_changing_status() {
+        let state = empty_state();
+        let jp = Arc::new(crate::updater::ProducerStatus::default());
+        state
+            .producers
+            .insert(crate::config::ServerRegion::Jp, jp.clone());
+        let Json(health) = health_check(State(state.clone())).await;
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(
+            json["producers"],
+            serde_json::json!({"jp": {"consecutiveFailures": 0}})
+        );
+        jp.record(
+            &crate::updater::master::CheckOutcome::failed("download", Some("network_error")),
+            None,
+        );
+        let Json(health) = health_check(State(state)).await;
+        assert_eq!(health.status, "ok");
+        let json = serde_json::to_value(&health).unwrap();
+        let jp = &json["producers"]["jp"];
+        assert_eq!(jp["lastResult"], "failed");
+        assert_eq!(jp["consecutiveFailures"], 1);
+        assert_eq!(jp["lastError"]["step"], "download");
+        assert_eq!(jp["lastError"]["kind"], "network_error");
+        assert!(jp["lastCheckAt"].as_u64().is_some());
     }
 
     // Redis or the master database down at startup no longer stops the
