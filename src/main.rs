@@ -202,12 +202,8 @@ async fn init_app_state(
             (*region, state)
         })
         .collect();
-    let syncers = haruki_sekai_api::updater::sync::build_syncers(
-        &config,
-        &clients,
-        master_db.clone(),
-        &version_states,
-    );
+    let syncers =
+        haruki_sekai_api::updater::sync::build_syncers(&config, master_db.clone(), &version_states);
     Ok(AppState {
         config,
         clients,

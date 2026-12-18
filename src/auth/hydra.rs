@@ -3,7 +3,9 @@
 //! (RS/PS/ES, as configured), `iss`, `exp` (required), `nbf`, `aud` (when
 //! configured), that it is an access token and not an ID token
 //! ([`HydraClaims::id_token_reason`]), the allowed clients, the required
-//! scopes and the per-region scope.
+//! scopes and the per-region scope. With `introspection` on, a token that is
+//! not a JWT is asked about at the introspection endpoint
+//! ([`Introspector`]) and its answer goes through the same checks.
 
 use std::sync::Arc;
 
@@ -12,6 +14,7 @@ use futures::future::BoxFuture;
 use jsonwebtoken::{decode, decode_header, Validation};
 use serde::Deserialize;
 
+use super::introspection::{Introspected, Introspector};
 use super::jwks::{JwksStatus, JwksStore};
 use super::{auth_failure, AuthFailure, AuthScheme, AuthUser, Authenticator};
 use crate::config::HydraSettings;
@@ -104,6 +107,8 @@ impl HydraClaims {
 pub struct HydraAuthenticator {
     settings: HydraSettings,
     jwks: Arc<JwksStore>,
+    /// `Some` with `introspection` on.
+    introspector: Option<Introspector>,
 }
 
 impl HydraAuthenticator {
@@ -120,7 +125,16 @@ impl HydraAuthenticator {
             settings.jwks_cache_path.clone(),
             settings.jwks_min_refresh_interval,
         ));
-        Ok(Self { settings, jwks })
+        let introspector = settings
+            .introspection
+            .clone()
+            .map(Introspector::new)
+            .transpose()?;
+        Ok(Self {
+            settings,
+            jwks,
+            introspector,
+        })
     }
 
     /// Load the disk cache, fetch the keys once (bounded by the fetch
@@ -139,6 +153,11 @@ impl HydraAuthenticator {
         self.jwks.spawn_refresh(self.settings.jwks_refresh_interval);
     }
 
+    #[cfg(test)]
+    pub(super) fn introspector(&self) -> Option<&Introspector> {
+        self.introspector.as_ref()
+    }
+
     pub fn jwks(&self) -> &Arc<JwksStore> {
         &self.jwks
     }
@@ -152,7 +171,14 @@ impl HydraAuthenticator {
             tracing::warn!("Hydra token refused: {}", reason);
             auth_failure(StatusCode::UNAUTHORIZED, format!("Invalid token: {reason}"))
         };
-        let header = decode_header(token).map_err(|e| invalid(e.to_string()))?;
+        let header = match decode_header(token) {
+            Ok(header) => header,
+            // Not a JWT: an opaque token, when the issuer can be asked.
+            Err(_) if self.introspector.is_some() => {
+                return self.authorize_opaque(token, server).await;
+            }
+            Err(e) => return Err(invalid(e.to_string())),
+        };
         if let Some(reason) = token_type_reason(header.typ.as_deref()) {
             return Err(invalid(reason));
         }
@@ -188,6 +214,7 @@ impl HydraAuthenticator {
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&self.settings.issuer]);
         validation.validate_nbf = true;
+        validation.leeway = self.settings.leeway.as_secs();
         if self.settings.audience.is_empty() {
             validation.validate_aud = false;
             validation.set_required_spec_claims(&["exp", "iss"]);
@@ -198,6 +225,102 @@ impl HydraAuthenticator {
         let claims = decode::<HydraClaims>(token, &key.key, &validation)
             .map_err(|e| invalid(e.to_string()))?
             .claims;
+        self.check_access(claims, server)
+    }
+
+    /// An opaque token: the introspection endpoint's answer, checked for
+    /// what a JWT's decoder checks (active, an access token, `iss`, `exp`,
+    /// `nbf`, `aud`, with the same leeway and refusal texts), then like a
+    /// JWT's claims ([`Self::check_access`]).
+    async fn authorize_opaque(&self, token: &str, server: &str) -> Result<AuthUser, AuthFailure> {
+        let invalid = |reason: &str| {
+            tracing::warn!("Hydra token refused: {}", reason);
+            auth_failure(StatusCode::UNAUTHORIZED, format!("Invalid token: {reason}"))
+        };
+        let Some(introspector) = &self.introspector else {
+            return Err(invalid("not a JWT"));
+        };
+        if !introspector.may_be_issued(token) {
+            // Not the issuer's token format: refused unasked.
+            return Err(invalid("not a JWT nor an opaque token of the issuer"));
+        }
+        let answer = introspector.introspect(token).await.map_err(|e| {
+            tracing::error!("Hydra token introspection failed: {}", e.0);
+            auth_failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Token introspection unavailable",
+            )
+        })?;
+        if let Some(reason) = self.introspection_reason(&answer) {
+            return Err(invalid(reason));
+        }
+        self.check_access(
+            HydraClaims {
+                sub: answer.sub.clone(),
+                client_id: answer.client_id.clone(),
+                scp: None,
+                scope: answer.scope.clone().map(ScopeClaim::Text),
+                nonce: None,
+                at_hash: None,
+                c_hash: None,
+            },
+            server,
+        )
+    }
+
+    /// Why an introspection answer is refused before its claims are
+    /// looked at, if it is.
+    fn introspection_reason(&self, answer: &Introspected) -> Option<&'static str> {
+        if !answer.active {
+            return Some("token is not active");
+        }
+        if answer
+            .token_use
+            .as_deref()
+            .is_some_and(|token_use| token_use != "access_token")
+        {
+            return Some("not an access token");
+        }
+        if answer
+            .iss
+            .as_deref()
+            .is_some_and(|iss| iss != self.settings.issuer)
+        {
+            return Some("InvalidIssuer");
+        }
+        let now = jsonwebtoken::get_current_timestamp();
+        let leeway = self.settings.leeway.as_secs();
+        match answer.exp {
+            None => return Some("Missing required claim: exp"),
+            Some(exp) if exp < now.saturating_sub(leeway) => return Some("ExpiredSignature"),
+            Some(_) => {}
+        }
+        if answer
+            .nbf
+            .is_some_and(|nbf| nbf > now.saturating_add(leeway))
+        {
+            return Some("ImmatureSignature");
+        }
+        if !self.settings.audience.is_empty() {
+            match &answer.aud {
+                None => return Some("Missing required claim: aud"),
+                Some(aud) if !self.settings.audience.iter().any(|a| aud.contains(a)) => {
+                    return Some("InvalidAudience")
+                }
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
+    /// The checks after the issuer vouched for the token (its signature, or
+    /// its introspection answer): an access token, an allowed client, the
+    /// required scopes and the region's scope.
+    fn check_access(&self, claims: HydraClaims, server: &str) -> Result<AuthUser, AuthFailure> {
+        let invalid = |reason: String| {
+            tracing::warn!("Hydra token refused: {}", reason);
+            auth_failure(StatusCode::UNAUTHORIZED, format!("Invalid token: {reason}"))
+        };
         if let Some(reason) = claims.id_token_reason() {
             return Err(invalid(reason.to_string()));
         }

@@ -326,13 +326,7 @@ mod tests {
         let on: ServerConfig = serde_yaml::from_str("pin_app_version_patch_to_zero: true").unwrap();
         assert!(on.pin_app_version_patch_to_zero);
         let mut servers = std::collections::HashMap::new();
-        for region in [
-            ServerRegion::Jp,
-            ServerRegion::En,
-            ServerRegion::Tw,
-            ServerRegion::Kr,
-            ServerRegion::Cn,
-        ] {
+        for region in ServerRegion::ALL {
             // No section, or a section without the option: off.
             assert!(!pins_app_version_patch_to_zero(&servers, region));
             servers.insert(region, unset.clone());

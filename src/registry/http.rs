@@ -1209,7 +1209,7 @@ mod tests {
             .source_url = "http://127.0.0.1:1".into();
         for enabled in [false, true] {
             config.git.enabled = enabled;
-            let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+            let syncers = build_syncers(&config, None, &HashMap::new());
             let registry = Arc::new(Registry::new(Arc::new(config.clone()), syncers));
             let response = health(State(registry)).await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -2332,7 +2332,7 @@ mod tests {
             },
         ];
         let version_states = HashMap::new();
-        let syncers = build_syncers(&config, &HashMap::new(), None, &version_states);
+        let syncers = build_syncers(&config, None, &version_states);
         assert!(syncers.contains_key(&ServerRegion::Jp));
         let registry = Arc::new(Registry::new(Arc::new(config), syncers));
         let (base, server) = serve(router(registry.clone())).await;
@@ -2615,7 +2615,7 @@ mod tests {
         }
         let config = Arc::new(config);
         let open = |fail: bool| {
-            let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+            let syncers = build_syncers(&config, None, &HashMap::new());
             let store = Arc::new(FlakyStore::new(fail));
             let registry =
                 Arc::new(Registry::new(config.clone(), syncers).with_blob_store(store.clone()));
@@ -2734,7 +2734,7 @@ mod tests {
             server.master_sync.poll_cron = "0 * * * * *".to_string();
         }
         let config = Arc::new(config);
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         let store = Arc::new(FlakyStore::new(false));
         let registry =
             Arc::new(Registry::new(config.clone(), syncers).with_blob_store(store.clone()));
@@ -2877,7 +2877,7 @@ mod tests {
             .unwrap()
             .master_sync
             .source_url = owner_url;
-        let syncers = build_syncers(&config, &HashMap::new(), None, &HashMap::new());
+        let syncers = build_syncers(&config, None, &HashMap::new());
         let registry = Arc::new(Registry::new(Arc::new(config), syncers));
         let (base, server) = serve(router(registry.clone())).await;
         let client = reqwest::Client::new();
@@ -3100,12 +3100,10 @@ mod tests {
             .sources
             .insert(ServerRegion::Jp, format!("{upstream_url}/music_metas.json"));
         // Disable the other regions so nothing reaches the real upstream.
-        for region in [
-            ServerRegion::En,
-            ServerRegion::Tw,
-            ServerRegion::Kr,
-            ServerRegion::Cn,
-        ] {
+        for region in ServerRegion::ALL
+            .into_iter()
+            .filter(|region| *region != ServerRegion::Jp)
+        {
             config
                 .registry
                 .music_metas

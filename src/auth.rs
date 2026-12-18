@@ -23,6 +23,7 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 
 pub mod hydra;
+pub mod introspection;
 pub mod jwks;
 pub mod simple_jwt;
 #[cfg(test)]
@@ -159,11 +160,14 @@ impl Auth {
                 let db = db.ok_or_else(|| {
                     anyhow::anyhow!("simple JWT is enabled but the users database is not connected")
                 })?;
-                Some(SimpleJwtAuthenticator::new(
-                    simple.signing_key.clone(),
-                    db.clone(),
-                    redis.clone(),
-                ))
+                Some(
+                    SimpleJwtAuthenticator::new(
+                        simple.signing_key.clone(),
+                        db.clone(),
+                        redis.clone(),
+                    )
+                    .with_leeway(simple.leeway),
+                )
             }
             None => None,
         };

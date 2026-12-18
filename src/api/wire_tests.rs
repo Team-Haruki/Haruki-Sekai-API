@@ -698,12 +698,8 @@ async fn internal_success_bodies_are_exact() {
     .unwrap();
     client.init().await.unwrap();
     state.clients.insert(ServerRegion::Jp, Arc::new(client));
-    state.syncers = crate::updater::sync::build_syncers(
-        &state.config,
-        &std::collections::HashMap::new(),
-        None,
-        &std::collections::HashMap::new(),
-    );
+    state.syncers =
+        crate::updater::sync::build_syncers(&state.config, None, &std::collections::HashMap::new());
     let state = Arc::new(state);
     // A standby region refuses the login probe from peers, so the bytes are
     // pinned on the same node with JP not marked a standby in the node's

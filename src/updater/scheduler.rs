@@ -446,6 +446,124 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // A remote-account producer borrows a peer's accounts, so the region's
+    // own account and egress settings are not its business: an external
+    // account provider and egress routes in the config are never contacted
+    // (nor is the game host), and the version check and the master come
+    // from the peer and the CDN only.
+    #[tokio::test]
+    async fn a_remote_producer_ignores_the_provider_and_egress_config() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root =
+            std::env::temp_dir().join(format!("haruki_scheduler_remote_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("master")).unwrap();
+        std::fs::write(
+            root.join("version.json"),
+            r#"{"appVersion":"6.0.2","appHash":"h","dataVersion":"6.0.0.1","assetVersion":"a"}"#,
+        )
+        .unwrap();
+
+        // Everything the producer must leave alone: one counting host.
+        let forbidden = Arc::new(AtomicUsize::new(0));
+        let forbidden_url = crate::test_support::serve(axum::Router::new().fallback({
+            let forbidden = forbidden.clone();
+            move || {
+                forbidden.fetch_add(1, Ordering::SeqCst);
+                async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }
+            }
+        }))
+        .await;
+        // The peer lending its accounts (login probe) and the CDN.
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let master = cryptor
+            .pack(&serde_json::json!({"cards": [{"id": 1}]}))
+            .unwrap();
+        let probe = crate::upstream::LoginProbeResponse {
+            ok: true,
+            kind: None,
+            message: None,
+            data_version: "6.0.0.49".to_string(),
+            asset_version: "6.0.0.2".to_string(),
+            asset_hash: String::new(),
+            cdn_version: 160,
+            suite_master_split_path: Vec::new(),
+            app_version: "6.0.2".to_string(),
+            app_hash: "h".to_string(),
+        };
+        let peer_hits = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let peer_url = crate::test_support::serve(axum::Router::new().fallback({
+            let peer_hits = peer_hits.clone();
+            let probe = serde_json::to_vec(&probe).unwrap();
+            move |uri: axum::http::Uri| {
+                peer_hits.lock().push(uri.path().to_string());
+                let (content_type, body) = if uri.path().ends_with("/internal/login-probe") {
+                    ("application/json", probe.clone())
+                } else {
+                    ("application/octet-stream", master.clone())
+                };
+                async move { ([("content-type", content_type)], body) }
+            }
+        }))
+        .await;
+
+        let mut server = server_config(&root);
+        server.enabled = false;
+        server.api_url = forbidden_url.clone();
+        server.nuverse_master_data_url = peer_url.clone();
+        server.enable_master_updater = true;
+        server.master_updater_cron = "0 0 0 1 1 *".to_string();
+        server.master_remote_source = MasterRemoteSourceConfig {
+            url: peer_url.clone(),
+            token: "token".to_string(),
+        };
+        server.egress = vec![crate::config::EgressConfig {
+            name: "relay".to_string(),
+            url: Some(forbidden_url.clone()),
+        }];
+        server.account_provider = serde_yaml::from_str(&format!(
+            "kind: external\nbase_url: {forbidden_url}\ngroup: g\n\
+             token_env: HARUKI_TEST_UNSET_PROVIDER_TOKEN\naccount_keys: [one]\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            server.account_provider,
+            crate::config::AccountProviderConfig::External(_)
+        ));
+
+        // As `schedule_remote_master_updates` builds it.
+        let clients = HashMap::new();
+        assert!(remote_master_enabled(ServerRegion::Cn, &server, &clients));
+        let state = version_state(&HashMap::new(), ServerRegion::Cn, &server);
+        let mut http = None;
+        let ctx = build_region_context(ServerRegion::Cn, &server, &None, &mut http, state).unwrap();
+        let remote = build_remote_source(ServerRegion::Cn, &server.master_remote_source).unwrap();
+        let updater = MasterUpdater::new(
+            ctx,
+            Box::new(remote),
+            None,
+            None,
+            Vec::new(),
+            None,
+            crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
+        );
+        updater.check_update().await;
+
+        assert!(root.join("master/cards.json").exists(), "produced");
+        assert_eq!(
+            *peer_hits.lock(),
+            [
+                "/internal/login-probe".to_string(),
+                "/master-data-160.info".to_string()
+            ]
+        );
+        assert_eq!(
+            forbidden.load(Ordering::SeqCst),
+            0,
+            "no provider, egress route or game host request"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn schedules_each_supported_job_without_running_it() {
         let root =
@@ -503,7 +621,7 @@ mod tests {
             ]
         );
         let states = HashMap::new();
-        let syncers = super::super::sync::build_syncers(&config, &clients, None, &states);
+        let syncers = super::super::sync::build_syncers(&config, None, &states);
         let scheduler = JobScheduler::new().await.unwrap();
         schedule_cookie_refreshes(&scheduler, &clients).await;
         let producers = ProducerStatuses::default();

@@ -24,8 +24,8 @@ pub const HEADER: &str = "x-haruki-sekai-token";
 pub struct Claims {
     pub uid: String,
     pub credential: String,
-    /// Validated only when present (with the decoder's 60 s leeway): a token
-    /// without `exp` never expires.
+    /// Validated only when present (with `auth.simple_jwt.leeway_secs`,
+    /// default 60): a token without `exp` never expires.
     #[serde(default)]
     pub exp: Option<usize>,
 }
@@ -36,19 +36,31 @@ pub struct SimpleJwtAuthenticator {
     signing_key: String,
     db: DatabaseConnection,
     redis: crate::db::RedisSlot,
+    /// Clock-skew allowance of the `exp` check, in seconds.
+    leeway_secs: u64,
 }
 
 impl SimpleJwtAuthenticator {
+    /// An authenticator with the default `exp` leeway
+    /// ([`EXP_LEEWAY_SECS`]; see [`Self::with_leeway`]).
     pub fn new(signing_key: String, db: DatabaseConnection, redis: crate::db::RedisSlot) -> Self {
         Self {
             signing_key,
             db,
             redis,
+            leeway_secs: EXP_LEEWAY_SECS,
         }
     }
 
+    /// The clock-skew allowance of the `exp` check
+    /// (`auth.simple_jwt.leeway_secs`).
+    pub fn with_leeway(mut self, leeway: std::time::Duration) -> Self {
+        self.leeway_secs = leeway.as_secs();
+        self
+    }
+
     async fn authorize(&self, token: &str, server: &str) -> Result<AuthUser, AuthFailure> {
-        let claims = decode_claims(token, &self.signing_key)?;
+        let claims = decode_claims_with_leeway(token, &self.signing_key, self.leeway_secs)?;
         if claims.uid.is_empty() || claims.credential.is_empty() {
             return Err(auth_failure(
                 StatusCode::UNAUTHORIZED,
@@ -81,15 +93,26 @@ impl Authenticator for SimpleJwtAuthenticator {
     }
 }
 
-/// Leeway of the `exp` check, as the decoder's own default.
-pub const EXP_LEEWAY_SECS: u64 = 60;
+/// Default leeway of the `exp` check, as the decoder's own default
+/// (`auth.simple_jwt.leeway_secs`).
+pub const EXP_LEEWAY_SECS: u64 = crate::config::DEFAULT_AUTH_LEEWAY_SECS;
 
 /// HS256 with the signing key, decoded exactly as before; then `exp` is
 /// checked when the token has one (`"exp": null`, as a serializer of an
 /// empty `Option` writes it, counts as none). No other registered claim is
 /// required. (`aud` keeps the decoder's default: a token that carries one is
 /// refused, as it always was.)
+#[cfg(test)]
 pub(crate) fn decode_claims(token: &str, jwt_secret: &str) -> Result<Claims, AuthFailure> {
+    decode_claims_with_leeway(token, jwt_secret, EXP_LEEWAY_SECS)
+}
+
+/// [`decode_claims`] with `leeway_secs` of clock-skew allowance on `exp`.
+pub(crate) fn decode_claims_with_leeway(
+    token: &str,
+    jwt_secret: &str,
+    leeway_secs: u64,
+) -> Result<Claims, AuthFailure> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.required_spec_claims.clear();
     validation.validate_exp = false;
@@ -105,7 +128,7 @@ pub(crate) fn decode_claims(token: &str, jwt_secret: &str) -> Result<Claims, Aut
     })?;
     if let Some(exp) = claims.exp {
         let now = jsonwebtoken::get_current_timestamp();
-        if (exp as u64) < now.saturating_sub(EXP_LEEWAY_SECS) {
+        if (exp as u64) < now.saturating_sub(leeway_secs) {
             tracing::warn!("JWT of {} expired at {}", claims.uid, exp);
             return Err(auth_failure(
                 StatusCode::UNAUTHORIZED,
@@ -258,6 +281,9 @@ mod tests {
             decode_claims(&with_exp(now() - 30), "k").is_ok(),
             "within the leeway"
         );
+        // The leeway is the configured one (`auth.simple_jwt.leeway_secs`).
+        assert!(decode_claims_with_leeway(&with_exp(now() - 30), "k", 0).is_err());
+        assert!(decode_claims_with_leeway(&with_exp(now() - 90), "k", 120).is_ok());
         let expired = decode_claims(&with_exp(now() - 3600), "k").unwrap_err();
         assert_eq!(
             expired,

@@ -39,6 +39,29 @@ fn image_error_response(context: &str, e: AppError) -> Response {
     }
 }
 
+/// The path parameter format of a MySekai photo of `kind`, and the refusal
+/// of a path that does not match it; `None` for a kind that is not a photo
+/// (`Protocol::mysekai_photo` never returns one). Every kind is named, so a
+/// new photo kind cannot fall through to another family's format.
+fn mysekai_photo_format(kind: ImageKind) -> Option<(&'static Regex, &'static str)> {
+    static HEX64: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static DIGITS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    match kind {
+        ImageKind::CpMysekai => Some((
+            HEX64.get_or_init(|| Regex::new(r"^[a-f0-9]{64}$").unwrap()),
+            "Invalid path format for colorful palette servers (expected 64-char hex)",
+        )),
+        ImageKind::NuverseMysekai => Some((
+            DIGITS.get_or_init(|| Regex::new(r"^\d+$").unwrap()),
+            "Invalid path format for nuverse servers (expected numeric user_id and index)",
+        )),
+        ImageKind::CpProfileCardThumbnail
+        | ImageKind::CpMusicScore
+        | ImageKind::CpHousingThumbnail
+        | ImageKind::NuverseHousingThumbnail => None,
+    }
+}
+
 pub async fn get_mysekai_image(
     State(state): State<std::sync::Arc<AppState>>,
     Path((server, param1, param2)): Path<(String, String, String)>,
@@ -56,22 +79,14 @@ pub async fn get_mysekai_image(
     let Some(router) = state.routers.get(&region) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Server not initialized").into_response();
     };
-    static HEX64: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static DIGITS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let hex64 = HEX64.get_or_init(|| Regex::new(r"^[a-f0-9]{64}$").unwrap());
-    let digits = DIGITS.get_or_init(|| Regex::new(r"^\d+$").unwrap());
     // The photo's path parameters follow how the region's protocol reads
     // it: two content hashes on the CP API host, a Nuverse user id and index.
     let kind = protocol::for_region(region).mysekai_photo();
-    let (format, invalid_message) = match kind {
-        ImageKind::NuverseMysekai => (
-            digits,
-            "Invalid path format for nuverse servers (expected numeric user_id and index)",
-        ),
-        _ => (
-            hex64,
-            "Invalid path format for colorful palette servers (expected 64-char hex)",
-        ),
+    let Some((format, invalid_message)) = mysekai_photo_format(kind) else {
+        return image_error_response(
+            "Fetch image failed",
+            AppError::Internal(format!("{kind:?} is not a MySekai photo")),
+        );
     };
     if !format.is_match(&param1) || !format.is_match(&param2) {
         return (StatusCode::BAD_REQUEST, invalid_message).into_response();
@@ -283,15 +298,35 @@ mod tests {
         (Arc::new(state), server)
     }
 
+    // Every region's photo kind has a format, and only the photo kinds do:
+    // a kind is never checked against another family's format.
+    #[test]
+    fn every_mysekai_photo_kind_has_its_own_format() {
+        for region in ServerRegion::ALL {
+            let kind = protocol::for_region(region).mysekai_photo();
+            let (format, message) = mysekai_photo_format(kind).expect("a photo kind");
+            let hex = "a".repeat(64);
+            let (accepted, refused) = match kind {
+                ImageKind::NuverseMysekai => ("12345", hex.as_str()),
+                _ => (hex.as_str(), "12345"),
+            };
+            assert!(format.is_match(accepted), "{region:?}");
+            assert!(!format.is_match(refused), "{region:?}");
+            assert!(message.starts_with("Invalid path format"));
+        }
+        for kind in [
+            ImageKind::CpProfileCardThumbnail,
+            ImageKind::CpMusicScore,
+            ImageKind::CpHousingThumbnail,
+            ImageKind::NuverseHousingThumbnail,
+        ] {
+            assert!(mysekai_photo_format(kind).is_none(), "{kind:?}");
+        }
+    }
+
     #[tokio::test]
     async fn housing_thumbnails_work_for_all_five_regions() {
-        for region in [
-            ServerRegion::Jp,
-            ServerRegion::En,
-            ServerRegion::Cn,
-            ServerRegion::Tw,
-            ServerRegion::Kr,
-        ] {
+        for region in ServerRegion::ALL {
             let (state, server) = test_state(
                 Reply {
                     content_type: "image/png",

@@ -1,48 +1,14 @@
 //! Golden request transcripts per protocol family: every request a CP (JP)
 //! and a Nuverse (TW) client sends for a login, a decoded GET and POST, the
-//! images, and a version check, byte for byte (method, path and query, every
+//! images, a version check and (CP) a master split download, byte for byte (method, path and query, every
 //! header but `host` and the random `x-request-id` value, and the SHA-256 of
 //! the encrypted body). The transcripts were captured from the client before
 //! the family-specific code moved behind `protocol::Protocol`; any change to
 //! them is a change to what the game servers see.
 
-use sha2::{Digest, Sha256};
-
 use super::*;
 
 type Transcript = Arc<Mutex<Vec<String>>>;
-
-fn describe(
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-    headers: &axum::http::HeaderMap,
-    body: &[u8],
-) -> String {
-    let mut lines = vec![format!(
-        "{} {}",
-        method,
-        uri.path_and_query().map(|p| p.as_str()).unwrap_or("")
-    )];
-    let mut header_lines: Vec<String> = headers
-        .iter()
-        .filter(|(name, _)| name.as_str() != "host")
-        .map(|(name, value)| {
-            if name.as_str() == "x-request-id" {
-                format!("  {name}: *")
-            } else {
-                format!("  {name}: {}", value.to_str().unwrap())
-            }
-        })
-        .collect();
-    header_lines.sort();
-    lines.extend(header_lines);
-    lines.push(if body.is_empty() {
-        "  body: -".to_string()
-    } else {
-        format!("  body: {}", &hex::encode(Sha256::digest(body))[..16])
-    });
-    lines.join("\n")
-}
 
 /// A game server stand-in that records every request and answers by path:
 /// logins with `login`, the Nuverse login metadata, CP images and blobs,
@@ -63,7 +29,9 @@ async fn spawn_recorder(
                 async move {
                     let n = {
                         let mut transcript = transcript.lock();
-                        transcript.push(describe(&method, &uri, &headers, &body));
+                        transcript.push(crate::test_support::describe_request(
+                            &method, &uri, &headers, &body,
+                        ));
                         transcript.len()
                     };
                     let path = uri.path();
@@ -212,7 +180,19 @@ PUT /api/user/10/auth?refreshUpdatedResources=False
   x-request-id: *
   x-session-token: rotated-5
   x-test: yes
-  body: c514c3d2054f4479";
+  body: c514c3d2054f4479
+
+GET /api/split
+  accept-encoding: zstd,gzip,br
+  accept: */*
+  x-app-hash: hash
+  x-app-version: 6.0.2
+  x-asset-version: asset
+  x-data-version: data
+  x-request-id: *
+  x-session-token: login-token
+  x-test: yes
+  body: -";
 
 const NUVERSE_TRANSCRIPT: &str = r"POST /api/user/auth
   accept-encoding: zstd,gzip,br
@@ -289,7 +269,8 @@ POST /api/user/99/login
 
 // A CP client: PUT login on the account's own path, no login metadata, no
 // response restoration (even with a schema store), images from the API host
-// with the session.
+// with the session, and the master split on the checked session (the
+// version check's own token, unrestored).
 #[tokio::test]
 async fn cp_requests_match_the_golden_transcript() {
     let (url, transcript, task) = spawn_recorder(json!({
@@ -327,6 +308,18 @@ async fn cp_requests_match_the_golden_transcript() {
     let metadata = client.probe_login(&session).await.unwrap();
     assert_eq!(metadata.data_version, "login-data");
     assert_eq!(metadata.suite_master_split_path, ["split"]);
+    // The master split the producer downloads with the checked session
+    // (`LocalAccounts` -> `SessionSplits`, a raw GET).
+    let payloads = client.protocol().master_payloads(&metadata, "");
+    let [crate::client::protocol::MasterPayload::ApiPath(split)] = payloads.as_slice() else {
+        panic!("{payloads:?}");
+    };
+    let dest = root.join("split.bin");
+    use crate::updater::master_source::PayloadSource;
+    crate::updater::master_source::SessionSplits::new(&client, session.clone())
+        .fetch_split(split, &dest)
+        .await
+        .unwrap();
 
     assert_eq!(transcript.lock().join("\n\n"), CP_TRANSCRIPT);
     task.abort();

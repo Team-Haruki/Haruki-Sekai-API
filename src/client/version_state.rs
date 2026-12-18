@@ -288,6 +288,13 @@ impl VersionState {
         self.gate.set(gate).is_ok()
     }
 
+    /// Whether a client is attached (its login gate): the region is served
+    /// on this node, and a failed apply after a write is that client's
+    /// error.
+    pub fn has_client(&self) -> bool {
+        self.gate.get().is_some()
+    }
+
     /// Move the identity headers out of a region's configured `headers` into
     /// this state (unset ones only), so the identity is held in one place.
     /// A configured value is sent until the version file is first applied,

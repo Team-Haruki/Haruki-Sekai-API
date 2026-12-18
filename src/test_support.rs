@@ -296,3 +296,39 @@ impl SpanCapture {
         self.0.lock().clone()
     }
 }
+
+/// One recorded request as the golden transcripts pin it: method, path and
+/// query, every header but `host` (sorted; the random `x-request-id` as
+/// `*`), and the first 16 hex digits of the body's SHA-256 (`-` when empty).
+pub(crate) fn describe_request(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut lines = vec![format!(
+        "{} {}",
+        method,
+        uri.path_and_query().map(|p| p.as_str()).unwrap_or("")
+    )];
+    let mut header_lines: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| name.as_str() != "host")
+        .map(|(name, value)| {
+            if name.as_str() == "x-request-id" {
+                format!("  {name}: *")
+            } else {
+                format!("  {name}: {}", value.to_str().unwrap())
+            }
+        })
+        .collect();
+    header_lines.sort();
+    lines.extend(header_lines);
+    lines.push(if body.is_empty() {
+        "  body: -".to_string()
+    } else {
+        format!("  body: {}", &hex::encode(Sha256::digest(body))[..16])
+    });
+    lines.join("\n")
+}

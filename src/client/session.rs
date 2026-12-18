@@ -164,8 +164,10 @@ impl AccountSession {
     /// logs a Provider account in under it), a version-check login, a
     /// Provider credential swap. Code that needs both locks takes the login
     /// lock first and the api lock from it ([`LoginGuard::lock_api`]); never
-    /// take the login lock while holding an [`ApiGuard`].
-    pub async fn lock_api(&self) -> ApiGuard<'_> {
+    /// take the login lock while holding an [`ApiGuard`]. Client-internal
+    /// (as is [`Self::lock_login`]): outside the client, a call goes through
+    /// its entry points, which take the locks in that order.
+    pub(super) async fn lock_api(&self) -> ApiGuard<'_> {
         ApiGuard {
             session: self,
             _guard: self.api_lock.lock().await,
@@ -186,7 +188,7 @@ impl AccountSession {
     /// is a dedicated lock (not `api_lock`) because `tokio::sync::Mutex` is not
     /// reentrant and the call being recovered re-acquires `api_lock`. Take the
     /// api lock under it with [`LoginGuard::lock_api`].
-    pub async fn lock_login(&self) -> LoginGuard<'_> {
+    pub(super) async fn lock_login(&self) -> LoginGuard<'_> {
         LoginGuard {
             session: self,
             _guard: self.login_lock.lock().await,
@@ -253,7 +255,7 @@ pub struct LoginGuard<'a> {
 impl LoginGuard<'_> {
     /// Take the api lock of the same account under this login lock: the
     /// one lock order (`login_lock`, then `api_lock`) wherever both are held.
-    pub async fn lock_api(&self) -> ApiGuard<'_> {
+    pub(super) async fn lock_api(&self) -> ApiGuard<'_> {
         self.session.lock_api().await
     }
 

@@ -89,6 +89,9 @@ src/
                              grants, Redis cache, exp only when present
     hydra.rs               – HydraAuthenticator: Authorization: Bearer JWT access tokens (iss,
                              exp, nbf, aud, required scopes, per-region scope)
+    introspection.rs       – Introspector: opaque tokens asked about at the issuer's RFC 7662
+                             endpoint (`auth.hydra.introspection`, off by default), answers
+                             cached under the token's SHA-256
     jwks.rs                – JwksStore: the issuer's signing keys (timeout, scheduled and
                              unknown-kid refresh, rate limit, single flight, disk cache)
     test_keys.rs           – Test-only RSA / EC keys generated in-process, their JWKS
@@ -343,8 +346,12 @@ src/testdata/config/       – Production-shaped configs (primary, standby, regi
 src/testdata/wire/         – Exact wire bytes of every /internal DTO and notice, and the AppError
                              kind table (kind, message, HTTP status, failover class)
 tests/ingest_memory.rs     – Peak-heap integration test of a registry ingest (PostgreSQL-gated)
-tests/module_boundaries.rs – Fails when src/registry or src/ingest imports crate::api or
-                             crate::client
+tests/module_boundaries.rs – Workspace boundaries on the parsed sources (syn: use trees,
+                             paths, macro tokens, `super`/`self` resolved) and manifests:
+                             src/registry and src/ingest name no crate::api / crate::client
+                             item and of the updater only the syncer; the syncer's files use
+                             only the client's version identity; no `is_cp_server`; crates/
+                             depend on no workspace crate but sekai-core
 tests/startup_auth.rs      – Runs the API binary per auth setup: an unusable scheme stops it
                              before any login; open mode, legacy simple JWT and Hydra (local
                              fake issuer) answer as configured
@@ -369,7 +376,11 @@ shares. Rules:
   and `sekai-internal`; those never depend on the app or on each other except through
   `sekai-core`. Keep them free of the game client, the HTTP routes and the database layer
 - `src/registry/` and `src/ingest/` take shared types from `sekai-core`, never from
-  `crate::api` or `crate::client` (`tests/module_boundaries.rs` enforces it). Use
+  `crate::api` or `crate::client` (`tests/module_boundaries.rs` enforces it). The registry's one
+  indirect edge to the client is pinned there: it uses `updater::sync` (`MasterSyncer`,
+  `build_syncers`, `BUNDLE_VERSION_ENTRY`), whose files use only the region's version identity
+  (`VersionState`, `VersionEvent`, `VersionError`). A syncer takes no client: whether the region
+  is served here is `VersionState::has_client`. Use
   `ServerRegion::ALL` wherever something must cover every region (registry GC, state import):
   a hand-written list that misses a region lets GC delete that region's blobs
 - Moved items stay reachable at their old paths through `pub use` (external users build
@@ -467,10 +478,17 @@ master splits, `/internal/game-stream`; mode `Raw`). Rules:
   refresh); 503 is `UnderMaintenance` whatever the type; a status the game never sends (a
   proxy's 502/504/429) is `InvalidHttpStatus`, a target fault, so routers fail over (the
   standby also covers primary IP bans); anything else is `Unknown` with the body. Never
-  classify a game response anywhere else
-- A mode decides only what it reads: `Decoded` reads the body whole before classifying;
-  `Raw` returns an answer unread and reads a rejection's body only for the message, within
-  the header bound
+  classify a game response anywhere else. The one exception is a Provider login (a login by
+  credential), which checks its status first: 200 is the login, 426/503 keep their meaning,
+  any other status is `InvalidHttpStatus` (`credential_login_status`, docs/failover.md,
+  "Provider logins")
+- The status decides the class before the body is read, on both paths: a body that cannot be
+  read is a `NetworkError` only for an answer; a rejection keeps its class, and its body is
+  read for the message only, within `REJECTION_BODY_WAIT` (10 s; a raw GET's header bound when
+  shorter), else empty
+- A mode decides only what it reads: `Decoded` reads an answer's body whole and a
+  rejection's within the bound above (drained, so the connection stays reusable); `Raw` returns
+  an answer unread and reads only a `FailWithBody` rejection's body
 - Recoveries are the same on both paths: the `Sent` single-flight check, futility (one
   relogin per request and error kind), and the gate-aware 426 branch (a relogin refused with
   426 waits `UPGRADE_RETRY_WAIT` (10 s) and logs in once more, unless the login gate is
@@ -735,7 +753,14 @@ See `docs/failover.md` for the three roles and their config. Rules:
   or `scope`. Never accept an OIDC ID token as an access token, whatever `audience` / `issuer`
   say: a non-empty `client_id` is required, `nonce` / `at_hash` / `c_hash` refuse, a header
   `typ` other than `JWT` / `at+jwt` refuses (the refusal quotes at most 32 chars of the
-  unverified `typ`); `allowed_client_ids` (when set) is enforced (403). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
+  unverified `typ`); `allowed_client_ids` (when set) is enforced (403). Opaque tokens only with
+  `introspection.enabled` (a token whose header is not a JWT's): the answer must be `active`, an
+  `access_token` (Hydra introspects refresh tokens as active), then the JWT's time/iss/aud rules
+  and `check_access`; an endpoint failure is 503, never cached; a JWT is never introspected.
+  Introspection is reachable by any caller: keep it bounded (`max_concurrent` calls, single
+  flight per token, `token_prefix` refusing unasked, inactive answers cached apart so they never
+  evict active ones; no clear-all), and its client uses no proxy and follows no redirect.
+  `leeway_secs` is per scheme (default 60, at most 3600). JWKS: never drop working keys on a failed or empty fetch; unknown `kid` refetches
   at most once per `jwks_min_refresh_secs` (single flight), a window only those fetches use (the
   startup and scheduled fetches never consume it, or a rotated key is refused until it reopens;
   a token whose waited-for fetch failed does not fetch again, or the refusal takes two fetch

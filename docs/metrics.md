@@ -212,7 +212,7 @@ behind the game: add a bundle set for the new version (`docs/nuverse-schema-guid
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `haruki_sekai_auth_requests_total` | counter | `method`, `result`, `reason` | Verdicts on authenticated routes (`/api`, authenticated `/image`) while a scheme is enforced; open mode counts nothing. `method`: `simple_jwt` (`x-haruki-sekai-token`), `hydra` (`Authorization: Bearer`), `none` (no header of an enabled scheme). `result`: `accepted` (`reason` `ok`) or `rejected`. `reason` of a rejection: `missing_token`, `invalid_header`, `unsupported_scheme`, `invalid_token` (signature, algorithm, key id, issuer, audience, token type, ...), `expired`, `invalid_payload`, `unknown_user`, `invalid_credential`, `server_not_granted` (no grant for the region), `client_not_allowed`, `insufficient_scope`, `keys_unavailable` (Hydra has no signing keys: 503), `database_error` (500); a refusal without a fixed reason falls back to `unauthorized`, `forbidden`, `server_error` or `other` |
+| `haruki_sekai_auth_requests_total` | counter | `method`, `result`, `reason` | Verdicts on authenticated routes (`/api`, authenticated `/image`) while a scheme is enforced; open mode counts nothing. `method`: `simple_jwt` (`x-haruki-sekai-token`), `hydra` (`Authorization: Bearer`), `none` (no header of an enabled scheme). `result`: `accepted` (`reason` `ok`) or `rejected`. `reason` of a rejection: `missing_token`, `invalid_header`, `unsupported_scheme`, `invalid_token` (signature, algorithm, key id, issuer, audience, token type, ...), `expired`, `invalid_payload`, `unknown_user`, `invalid_credential`, `server_not_granted` (no grant for the region), `client_not_allowed`, `insufficient_scope`, `keys_unavailable` (Hydra has no signing keys: 503), `inactive_token` (an opaque token the introspection endpoint calls inactive: revoked, expired or unknown), `introspection_unavailable` (the introspection endpoint failed or every call slot stayed busy: 503), `database_error` (500); a refusal without a fixed reason falls back to `unauthorized`, `forbidden`, `server_error` or `other` |
 
 ### Egress relay (`egress_relay`)
 
@@ -239,7 +239,7 @@ behind the game: add a bundle set for the new version (`docs/nuverse-schema-guid
 - `haruki_sekai_router_breaker_state == 1`
 - `increase(haruki_sekai_master_sync_failures_total[1h]) > 0`, or
   `time() - haruki_sekai_master_sync_last_success_timestamp_seconds` far above the poll cron
-- `rate(haruki_sekai_auth_requests_total{reason=~"keys_unavailable|database_error"}[5m]) > 0`
+- `rate(haruki_sekai_auth_requests_total{reason=~"keys_unavailable|introspection_unavailable|database_error"}[5m]) > 0`
 - `increase(haruki_sekai_relay_tunnels_total{result=~"unreachable|timeout|over_capacity"}[15m]) > 0`
 - `increase(haruki_sekai_internal_standby_refusals_total[15m]) > 0` (a peer forwards to a
   standby)

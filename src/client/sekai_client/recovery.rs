@@ -34,6 +34,12 @@ const RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// app version update before it re-reads the version file and logs in once
 /// more.
 pub(super) const UPGRADE_RETRY_WAIT: Duration = Duration::from_secs(10);
+/// How long the body of a rejection (a status classified without being an
+/// answer) is read, on both paths: only for the error message, so an error
+/// page that stalls must not hold the caller for a request's total bound
+/// (a raw GET's is sized for a master split). A body that does not arrive
+/// in time is reported empty.
+pub(super) const REJECTION_BODY_WAIT: Duration = Duration::from_secs(10);
 
 /// What a game answer's status and content type (lowercase) say, before its
 /// body is looked at.
@@ -121,9 +127,10 @@ pub(super) trait ResponseMode: Sync {
     fn gave_up(&self, attempts: u32) -> AppError;
 }
 
-/// Decoded calls (`get_game_api`, `post_game_api_body`): the body is read
-/// whole before the status is classified and decoded into JSON with the
-/// game's status.
+/// Decoded calls (`get_game_api`, `post_game_api_body`): an answer's body
+/// is read whole and decoded into JSON with the game's status; a
+/// rejection's body is read only for its message, as on the raw path
+/// ([`SekaiClient::read_game_response`]).
 pub(super) struct Decoded;
 
 impl ResponseMode for Decoded {
@@ -166,30 +173,23 @@ impl ResponseMode for Raw {
 
     fn read<'a>(
         &'a self,
-        _client: &'a SekaiClient,
+        client: &'a SekaiClient,
         resp: Response,
     ) -> impl Future<Output = Result<Attempt<Self::Output>, AppError>> + Send + 'a {
-        let body_wait = self.0.headers;
+        // The request's total timeout is a hard cap sized for a master
+        // split; the rejection's body gets the shorter of the header bound
+        // and the rejection bound.
+        let body_wait = self.0.headers.min(client.rejection_body_wait);
         async move {
             let status = resp.status().as_u16();
             match classify_status(status, &content_type(&resp)) {
                 StatusClass::Answer => Ok(Attempt::Done(resp)),
                 StatusClass::Recover(error) => Ok(Attempt::Recover(error)),
                 StatusClass::Fail(error) => Err(error),
-                StatusClass::FailWithBody => {
-                    // The request's total timeout is a hard cap sized for a
-                    // master split; an error page that stalls must not hold
-                    // the caller that long.
-                    let body = tokio::time::timeout(body_wait, resp.bytes())
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default();
-                    Err(AppError::Unknown {
-                        status,
-                        body: String::from_utf8_lossy(&body).to_string(),
-                    })
-                }
+                StatusClass::FailWithBody => Err(AppError::Unknown {
+                    status,
+                    body: rejection_body(resp, body_wait).await,
+                }),
             }
         }
     }
@@ -272,6 +272,18 @@ impl<'a, M: ResponseMode> RecoveryDriver<'a, M> {
     }
 }
 
+/// The body of a rejection, for its error message only: read within `wait`,
+/// empty when it fails or does not arrive in time. The class of the
+/// rejection is its status's ([`classify_status`]), never the read's.
+async fn rejection_body(resp: Response, wait: Duration) -> String {
+    let body = tokio::time::timeout(wait, resp.bytes())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 /// The error a recovery (or the login before a session's first use) whose
 /// login failed with `error` reports. Maintenance
 /// stays maintenance: it is the game's state, not this node's, so a router
@@ -286,9 +298,16 @@ pub(super) fn relogin_failure(error: AppError, fallback: AppError) -> AppError {
 }
 
 impl SekaiClient {
-    /// Read a game answer whole, classify it and decode an answer's body
-    /// with `decode`. The decoded half of every response read (game calls,
-    /// logins, the login metadata).
+    /// Classify a game answer and read it: an answer's body whole, decoded
+    /// with `decode`; a rejection's only for its message (within
+    /// [`REJECTION_BODY_WAIT`]). The decoded half of every response read
+    /// (game calls, logins, the login metadata).
+    ///
+    /// The status decides the class before the body is looked at, as on the
+    /// raw path: a body that cannot be read is a `NetworkError` only for an
+    /// answer (there is nothing to decode); a rejection keeps its class
+    /// (a 503 stays maintenance, a 403 is recovered, a 500 is `Unknown`
+    /// with an empty body).
     pub(super) async fn read_game_response<R>(
         &self,
         resp: Response,
@@ -296,13 +315,30 @@ impl SekaiClient {
     ) -> Result<Attempt<(R, u16)>, AppError> {
         let status = resp.status().as_u16();
         let content_type = content_type(&resp);
+        // A rejection's body is read (and so drained: its connection stays
+        // reusable) within the bound; only `FailWithBody` keeps its text.
+        let wait = self.rejection_body_wait;
+        match classify_status(status, &content_type) {
+            StatusClass::Answer => {}
+            StatusClass::Recover(error) => {
+                rejection_body(resp, wait).await;
+                return Ok(Attempt::Recover(error));
+            }
+            StatusClass::Fail(error) => {
+                rejection_body(resp, wait).await;
+                return Err(error);
+            }
+            StatusClass::FailWithBody => {
+                let body = rejection_body(resp, wait).await;
+                return Err(AppError::Unknown { status, body });
+            }
+        }
         let content_encoding = resp
             .headers()
             .get("content-encoding")
             .and_then(|h| h.to_str().ok())
             .unwrap_or("")
             .to_string();
-
         let body = resp
             .bytes()
             .await
@@ -313,16 +349,7 @@ impl SekaiClient {
                     status, content_type, content_encoding, is_timeout, e
                 ))
             })?;
-
-        match classify_status(status, &content_type) {
-            StatusClass::Answer => Ok(Attempt::Done((decode(&body)?, status))),
-            StatusClass::Recover(error) => Ok(Attempt::Recover(error)),
-            StatusClass::Fail(error) => Err(error),
-            StatusClass::FailWithBody => Err(AppError::Unknown {
-                status,
-                body: String::from_utf8_lossy(&body).to_string(),
-            }),
-        }
+        Ok(Attempt::Done((decode(&body)?, status)))
     }
 
     /// Recover from a rejection of a call sent with `sent`. Returns whether
