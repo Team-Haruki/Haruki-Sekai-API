@@ -7,7 +7,12 @@ use super::account::{AccountType, SekaiAccount};
 use super::account_provider::ProviderAccount;
 
 enum SessionAccount {
-    Local(Mutex<AccountType>),
+    /// A file account (local or pushed): the account as it is now (a
+    /// Nuverse login may move its user id) and as it was loaded.
+    Local {
+        account: Mutex<AccountType>,
+        loaded: AccountType,
+    },
     Provider(ProviderAccount),
 }
 
@@ -17,6 +22,9 @@ pub struct AccountSession {
     pub session_token: Arc<Mutex<Option<String>>>,
     api_lock: Arc<tokio::sync::Mutex<()>>,
     login_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Taken by a CP image fetch before it queues for `api_lock`, so at most
+    /// one image is ever in front of a game call on this account.
+    image_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set when the session must log in before its next call: it never logged
     /// in, or its token was minted on an egress route the region has left.
     needs_login: Arc<AtomicBool>,
@@ -27,7 +35,10 @@ pub struct AccountSession {
 
 impl AccountSession {
     pub fn new(account: AccountType) -> Self {
-        Self::from_account(SessionAccount::Local(Mutex::new(account)))
+        Self::from_account(SessionAccount::Local {
+            loaded: account.clone(),
+            account: Mutex::new(account),
+        })
     }
 
     pub(super) fn from_provider(key: String) -> Self {
@@ -45,6 +56,7 @@ impl AccountSession {
             session_token: Arc::new(Mutex::new(None)),
             api_lock: Arc::new(tokio::sync::Mutex::new(())),
             login_lock: Arc::new(tokio::sync::Mutex::new(())),
+            image_lock: Arc::new(tokio::sync::Mutex::new(())),
             needs_login: Arc::new(AtomicBool::new(false)),
             login_epoch: Arc::new(AtomicU64::new(0)),
         }
@@ -80,7 +92,7 @@ impl AccountSession {
 
     pub fn user_id(&self) -> String {
         match self.account.as_ref() {
-            SessionAccount::Local(account) => account.lock().user_id().to_string(),
+            SessionAccount::Local { account, .. } => account.lock().user_id().to_string(),
             SessionAccount::Provider(account) => account
                 .state
                 .lock()
@@ -91,15 +103,25 @@ impl AccountSession {
     }
 
     pub fn set_user_id(&self, user_id: String) {
-        if let SessionAccount::Local(account) = self.account.as_ref() {
+        if let SessionAccount::Local { account, .. } = self.account.as_ref() {
             account.lock().set_user_id(user_id);
+        }
+    }
+
+    /// Whether this is a file account session loaded from exactly `account`
+    /// (whatever its logins changed since): a reload keeps such a session,
+    /// with its token, instead of replacing it.
+    pub(super) fn loaded_from(&self, account: &AccountType) -> bool {
+        match self.account.as_ref() {
+            SessionAccount::Local { loaded, .. } => loaded == account,
+            SessionAccount::Provider(_) => false,
         }
     }
 
     pub(super) fn provider(&self) -> Option<&ProviderAccount> {
         match self.account.as_ref() {
             SessionAccount::Provider(account) => Some(account),
-            SessionAccount::Local(_) => None,
+            SessionAccount::Local { .. } => None,
         }
     }
 
@@ -108,14 +130,22 @@ impl AccountSession {
             .is_none_or(|account| account.state.lock().usable(now))
     }
 
-    pub async fn lock_api(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.api_lock.lock().await
+    /// Take the account's api lock alone: a game call (`send_api`, which
+    /// logs a Provider account in under it), a version-check login, a
+    /// Provider credential swap. Code that needs both locks takes the login
+    /// lock first and the api lock from it ([`LoginGuard::lock_api`]); never
+    /// take the login lock while holding an [`ApiGuard`].
+    pub async fn lock_api(&self) -> ApiGuard<'_> {
+        ApiGuard {
+            session: self,
+            _guard: self.api_lock.lock().await,
+        }
     }
 
     /// Non-blocking hint for session selection: true if this account's api_lock is
     /// currently free (no in-flight call). The guard is dropped immediately, so this
     /// only biases routing toward idle accounts; the real lock is taken in
-    /// call_api_with_timeout.
+    /// `send_api`.
     #[must_use]
     pub fn try_reserve(&self) -> bool {
         self.api_lock.try_lock().is_ok()
@@ -124,9 +154,21 @@ impl AccountSession {
     /// Serializes re-login for a single account so concurrent in-flight requests
     /// that all observe an expired token do not each issue their own login. This
     /// is a dedicated lock (not `api_lock`) because `tokio::sync::Mutex` is not
-    /// reentrant and `call_api_with_timeout` re-acquires `api_lock`.
-    pub async fn lock_login(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.login_lock.lock().await
+    /// reentrant and the call being recovered re-acquires `api_lock`. Take the
+    /// api lock under it with [`LoginGuard::lock_api`].
+    pub async fn lock_login(&self) -> LoginGuard<'_> {
+        LoginGuard {
+            session: self,
+            _guard: self.login_lock.lock().await,
+        }
+    }
+
+    /// The account's image slot: a CP image fetch holds it while it waits
+    /// for and holds the api lock. Images queue here, outside the api lock's
+    /// queue, so any number of them (the public image routes take no auth)
+    /// put at most one image in front of a game call on the account.
+    pub(super) async fn lock_image(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.image_lock.lock().await
     }
 
     pub fn get_session_token(&self) -> Option<String> {
@@ -139,7 +181,7 @@ impl AccountSession {
 
     pub fn dump_account(&self) -> Result<Vec<u8>, crate::error::AppError> {
         match self.account.as_ref() {
-            SessionAccount::Local(account) => account.lock().dump(),
+            SessionAccount::Local { account, .. } => account.lock().dump(),
             SessionAccount::Provider(account) => account
                 .state
                 .lock()
@@ -151,9 +193,49 @@ impl AccountSession {
     }
 }
 
+/// Proof that the api lock of [`Self::session`] is held: every login, the
+/// login metadata read and anything else that spends or rotates the
+/// account's one-time session token takes one, and reads the session from it
+/// (so a guard of another account cannot be passed). It is made only by
+/// [`AccountSession::lock_api`] (the api lock alone) and
+/// [`LoginGuard::lock_api`] (under the login lock), so wherever both locks
+/// are held the login lock was taken first, and the api guard, borrowing the
+/// login guard, is released first.
+pub struct ApiGuard<'a> {
+    session: &'a AccountSession,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> ApiGuard<'a> {
+    /// The account whose api lock this is.
+    pub fn session(&self) -> &'a AccountSession {
+        self.session
+    }
+}
+
+/// The account's login lock (see [`AccountSession::lock_login`]). The api
+/// lock is taken under it with [`Self::lock_api`].
+pub struct LoginGuard<'a> {
+    session: &'a AccountSession,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl LoginGuard<'_> {
+    /// Take the api lock of the same account under this login lock: the
+    /// one lock order (`login_lock`, then `api_lock`) wherever both are held.
+    pub async fn lock_api(&self) -> ApiGuard<'_> {
+        self.session.lock_api().await
+    }
+
+    /// The account whose login lock this is.
+    pub fn session(&self) -> &AccountSession {
+        self.session
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::account::{AccountType, SekaiAccountNuverse};
+    use super::super::account::{AccountType, SekaiAccount, SekaiAccountNuverse};
     use super::AccountSession;
 
     fn dummy_session() -> AccountSession {
@@ -189,11 +271,21 @@ mod tests {
         session.set_session_token(None);
         assert_eq!(session.get_session_token(), None);
 
-        let api_guard = session.lock_api().await;
         let login_guard = session.lock_login().await;
+        assert!(
+            session.try_reserve(),
+            "the login lock leaves the api lock free"
+        );
+        let api_guard = login_guard.lock_api().await;
         assert!(!session.try_reserve());
-        drop(login_guard);
+        assert_eq!(api_guard.session().key(), session.key());
+        assert_eq!(login_guard.session().key(), session.key());
         drop(api_guard);
+        assert!(
+            session.try_reserve(),
+            "dropping the api guard frees the api lock"
+        );
+        drop(login_guard);
 
         assert_eq!(session.key(), session.clone().key());
         assert_ne!(session.key(), dummy_session().key());
@@ -210,5 +302,25 @@ mod tests {
         let dumped = session.dump_account().unwrap();
         let restored: serde_json::Value = rmp_serde::from_slice(&dumped).unwrap();
         assert_eq!(restored["userID"], 42);
+    }
+
+    // A reload recognises a session by the account it was loaded from, not
+    // by what its logins changed since (a Nuverse login may move the user
+    // id), and never matches a Provider session.
+    #[test]
+    fn sessions_are_matched_by_their_loaded_account() {
+        let loaded = AccountType::Nuverse(SekaiAccountNuverse {
+            user_id: "1".to_string(),
+            device_id: String::new(),
+            access_token: String::new(),
+        });
+        let session = dummy_session();
+        assert!(session.loaded_from(&loaded));
+        session.set_user_id("42".to_string());
+        assert!(session.loaded_from(&loaded));
+        let mut other = loaded.clone();
+        other.set_user_id("42".to_string());
+        assert!(!session.loaded_from(&other));
+        assert!(!AccountSession::from_provider("key".to_string()).loaded_from(&loaded));
     }
 }

@@ -112,7 +112,7 @@ pub async fn push_to_peers(
     peers: &[AccountSyncPeer],
     http: &reqwest::Client,
 ) -> bool {
-    let tag = client.region.as_str().to_uppercase();
+    let tag = client.region().as_str().to_uppercase();
     let (accounts, clear) = match client.export_accounts() {
         Ok((accounts, _)) if !accounts.is_empty() => (accounts, false),
         // The directory is there and holds no account file at all: the
@@ -130,7 +130,7 @@ pub async fn push_to_peers(
         }
     };
     let request = AccountPushRequest {
-        server: client.region.as_str().to_string(),
+        server: client.region().as_str().to_string(),
         accounts,
         clear,
     };

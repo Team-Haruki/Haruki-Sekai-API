@@ -29,6 +29,7 @@ pub mod names {
     pub const LOGIN_SUCCESS: &str = "haruki_sekai_login_success_total";
     pub const LOGIN_FAILURES: &str = "haruki_sekai_login_failures_total";
     pub const LOGIN_GATE_REJECTIONS: &str = "haruki_sekai_login_gate_rejections_total";
+    pub const LOGIN_THROTTLED: &str = "haruki_sekai_login_throttled_total";
     pub const VERSION_PROBE_LOGINS: &str = "haruki_sekai_version_probe_logins_total";
     pub const RELOGINS: &str = "haruki_sekai_relogins_total";
     pub const FUTILE_RECOVERIES: &str = "haruki_sekai_futile_recoveries_total";
@@ -44,6 +45,7 @@ pub mod names {
     pub const API_LOCK_WAITERS: &str = "haruki_sekai_api_lock_waiters";
     pub const GAME_API_REQUESTS: &str = "haruki_sekai_game_api_requests_total";
     pub const GAME_API_DURATION: &str = "haruki_sekai_game_api_duration_seconds";
+    pub const GAME_HTTP_REQUESTS: &str = "haruki_sekai_game_http_requests_total";
 
     pub const ROUTER_REQUESTS: &str = "haruki_sekai_router_requests_total";
     pub const ROUTER_FALLBACKS: &str = "haruki_sekai_router_fallbacks_total";
@@ -182,9 +184,17 @@ pub fn login_gate_rejection(region: ServerRegion) {
     counter!(names::LOGIN_GATE_REJECTIONS, "region" => region.as_str()).increment(1);
 }
 
+/// A login the region's login budget refused (nothing was sent). `kind`:
+/// `relogin` (a recovery or a login before first use; the only kind today,
+/// version checks are not rationed).
+pub fn login_throttled(region: ServerRegion, kind: &'static str) {
+    counter!(names::LOGIN_THROTTLED, "region" => region.as_str(), "kind" => kind).increment(1);
+}
+
 /// A version-check login (producer, `/internal/login-probe`), which never
 /// feeds the egress verdicts. `result`: `ok`, `failed`, `gated` (the login
-/// gate was closed, so no login was attempted).
+/// gate was closed, so no login was attempted). The login budget never
+/// refuses one.
 pub fn version_probe_login(region: ServerRegion, result: &'static str) {
     counter!(names::VERSION_PROBE_LOGINS, "region" => region.as_str(), "result" => result)
         .increment(1);
@@ -322,6 +332,37 @@ pub fn game_api_call<T>(
         .record(started.elapsed().as_secs_f64());
 }
 
+/// The `result` label of a game HTTP exchange that got a response.
+pub fn http_status_class(status: u16) -> &'static str {
+    match status {
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
+/// One HTTP exchange with the game API host (`client::transport`), every
+/// attempt and probe included: what the game server sees from this node per
+/// egress route. `exchange`: `api`, `image`, `login`, `metadata`; `result`: a
+/// status class (`http_status_class`), `network_error` or `header_timeout`.
+pub fn game_http_request(
+    region: ServerRegion,
+    route: &str,
+    exchange: &'static str,
+    result: &'static str,
+) {
+    counter!(
+        names::GAME_HTTP_REQUESTS,
+        "region" => region.as_str(),
+        "route" => route.to_string(),
+        "exchange" => exchange,
+        "result" => result
+    )
+    .increment(1);
+}
+
 // ---- region router -------------------------------------------------------
 
 /// Breaker states as gauge values.
@@ -329,7 +370,9 @@ pub const BREAKER_CLOSED: f64 = 0.0;
 pub const BREAKER_OPEN: f64 = 1.0;
 pub const BREAKER_HALF_OPEN: f64 = 2.0;
 
-/// `kind`: `api` or `image`; `outcome`: `ok`, `target_fault`, `game_error`.
+/// `kind`: `api` or `image`; `outcome`: `ok`, `target_fault`, `game_error`,
+/// `identity_gate` (a target fault the target's login gate verdict says the
+/// next target shares: not handed on).
 pub fn router_request(
     region: ServerRegion,
     target: &str,
@@ -784,6 +827,18 @@ mod tests {
         assert_eq!(endpoint_kind("/api/suitemasterfile/1/2"), "master");
         assert_eq!(endpoint_kind("/user/77/login"), "login_metadata");
         assert_eq!(endpoint_kind("/anything/else"), "other");
+
+        for (status, class) in [
+            (200, "2xx"),
+            (302, "3xx"),
+            (403, "4xx"),
+            (426, "4xx"),
+            (503, "5xx"),
+            (100, "other"),
+            (999, "other"),
+        ] {
+            assert_eq!(http_status_class(status), class, "{status}");
+        }
 
         assert_eq!(
             login_failure_reason(&AppError::InvalidHttpStatus(403)),

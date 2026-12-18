@@ -38,8 +38,40 @@ impl ServerRegion {
         }
     }
 
+    /// The protocol family the region's game server speaks. The family is
+    /// a fact of the region, never configured.
+    pub const fn family(&self) -> ProtocolFamily {
+        match self {
+            ServerRegion::Jp | ServerRegion::En => ProtocolFamily::Cp,
+            ServerRegion::Tw | ServerRegion::Kr | ServerRegion::Cn => ProtocolFamily::Nuverse,
+        }
+    }
+
+    /// Whether the region speaks the CP protocol. Kept for library users;
+    /// the service puts what differs between the families behind the app's
+    /// `client::protocol::Protocol` and never branches on this.
     pub fn is_cp_server(&self) -> bool {
-        matches!(self, ServerRegion::Jp | ServerRegion::En)
+        self.family() == ProtocolFamily::Cp
+    }
+}
+
+/// The publisher protocol a game server speaks: login, version discovery,
+/// master data transport, response shape and image access differ between
+/// the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProtocolFamily {
+    /// Colorful Palette (JP, EN).
+    Cp,
+    /// Nuverse (TW, KR, CN).
+    Nuverse,
+}
+
+impl ProtocolFamily {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProtocolFamily::Cp => "cp",
+            ProtocolFamily::Nuverse => "nuverse",
+        }
     }
 }
 
@@ -77,7 +109,15 @@ mod tests {
             assert_eq!(parsed, expected);
             assert_eq!(parsed.as_str(), input.to_ascii_lowercase());
             assert_eq!(parsed.is_cp_server(), is_cp);
+            let family = if is_cp {
+                ProtocolFamily::Cp
+            } else {
+                ProtocolFamily::Nuverse
+            };
+            assert_eq!(parsed.family(), family);
         }
+        assert_eq!(ProtocolFamily::Cp.as_str(), "cp");
+        assert_eq!(ProtocolFamily::Nuverse.as_str(), "nuverse");
         assert_eq!(
             "unknown".parse::<ServerRegion>().unwrap_err(),
             "Unknown server region: unknown"

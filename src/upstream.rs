@@ -11,6 +11,13 @@
 //! Remote targets are driven through the peer node's `POST /internal/sekai-api`
 //! endpoint (see `api::internal`), which executes the call on that node's local
 //! client only — never through its own router — so forwarding cannot loop.
+//!
+//! A peer whose login gate is closed says why (`sekai_internal::GATE_HEADER`).
+//! `identity` (its egress failover saw the game refuse the same account
+//! through other IPs too) is not a target fault: the next target logs in the
+//! same accounts with the same identity, fails the same way, and its logins
+//! displace the peer's sessions. Any other answer fails over as before, so a
+//! standby still covers a peer whose own IP is refused, or that is down.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -21,10 +28,12 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tracing::{info, warn};
 
+use crate::client::egress::gate_verdict_applies;
 use crate::client::SekaiClient;
 use crate::config::{ServerRegion, UpstreamConfig};
 use crate::error::AppError;
 use crate::telemetry;
+use sekai_internal::GateReason;
 
 /// Consecutive target-fault failures before a target's breaker opens.
 const BREAKER_FAILURE_THRESHOLD: u32 = 3;
@@ -94,6 +103,36 @@ fn is_target_fault(e: &AppError) -> bool {
     }
 }
 
+/// A target's failed call: the error, and the login gate verdict a remote
+/// target sent with it (`sekai_internal::GATE_HEADER`).
+#[derive(Debug)]
+struct Failure {
+    error: AppError,
+    gate: Option<GateReason>,
+}
+
+impl From<AppError> for Failure {
+    fn from(error: AppError) -> Self {
+        Self { error, gate: None }
+    }
+}
+
+impl Failure {
+    /// The target's login gate is closed for a cause every target shares
+    /// (`identity`) and the error is the login-class refusal that verdict
+    /// speaks for (`egress::gate_verdict_applies`): the call is not handed
+    /// on. Any other error fails over whatever the header says.
+    fn shared_cause(&self) -> bool {
+        self.gate == Some(GateReason::Identity) && gate_verdict_applies(&self.error)
+    }
+
+    /// Whether the next target may do better ([`is_target_fault`]), unless
+    /// the target said its gate is closed for a shared cause.
+    fn fails_over(&self) -> bool {
+        is_target_fault(&self.error) && !self.shared_cause()
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -160,35 +199,40 @@ struct RemoteUpstream {
 }
 
 impl RemoteUpstream {
-    /// The error a failed call surfaces as: the peer's own error for an
-    /// error envelope, otherwise a network error naming the upstream (a
-    /// target fault, so the router fails over).
-    fn error(&self, e: sekai_internal::CallError) -> AppError {
+    /// The error a failed call surfaces as: the peer's own error (and gate
+    /// verdict) for an error envelope, otherwise a network error naming the
+    /// upstream (a target fault, so the router fails over).
+    fn error(&self, e: sekai_internal::CallError) -> Failure {
         use sekai_internal::CallError;
         match e {
             CallError::Send(e) | CallError::Body(e) => {
-                AppError::NetworkError(format!("upstream {}: {}", self.name, e))
+                AppError::NetworkError(format!("upstream {}: {}", self.name, e)).into()
             }
             CallError::Status { status, body } => AppError::NetworkError(format!(
                 "upstream {} returned {}: {}",
                 self.name,
                 status,
                 body.unwrap_or_default()
-            )),
+            ))
+            .into(),
             CallError::Decode(e) => {
                 AppError::NetworkError(format!("upstream {}: invalid envelope: {}", self.name, e))
+                    .into()
             }
-            CallError::Remote(remote) => remote.into(),
+            CallError::Remote(remote) => Failure {
+                gate: remote.gate,
+                error: remote.into(),
+            },
         }
     }
 
-    async fn call(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), AppError> {
+    async fn call(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), Failure> {
         self.client.sekai_api(req).await.map_err(|e| self.error(e))
     }
 
     /// Fetch an image through the peer. Success is raw bytes with an image
     /// content type; an `application/json` body on 200 is an error envelope.
-    async fn call_image(&self, req: &InternalImageRequest) -> Result<Vec<u8>, AppError> {
+    async fn call_image(&self, req: &InternalImageRequest) -> Result<Vec<u8>, Failure> {
         self.client
             .sekai_image(req)
             .await
@@ -213,26 +257,29 @@ struct Target {
 }
 
 impl Target {
-    async fn call(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), AppError> {
+    async fn call(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), Failure> {
         match &self.kind {
             TargetKind::Local(client) => {
-                if req.method == "POST" {
+                let result = if req.method == "POST" {
                     let body = req.body.clone().unwrap_or(JsonValue::Null);
                     client
                         .post_game_api_body(&req.path, &body, req.params.as_ref())
                         .await
                 } else {
                     client.get_game_api(&req.path, req.params.as_ref()).await
-                }
+                };
+                result.map_err(Failure::from)
             }
             TargetKind::Remote(remote) => remote.call(req).await,
         }
     }
 
-    async fn call_image(&self, req: &InternalImageRequest) -> Result<Vec<u8>, AppError> {
+    async fn call_image(&self, req: &InternalImageRequest) -> Result<Vec<u8>, Failure> {
         match &self.kind {
             TargetKind::Local(client) => {
-                execute_local_image(client, req.kind, &req.param1, &req.param2).await
+                execute_local_image(client, req.kind, &req.param1, &req.param2)
+                    .await
+                    .map_err(Failure::from)
             }
             TargetKind::Remote(remote) => remote.call_image(req).await,
         }
@@ -401,14 +448,11 @@ impl RegionRouter {
                     self.note_success(target, "image");
                     return Ok(bytes);
                 }
-                Err(e) if is_target_fault(&e) => {
-                    self.note_target_fault(target, "image", &e);
-                    last_err = e;
+                Err(failure) if failure.fails_over() => {
+                    self.note_target_fault(target, "image", &failure.error);
+                    last_err = failure.error;
                 }
-                Err(e) => {
-                    telemetry::router_request(self.region, &target.label, "image", "game_error");
-                    return Err(e);
-                }
+                Err(failure) => return Err(self.note_final(target, "image", failure)),
             }
         }
         Err(last_err)
@@ -463,6 +507,15 @@ impl RegionRouter {
             .collect()
     }
 
+    /// End every breaker's cooldown now (the next request is the
+    /// half-open probe), as if `BREAKER_OPEN_COOLDOWN_MS` had passed.
+    #[cfg(test)]
+    pub(crate) fn expire_breakers_for_test(&self) {
+        for target in &self.targets {
+            target.breaker.open_until_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Refresh the breaker gauges (cooldowns expire without an event).
     pub fn publish_metrics(&self) {
         for target in &self.targets {
@@ -514,8 +567,28 @@ impl RegionRouter {
         );
     }
 
+    /// A failure that ends the request at `target`: a game-level outcome
+    /// (`game_error`), or a target fault the target said every target
+    /// shares (`identity_gate`: its login gate is closed on an identity
+    /// verdict). Neither touches the breaker.
+    fn note_final(&self, target: &Target, kind: &'static str, failure: Failure) -> AppError {
+        if failure.shared_cause() {
+            telemetry::router_request(self.region, &target.label, kind, "identity_gate");
+            info!(
+                "{} Target '{}' failed ({}) with its login gate closed for a stale identity: \
+                 not trying the next target, which would log in the same accounts and fail alike",
+                self.region.as_str().to_uppercase(),
+                target.name,
+                failure.error
+            );
+        } else {
+            telemetry::router_request(self.region, &target.label, kind, "game_error");
+        }
+        failure.error
+    }
+
     /// Try targets in candidate order. Target faults fail over, game-level
-    /// outcomes return immediately.
+    /// outcomes (and a target's identity gate) return immediately.
     async fn dispatch(&self, req: &InternalApiRequest) -> Result<(JsonValue, u16), AppError> {
         let mut last_err = AppError::NoClientAvailable;
         for target in self.candidates() {
@@ -524,14 +597,11 @@ impl RegionRouter {
                     self.note_success(target, "api");
                     return Ok(result);
                 }
-                Err(e) if is_target_fault(&e) => {
-                    self.note_target_fault(target, "api", &e);
-                    last_err = e;
+                Err(failure) if failure.fails_over() => {
+                    self.note_target_fault(target, "api", &failure.error);
+                    last_err = failure.error;
                 }
-                Err(e) => {
-                    telemetry::router_request(self.region, &target.label, "api", "game_error");
-                    return Err(e);
-                }
+                Err(failure) => return Err(self.note_final(target, "api", failure)),
             }
         }
         Err(last_err)
@@ -906,7 +976,11 @@ mod tests {
             body: success,
         })
         .await;
-        let (value, status) = upstream(url).call(&api_request()).await.unwrap();
+        let (value, status) = upstream(url)
+            .call(&api_request())
+            .await
+            .map_err(|f| f.error)
+            .unwrap();
         assert_eq!(status, 409);
         assert_eq!(value["result"], "ok");
         server.abort();
@@ -926,7 +1000,10 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            upstream(url).call(&api_request()).await,
+            upstream(url)
+                .call(&api_request())
+                .await
+                .map_err(|f| f.error),
             Err(AppError::UnderMaintenance)
         ));
         server.abort();
@@ -942,7 +1019,10 @@ mod tests {
             })
             .await;
             assert!(matches!(
-                upstream(url).call(&api_request()).await,
+                upstream(url)
+                    .call(&api_request())
+                    .await
+                    .map_err(|f| f.error),
                 Err(AppError::NetworkError(_))
             ));
             server.abort();
@@ -950,7 +1030,8 @@ mod tests {
         assert!(matches!(
             upstream("http://127.0.0.1:1".to_string())
                 .call(&api_request())
-                .await,
+                .await
+                .map_err(|f| f.error),
             Err(AppError::NetworkError(_))
         ));
         // The wording is what callers of the public API see in `message`.
@@ -972,7 +1053,11 @@ mod tests {
                 body,
             })
             .await;
-            let error = upstream(url).call(&api_request()).await.unwrap_err();
+            let error = upstream(url)
+                .call(&api_request())
+                .await
+                .map_err(|f| f.error)
+                .unwrap_err();
             assert_eq!(error.to_string(), expected);
             server.abort();
         }
@@ -987,7 +1072,11 @@ mod tests {
         })
         .await;
         assert_eq!(
-            upstream(url).call_image(&image_request()).await.unwrap(),
+            upstream(url)
+                .call_image(&image_request())
+                .await
+                .map_err(|f| f.error)
+                .unwrap(),
             vec![1, 2, 3]
         );
         server.abort();
@@ -1007,7 +1096,10 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            upstream(url).call_image(&image_request()).await,
+            upstream(url)
+                .call_image(&image_request())
+                .await
+                .map_err(|f| f.error),
             Err(AppError::NetworkError(_))
         ));
         server.abort();
@@ -1020,7 +1112,10 @@ mod tests {
             })
             .await;
             assert!(matches!(
-                upstream(url).call_image(&image_request()).await,
+                upstream(url)
+                    .call_image(&image_request())
+                    .await
+                    .map_err(|f| f.error),
                 Err(AppError::NetworkError(_))
             ));
             server.abort();
@@ -1202,5 +1297,150 @@ mod tests {
             vec![7, 8]
         );
         image_server.abort();
+    }
+
+    /// A peer that answers every relayed call with `kind`, and `gate` in
+    /// `x-haruki-gate` when given; counts the calls.
+    async fn gated_peer(
+        kind: &'static str,
+        gate: Option<&'static str>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().fallback(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let envelope = InternalApiResponse::error(kind, None, "refused");
+                let mut response = Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json");
+                if let Some(gate) = gate {
+                    response = response.header(sekai_internal::GATE_HEADER, gate);
+                }
+                response
+                    .body(Body::from(serde_json::to_vec(&envelope).unwrap()))
+                    .unwrap()
+            }
+        });
+        (crate::test_support::serve(app).await, hits)
+    }
+
+    // The peer's gate verdict decides whether its target fault is handed
+    // on: `identity` (refused through other IPs too) ends the request at
+    // the peer, untouched breaker included; `route`, no header or a value
+    // this build does not know fail over exactly as before. The verdict
+    // speaks only for a login-class error (403/426): any other target fault
+    // (a network error on a still-valid session, `internal`, `no_account`,
+    // `crypto`) fails over even with `identity`. A game-level error stays a
+    // game error whatever the header says.
+    #[tokio::test]
+    async fn an_identity_gate_is_not_handed_to_the_next_target() {
+        use crate::telemetry::{names, testing};
+        let capture = testing::capture();
+        let cases = [
+            ("upgrade_required", Some("identity"), false),
+            ("session_error", Some("identity"), false),
+            ("upgrade_required", Some("route"), true),
+            ("upgrade_required", None, true),
+            ("upgrade_required", Some("unknown-verdict"), true),
+            ("network", Some("identity"), true),
+            ("internal", Some("identity"), true),
+            ("no_account", Some("identity"), true),
+            ("crypto", Some("identity"), true),
+        ];
+        for (kind, gate, fails_over) in cases {
+            let (peer_url, peer_hits) = gated_peer(kind, gate).await;
+            let (next_url, next_hits) =
+                crate::test_support::fake_peer(serde_json::json!({"from": "next"})).await;
+            let upstream = |url: &str, name: &str, priority| UpstreamConfig {
+                url: url.to_string(),
+                token: "t".to_string(),
+                priority,
+                name: name.to_string(),
+            };
+            let router = RegionRouter::new(
+                ServerRegion::Cn,
+                None,
+                &[
+                    upstream(&peer_url, "master", 0),
+                    upstream(&next_url, "next", 1),
+                ],
+                build_internal_http_client().unwrap(),
+            )
+            .unwrap();
+            let api = router.get_game_api("/system", None).await;
+            let image = router.get_image(ImageKind::CpMysekai, "a", "b").await;
+            assert_eq!(peer_hits.load(Ordering::SeqCst), 2, "{kind} {gate:?}");
+            if fails_over {
+                assert_eq!(api.unwrap().0["from"], "next", "{kind} {gate:?}");
+                // (The stand-in answers images with an envelope: an error.)
+                assert!(image.is_err());
+                assert_eq!(next_hits.load(Ordering::SeqCst), 2, "{kind} {gate:?}");
+                assert_eq!(router.status()[0].consecutive_failures, 2);
+            } else {
+                let error = api.unwrap_err();
+                assert_eq!(error.kind(), kind, "the peer's own error class");
+                assert_eq!(image.unwrap_err().kind(), kind);
+                assert_eq!(next_hits.load(Ordering::SeqCst), 0, "{kind}: not handed on");
+                assert_eq!(
+                    router.status()[0].consecutive_failures,
+                    0,
+                    "the breaker does not count it"
+                );
+            }
+        }
+        let cn = ("region", "cn");
+        assert_eq!(
+            capture.counter(
+                names::ROUTER_REQUESTS,
+                &[cn, ("target", "master"), ("outcome", "identity_gate")]
+            ),
+            4
+        );
+        assert_eq!(
+            capture.counter(
+                names::ROUTER_REQUESTS,
+                &[cn, ("target", "master"), ("outcome", "target_fault")]
+            ),
+            14
+        );
+
+        // Maintenance is a game outcome with or without a verdict.
+        let (peer_url, _) = gated_peer("under_maintenance", Some("identity")).await;
+        let (next_url, next_hits) =
+            crate::test_support::fake_peer(serde_json::json!({"from": "next"})).await;
+        let router = RegionRouter::new(
+            ServerRegion::Cn,
+            None,
+            &[
+                UpstreamConfig {
+                    url: peer_url,
+                    token: String::new(),
+                    priority: 0,
+                    name: "m".to_string(),
+                },
+                UpstreamConfig {
+                    url: next_url,
+                    token: String::new(),
+                    priority: 1,
+                    name: "n".to_string(),
+                },
+            ],
+            build_internal_http_client().unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            router.get_game_api("/system", None).await,
+            Err(AppError::UnderMaintenance)
+        ));
+        assert_eq!(next_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            capture.counter(
+                names::ROUTER_REQUESTS,
+                &[cn, ("target", "m"), ("outcome", "game_error")]
+            ),
+            1
+        );
     }
 }

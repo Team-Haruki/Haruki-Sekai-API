@@ -308,6 +308,18 @@ servers:
     #     url: "http://relay:<relay-token>@<relay-node>:9996"
     # egress_failback: auto
     #
+    # Login budget (on by default, also without this section): relogins
+    # (recoveries, logins before first use) take one token each from a
+    # bucket of `burst` that refills `per_minute`. Over budget a relogin
+    # fails at once instead of reaching the game. Startup, account-set
+    # reloads and the every-minute version check are never refused.
+    # burst: 0 (default) is twice the region's account count, at least 10;
+    # per_minute: 0 turns it off (logged at startup); a negative or
+    # non-finite per_minute is a config error.
+    # login_rate:
+    #   burst: 0
+    #   per_minute: 6
+    #
     # Central account distribution (see docs/failover.md). On the master (the
     # node that owns this region's account files) list the standby nodes; the
     # whole account set is pushed to them at startup, on every account change

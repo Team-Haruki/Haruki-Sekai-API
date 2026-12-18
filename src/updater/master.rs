@@ -6,19 +6,23 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use super::git::GitHelper;
+pub use super::master_source::{
+    LocalAccounts, PayloadSource, RemoteMasterSource, RemoteProbe, SessionSplits, VersionCheck,
+    VersionSource,
+};
 use super::master_stream::{walk_master_payload, MasterTableWriter};
 use crate::client::helper::{
     compare_version, effective_app_version, stream_response_to_file, VersionInfo,
 };
-use crate::client::{AccountSession, LoginResponse, SekaiClient, VersionError, VersionEvent};
-use crate::config::{AssetUpdaterInfo, GitConfig, MasterRemoteSourceConfig, ServerRegion};
+use crate::client::protocol::{MasterPayload, MasterSource};
+use crate::client::{LoginResponse, RegionContext, VersionError, VersionEvent};
+use crate::config::{AssetUpdaterInfo, GitConfig, ServerRegion};
 use crate::error::AppError;
-use crate::upstream::GameStreamRequest;
 
 const ASSET_UPDATER_CONFLICT_RETRY_DELAY_SECS: u64 = 60;
 const ASSET_UPDATER_MAX_CONFLICT_RETRIES: u8 = 10;
-const CP_MASTER_SPLIT_MAX_RETRIES: u8 = 3;
-const CP_MASTER_SPLIT_RETRY_DELAY_SECS: u64 = 2;
+pub(super) const CP_MASTER_SPLIT_MAX_RETRIES: u8 = 3;
+pub(super) const CP_MASTER_SPLIT_RETRY_DELAY_SECS: u64 = 2;
 /// One payload is decoded at a time across all regions. Every region's check
 /// fires on the same cron second, and a Nuverse compact table costs over a
 /// hundred megabytes while it is decoded, so concurrent decodes would stack
@@ -157,112 +161,6 @@ use crate::client::version_file::{
     non_empty_or_existing, persist_app_identity, persist_version_file, AdoptDecision,
 };
 
-/// What a remote login probe yields: the version metadata as a LoginResponse
-/// plus the account node's app identity.
-pub struct RemoteProbe {
-    pub login: LoginResponse,
-    pub app: AppIdentity,
-}
-
-/// A peer node lending its game accounts to this node's master production.
-/// The peer only ever executes a login (returning version metadata) or relays
-/// an authenticated GET as an untouched encrypted byte stream; every
-/// memory-heavy step (decrypt, decode, unpack, ingest) runs on this node.
-pub struct RemoteMasterSource {
-    region: ServerRegion,
-    client: sekai_internal::InternalClient,
-}
-
-impl RemoteMasterSource {
-    pub fn new(
-        region: ServerRegion,
-        config: &MasterRemoteSourceConfig,
-        http: reqwest::Client,
-    ) -> Self {
-        Self {
-            region,
-            client: sekai_internal::InternalClient::new(http, &config.url, &config.token),
-        }
-    }
-
-    /// Login on the account node; returns the version metadata as a
-    /// LoginResponse (session token intentionally absent) plus the app
-    /// identity that login used.
-    async fn probe(&self) -> Result<RemoteProbe, AppError> {
-        use sekai_internal::CallError;
-        let probe = self
-            .client
-            .login_probe(self.region.as_str())
-            .await
-            .map_err(|e| match e {
-                CallError::Send(e) | CallError::Body(e) => {
-                    AppError::NetworkError(format!("login probe: {}", e))
-                }
-                CallError::Status { status, .. } => {
-                    AppError::NetworkError(format!("login probe returned {}", status))
-                }
-                CallError::Decode(e) => AppError::NetworkError(format!("login probe: {}", e)),
-                CallError::Remote(remote) => remote.into(),
-            })?;
-        Ok(RemoteProbe {
-            login: LoginResponse {
-                session_token: String::new(),
-                data_version: probe.data_version,
-                asset_version: probe.asset_version,
-                asset_hash: probe.asset_hash,
-                suite_master_split_path: probe.suite_master_split_path,
-                cdn_version: probe.cdn_version,
-                user_registration: None,
-            },
-            app: AppIdentity {
-                app_version: probe.app_version,
-                app_hash: probe.app_hash,
-            },
-        })
-    }
-
-    /// Fetch one CP master split as the raw encrypted bytes relayed by the
-    /// account node, streamed straight into `dest`. Neither node buffers the
-    /// split: the relay forwards chunks and this side writes them to disk for
-    /// the table-at-a-time decode. Returns the byte count.
-    async fn fetch_split_to_file(&self, api_path: &str, dest: &Path) -> Result<u64, AppError> {
-        use sekai_internal::CallError;
-        let stream = self
-            .client
-            .game_stream(&GameStreamRequest {
-                server: self.region.as_str().to_string(),
-                path: api_path.to_string(),
-            })
-            .await
-            .map_err(|e| match e {
-                CallError::Send(e) | CallError::Body(e) => {
-                    AppError::NetworkError(format!("game stream: {}", e))
-                }
-                CallError::Status { status, .. } => {
-                    AppError::NetworkError(format!("game stream returned {}", status))
-                }
-                CallError::Decode(e) => {
-                    AppError::NetworkError(format!("game stream envelope: {}", e))
-                }
-                CallError::Remote(remote) => remote.into(),
-            })?;
-        // The relay forwards the game status out of band; anything but 200 is
-        // not a master split and must not be decoded as one.
-        let game_status = stream.game_status;
-        if game_status != 200 {
-            return Err(AppError::Unknown {
-                status: game_status,
-                body: format!(
-                    "master split {} returned game status {}",
-                    api_path, game_status
-                ),
-            });
-        }
-        // The bulk client's read timeout already catches a stalled relay.
-        stream_response_to_file(stream.response, dest, None).await
-    }
-}
-
 /// Per-update scratch directory for encrypted payloads and their decrypted
 /// msgpack twins; removed on drop so an aborted update leaves nothing behind.
 struct StagingDir(PathBuf);
@@ -291,10 +189,13 @@ impl Drop for StagingDir {
 
 pub struct MasterUpdater {
     pub region: ServerRegion,
-    pub client: Arc<SekaiClient>,
-    /// When set, master production borrows a peer's accounts (login probe +
-    /// relayed split bytes) instead of this node's own sessions.
-    remote_source: Option<RemoteMasterSource>,
+    /// The region apart from its accounts: settings, cipher, schema, the
+    /// CDN client, the version state.
+    ctx: Arc<RegionContext>,
+    /// Where the version check logs in: this node's accounts
+    /// ([`LocalAccounts`]) or a peer's ([`RemoteMasterSource`]: login probe
+    /// + relayed split bytes).
+    versions: Box<dyn VersionSource>,
     pub git_helper: Option<GitHelper>,
     pub asset_updater_servers: Vec<AssetUpdaterInfo>,
     http_client: reqwest::Client,
@@ -311,16 +212,15 @@ pub struct MasterUpdater {
 }
 
 impl MasterUpdater {
-    #[allow(clippy::too_many_arguments)]
+    /// The producer of `ctx`'s region, checking versions with `versions`.
     pub fn new(
-        region: ServerRegion,
-        client: Arc<SekaiClient>,
+        ctx: Arc<RegionContext>,
+        versions: Box<dyn VersionSource>,
         git_config: Option<&GitConfig>,
         proxy: Option<String>,
         asset_updater_servers: Vec<AssetUpdaterInfo>,
         db: Option<sea_orm::DatabaseConnection>,
         ingest_concurrency: usize,
-        remote_source: Option<RemoteMasterSource>,
     ) -> Self {
         let git_helper = git_config
             .filter(|c| c.enabled)
@@ -332,9 +232,9 @@ impl MasterUpdater {
             .unwrap_or_default();
 
         Self {
-            region,
-            client,
-            remote_source,
+            region: ctx.region(),
+            ctx,
+            versions,
             git_helper,
             asset_updater_servers,
             http_client,
@@ -369,7 +269,7 @@ impl MasterUpdater {
             "{} Checking for master data updates...",
             self.region.as_str().to_uppercase()
         );
-        let current_version = match self.client.version_state().read_file().await {
+        let current_version = match self.ctx.version_state().read_file().await {
             Ok(v) => v,
             Err(e) => {
                 error!(
@@ -381,12 +281,13 @@ impl MasterUpdater {
             }
         };
         let started = std::time::Instant::now();
-        let Some((session, login_response, remote_app)) = self.load_login_context().await else {
+        let Some(check) = self.versions.check().await else {
             return MasterRunResult::Failed;
         };
+        let login_response = &check.login;
         let (need_master_update, need_asset_update, need_version_save) =
-            self.required_updates(&login_response, &current_version);
-        let key = VersionKey::of(&login_response);
+            self.required_updates(login_response, &current_version);
+        let key = VersionKey::of(login_response);
         let retry_ingest = self
             .ingest_failed
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -405,9 +306,7 @@ impl MasterUpdater {
         }
         let result = self
             .produce(
-                session,
-                &login_response,
-                remote_app,
+                &check,
                 current_version,
                 (need_master_update, need_asset_update, need_version_save),
             )
@@ -431,15 +330,15 @@ impl MasterUpdater {
     /// decode, save and publish.
     async fn produce(
         &self,
-        session: Option<Arc<AccountSession>>,
-        login_response: &LoginResponse,
-        remote_app: Option<AppIdentity>,
+        check: &VersionCheck<'_>,
         current_version: VersionInfo,
         (need_master_update, need_asset_update, need_version_save): (bool, bool, bool),
     ) -> crate::telemetry::MasterRunResult {
         use crate::telemetry::MasterRunResult;
+        let login_response = &check.login;
+        let remote_app = check.remote_app.as_ref();
         if need_asset_update {
-            let app_version = self.login_app_version(remote_app.as_ref());
+            let app_version = self.login_app_version(remote_app);
             self.call_all_asset_updaters(
                 &login_response.asset_version,
                 &login_response.asset_hash,
@@ -460,7 +359,7 @@ impl MasterUpdater {
         if need_master_update || retry_ingest {
             self.log_master_update(login_response, need_master_update);
             if let Err(e) = self
-                .update_master_data(session.as_deref(), login_response)
+                .update_master_data(check.payloads.as_ref(), login_response)
                 .await
             {
                 error!(
@@ -476,7 +375,7 @@ impl MasterUpdater {
                 .save_publish_and_notify(
                     current_version,
                     login_response,
-                    remote_app.as_ref(),
+                    remote_app,
                     need_master_update,
                 )
                 .await
@@ -500,114 +399,28 @@ impl MasterUpdater {
         }
     }
 
-    /// Login (locally or via the remote probe) and return the session used
-    /// (local only), the login metadata, and the account node's app identity
-    /// (remote only).
-    async fn load_login_context(
-        &self,
-    ) -> Option<(
-        Option<Arc<AccountSession>>,
-        LoginResponse,
-        Option<AppIdentity>,
-    )> {
-        if let Some(remote) = &self.remote_source {
-            return match remote.probe().await {
-                Ok(probe) => Some((None, probe.login, Some(probe.app))),
-                Err(e) => {
-                    error!(
-                        "{} Remote login probe failed: {}",
-                        self.region.as_str().to_uppercase(),
-                        e
-                    );
-                    None
-                }
-            };
-        }
-        let session = self.client.get_session().or_else(|| {
-            error!(
-                "{} No session available",
-                self.region.as_str().to_uppercase()
-            );
-            None
-        })?;
-        let _api_guard = session.lock_api().await;
-        let login = self.login_with_version_refresh(&session).await?;
-        let metadata = match self
-            .client
-            .resolve_login_version_metadata(&session, login)
-            .await
-        {
-            Ok(metadata) => metadata,
-            Err(e) => {
-                error!(
-                    "{} Failed to fetch login metadata: {}",
-                    self.region.as_str().to_uppercase(),
-                    e
-                );
-                return None;
-            }
-        };
-        drop(_api_guard);
-        Some((Some(session), metadata, None))
-    }
-
-    async fn login_with_version_refresh(&self, session: &AccountSession) -> Option<LoginResponse> {
-        match self.client.probe_login_locked(session).await {
-            Ok(response) => Some(response),
-            Err(AppError::UpgradeRequired) => {
-                warn!(
-                    "{} Server upgrade required during check_update login, refreshing version...",
-                    self.region.as_str().to_uppercase()
-                );
-                if let Err(e) = self.client.refresh_version().await {
-                    error!(
-                        "{} Failed to refresh version: {}",
-                        self.region.as_str().to_uppercase(),
-                        e
-                    );
-                    return None;
-                }
-                self.client
-                    .probe_login_locked(session)
-                    .await
-                    .map_err(|e| {
-                        error!(
-                            "{} Failed to login after version refresh: {}",
-                            self.region.as_str().to_uppercase(),
-                            e
-                        );
-                    })
-                    .ok()
-            }
-            Err(e) => {
-                error!(
-                    "{} Failed to login: {}",
-                    self.region.as_str().to_uppercase(),
-                    e
-                );
-                None
-            }
-        }
-    }
-
     fn required_updates(&self, login: &LoginResponse, current: &VersionInfo) -> (bool, bool, bool) {
-        if self.region.is_cp_server() {
-            let (master, asset) = self.check_cp_versions(login, current);
-            return (master, asset, master || asset);
+        match self.ctx.protocol().master_source() {
+            MasterSource::ApiSplits => {
+                let (master, asset) = self.check_cp_versions(login, current);
+                (master, asset, master || asset)
+            }
+            MasterSource::Cdn => {
+                if login.data_version.trim().is_empty()
+                    || login.asset_version.trim().is_empty()
+                    || login.cdn_version <= 0
+                {
+                    warn!(
+                        "{} Ignoring incomplete Nuverse version metadata: dataVersion_present={}, assetVersion_present={}, cdnVersion={}",
+                        self.region.as_str().to_uppercase(),
+                        !login.data_version.trim().is_empty(),
+                        !login.asset_version.trim().is_empty(),
+                        login.cdn_version
+                    );
+                }
+                check_nuverse_versions(login, current)
+            }
         }
-        if login.data_version.trim().is_empty()
-            || login.asset_version.trim().is_empty()
-            || login.cdn_version <= 0
-        {
-            warn!(
-                "{} Ignoring incomplete Nuverse version metadata: dataVersion_present={}, assetVersion_present={}, cdnVersion={}",
-                self.region.as_str().to_uppercase(),
-                !login.data_version.trim().is_empty(),
-                !login.asset_version.trim().is_empty(),
-                login.cdn_version
-            );
-        }
-        check_nuverse_versions(login, current)
     }
 
     fn log_master_update(&self, login: &LoginResponse, is_new_version: bool) {
@@ -615,13 +428,14 @@ impl MasterUpdater {
             return;
         }
         let region = self.region.as_str().to_uppercase();
-        if self.region.is_cp_server() {
-            info!("{} New master data version: {}", region, login.data_version);
-        } else {
-            info!(
+        match self.ctx.protocol().master_source() {
+            MasterSource::ApiSplits => {
+                info!("{} New master data version: {}", region, login.data_version)
+            }
+            MasterSource::Cdn => info!(
                 "{} New master data version (cdnVersion: {})",
                 region, login.cdn_version
-            );
+            ),
         }
     }
 
@@ -665,7 +479,7 @@ impl MasterUpdater {
     /// Returns whether the identity changed.
     async fn adopt_app_identity(&self, app: &AppIdentity) -> Result<bool, AppError> {
         match self
-            .client
+            .ctx
             .version_state()
             .apply(VersionEvent::OwnerAdopt {
                 identity: app.clone(),
@@ -684,7 +498,7 @@ impl MasterUpdater {
         let Some(git_helper) = self.git_helper.clone() else {
             return;
         };
-        let master_dir = self.client.config.master_dir.clone();
+        let master_dir = self.ctx.config().master_dir.clone();
         let data_version = data_version.to_string();
         let region = self.region.as_str().to_uppercase();
         let push = tokio::task::spawn_blocking(move || {
@@ -743,11 +557,11 @@ treating difference as an update",
     fn login_app_version(&self, remote_app: Option<&AppIdentity>) -> String {
         match remote_app {
             Some(app) if !app.app_version.trim().is_empty() => effective_app_version(
-                self.client.config.pin_app_version_patch_to_zero,
+                self.ctx.config().pin_app_version_patch_to_zero,
                 app.app_version.trim(),
             ),
             Some(_) => String::new(),
-            None => self.client.version().app_version,
+            None => self.ctx.version_state().current().app_version,
         }
     }
 
@@ -868,17 +682,17 @@ treating difference as an update",
 
     async fn update_master_data(
         &self,
-        session: Option<&crate::client::AccountSession>,
-        login: &crate::client::LoginResponse,
-    ) -> Result<(), crate::error::AppError> {
+        payloads: &dyn PayloadSource,
+        login: &LoginResponse,
+    ) -> Result<(), AppError> {
         info!(
             "{} Downloading master data...",
             self.region.as_str().to_uppercase()
         );
-        let master_dir = &self.client.config.master_dir;
+        let master_dir = &self.ctx.config().master_dir;
         tokio::fs::create_dir_all(master_dir).await?;
         let produced = self
-            .download_master_files(session, login, master_dir)
+            .download_master_files(payloads, login, master_dir)
             .await?;
         self.prune_stale_files(master_dir, produced).await?;
         self.ingest_master_files(master_dir).await;
@@ -896,49 +710,32 @@ treating difference as an update",
     /// Returns the names of every file the update wrote (union over splits).
     async fn download_master_files(
         &self,
-        session: Option<&AccountSession>,
+        payloads: &dyn PayloadSource,
         login: &LoginResponse,
         master_dir: &str,
     ) -> Result<std::collections::HashSet<String>, AppError> {
         let staging = StagingDir::new(self.region)?;
         let mut produced = std::collections::HashSet::new();
-        if self.region.is_cp_server() {
-            let paths: Vec<String> = login
-                .suite_master_split_path
-                .iter()
-                .map(|p| {
-                    if p.starts_with('/') {
-                        p.clone()
-                    } else {
-                        format!("/{}", p)
-                    }
-                })
-                .collect();
-            for (index, api_path) in paths.iter().enumerate() {
-                let cipher = staging.file(&format!("split-{}.bin", index));
-                let bytes = if let Some(ref remote) = self.remote_source {
-                    self.download_cp_master_split_remote(remote, api_path, &cipher)
-                        .await?
-                } else {
-                    let session = session.ok_or_else(|| {
-                        AppError::Internal("no session for local master download".to_string())
-                    })?;
-                    self.download_cp_master_split(session, api_path, &cipher)
-                        .await?
-                };
-                crate::telemetry::master_download_bytes(self.region, bytes);
-                produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
-                let _ = tokio::fs::remove_file(&cipher).await;
+        let master_payloads = self
+            .ctx
+            .protocol()
+            .master_payloads(login, &self.ctx.config().nuverse_master_data_url);
+        for (index, payload) in master_payloads.iter().enumerate() {
+            match payload {
+                MasterPayload::ApiPath(api_path) => {
+                    let cipher = staging.file(&format!("split-{}.bin", index));
+                    let bytes = payloads.fetch_split(api_path, &cipher).await?;
+                    crate::telemetry::master_download_bytes(self.region, bytes);
+                    produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
+                    let _ = tokio::fs::remove_file(&cipher).await;
+                }
+                MasterPayload::CdnUrl(url) => {
+                    let cipher = staging.file("nuverse.bin");
+                    let bytes = self.download_nuverse_master(url, &cipher).await?;
+                    crate::telemetry::master_download_bytes(self.region, bytes);
+                    produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
+                }
             }
-        } else {
-            let url = format!(
-                "{}/master-data-{}.info",
-                self.client.config.nuverse_master_data_url, login.cdn_version
-            );
-            let cipher = staging.file("nuverse.bin");
-            let bytes = self.download_nuverse_master(&url, &cipher).await?;
-            crate::telemetry::master_download_bytes(self.region, bytes);
-            produced.extend(self.decode_master_payload(&cipher, master_dir).await?);
         }
         Ok(produced)
     }
@@ -953,21 +750,8 @@ treating difference as an update",
         cipher_path: &Path,
         master_dir: &str,
     ) -> Result<std::collections::HashSet<String>, AppError> {
-        let config = &self.client.config;
-        let cryptor = if config.master_aes_key_hex.is_empty() && config.master_aes_iv_hex.is_empty()
-        {
-            self.client.cryptor.clone()
-        } else {
-            sekai_crypto::SekaiCryptor::from_hex(
-                &config.master_aes_key_hex,
-                &config.master_aes_iv_hex,
-            )?
-        };
-        let schema = if self.region.is_cp_server() {
-            None
-        } else {
-            self.client.nuverse_schema_store.clone()
-        };
+        let cryptor = self.ctx.master_cryptor()?;
+        let schema = self.ctx.protocol().master_schema(self.ctx.schema());
         let cipher_path = cipher_path.to_path_buf();
         let master_dir = PathBuf::from(master_dir);
         let region_upper = self.region.as_str().to_uppercase();
@@ -1006,9 +790,9 @@ treating difference as an update",
         master_dir: &str,
         produced: std::collections::HashSet<String>,
     ) -> Result<(), AppError> {
-        let policy = super::prune::PrunePolicy::for_producer(&self.client.config, self.region);
+        let policy = super::prune::PrunePolicy::for_producer(self.ctx.config(), self.region);
         let master_dir = PathBuf::from(master_dir);
-        let version_path = self.client.config.version_path.clone();
+        let version_path = self.ctx.config().version_path.clone();
         let region_upper = self.region.as_str().to_uppercase();
         tokio::task::spawn_blocking(move || {
             super::prune::prune_stale_master_files(
@@ -1079,7 +863,7 @@ treating difference as an update",
     /// body streams to disk; decoding happens in `decode_master_payload`.
     async fn download_nuverse_master(&self, url: &str, dest: &Path) -> Result<u64, AppError> {
         let region = self.region.as_str().to_uppercase();
-        let http_client = &self.client.http_client;
+        let http_client = self.ctx.http_client();
         let mut last_err = AppError::NetworkError("Nuverse master download failed".to_string());
         for attempt in 1..=CP_MASTER_SPLIT_MAX_RETRIES {
             // The client's own total timeout suits API calls, not a blob of
@@ -1125,108 +909,6 @@ treating difference as an update",
         Err(last_err)
     }
 
-    async fn download_cp_master_split_remote(
-        &self,
-        remote: &RemoteMasterSource,
-        api_path: &str,
-        dest: &Path,
-    ) -> Result<u64, AppError> {
-        let mut last_err =
-            AppError::NetworkError("remote master split download failed".to_string());
-        for attempt in 1..=CP_MASTER_SPLIT_MAX_RETRIES {
-            match remote.fetch_split_to_file(api_path, dest).await {
-                Ok(len) => return Ok(len),
-                Err(e) => last_err = e,
-            }
-            if attempt < CP_MASTER_SPLIT_MAX_RETRIES {
-                warn!(
-                    "{} Remote master split {} attempt {}/{} failed: {}; retrying...",
-                    self.region.as_str().to_uppercase(),
-                    api_path,
-                    attempt,
-                    CP_MASTER_SPLIT_MAX_RETRIES,
-                    last_err
-                );
-                tokio::time::sleep(Duration::from_secs(CP_MASTER_SPLIT_RETRY_DELAY_SECS)).await;
-            }
-        }
-        Err(last_err)
-    }
-
-    /// Download one CP master split with this node's own session, streaming
-    /// the encrypted body into `dest`. Session/version recovery (403 relogin,
-    /// 426 version refresh) is handled inside the raw GET; only transport
-    /// errors are retried here.
-    async fn download_cp_master_split(
-        &self,
-        session: &AccountSession,
-        api_path: &str,
-        dest: &Path,
-    ) -> Result<u64, AppError> {
-        let region = self.region.as_str().to_uppercase();
-        for attempt in 1..=CP_MASTER_SPLIT_MAX_RETRIES {
-            let result = async {
-                let resp = self
-                    .client
-                    .get_game_api_raw_with_session(
-                        session,
-                        api_path,
-                        crate::client::RawTimeouts {
-                            headers: Duration::from_secs(MASTER_HEADER_TIMEOUT_SECS),
-                            total: Duration::from_secs(MASTER_TOTAL_TIMEOUT_SECS),
-                        },
-                    )
-                    .await?;
-                // The raw GET passes 400/404/409 octet bodies through for
-                // callers that decode game errors; a master split is only
-                // ever a 200.
-                let status = resp.status().as_u16();
-                if status != 200 {
-                    return Err(AppError::Unknown {
-                        status,
-                        body: format!("master split {} returned status {}", api_path, status),
-                    });
-                }
-                stream_response_to_file(
-                    resp,
-                    dest,
-                    Some(Duration::from_secs(MASTER_STALL_TIMEOUT_SECS)),
-                )
-                .await
-            }
-            .await;
-            match result {
-                Ok(len) => return Ok(len),
-                Err(e)
-                    if matches!(e, AppError::NetworkError(_))
-                        && attempt < CP_MASTER_SPLIT_MAX_RETRIES =>
-                {
-                    warn!(
-                        "{} Failed to download master split {} (attempt {}/{}): {}; retrying in {}s",
-                        region,
-                        api_path,
-                        attempt,
-                        CP_MASTER_SPLIT_MAX_RETRIES,
-                        e,
-                        CP_MASTER_SPLIT_RETRY_DELAY_SECS
-                    );
-                    tokio::time::sleep(Duration::from_secs(CP_MASTER_SPLIT_RETRY_DELAY_SECS)).await;
-                }
-                Err(e) => {
-                    warn!(
-                        "{} Failed to download master split {}: {}",
-                        region, api_path, e
-                    );
-                    return Err(e);
-                }
-            }
-        }
-        Err(AppError::NetworkError(format!(
-            "Failed to download master split {} after {} retries",
-            api_path, CP_MASTER_SPLIT_MAX_RETRIES
-        )))
-    }
-
     /// Persist the master/asset version fields (`VersionEvent::Published`),
     /// preserving whatever `appVersion`/`appHash` are currently on disk:
     /// those belong to the app-identity webhook, and our in-memory copy may
@@ -1239,7 +921,7 @@ treating difference as an update",
         version: &VersionInfo,
     ) -> Result<VersionInfo, crate::error::AppError> {
         let applied = self
-            .client
+            .ctx
             .version_state()
             .apply(VersionEvent::Published(version.clone()))
             .await?;
@@ -1253,7 +935,7 @@ treating difference as an update",
         notify_sync_peers(
             &self.http_client,
             self.region,
-            &self.client.config.master_sync.notify,
+            &self.ctx.config().master_sync.notify,
             data_version,
         )
         .await;
@@ -1325,6 +1007,8 @@ mod tests {
     use serde_json::Value as JsonValue;
 
     use super::*;
+    use crate::client::{AccountSession, SekaiClient, VersionState};
+    use crate::config::{MasterRemoteSourceConfig, ServerConfig};
     use crate::upstream::{InternalApiResponse, LoginProbeResponse};
 
     const KEY: &str = "00112233445566778899aabbccddeeff";
@@ -1390,13 +1074,14 @@ mod tests {
         path
     }
 
-    async fn make_updater(
-        region: ServerRegion,
+    /// A region's settings for these tests (after `tweak`), with the
+    /// account directory and the version file (`version_info`) in place.
+    fn test_config(
         api_url: &str,
-        root: &std::path::Path,
-        asset_updaters: Vec<AssetUpdaterInfo>,
-    ) -> MasterUpdater {
-        let mut config: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
+        root: &Path,
+        tweak: impl FnOnce(&mut ServerConfig),
+    ) -> ServerConfig {
+        let mut config: ServerConfig = serde_yaml::from_str("{}").unwrap();
         config.api_url = api_url.to_string();
         config.nuverse_master_data_url = api_url.to_string();
         config.aes_key_hex = KEY.to_string();
@@ -1408,32 +1093,131 @@ mod tests {
             .join("prune-pending.json")
             .to_string_lossy()
             .into_owned();
+        tweak(&mut config);
         std::fs::create_dir_all(&config.account_dir).unwrap();
         std::fs::write(
             &config.version_path,
             sonic_rs::to_string(&version_info()).unwrap(),
         )
         .unwrap();
-        let client = SekaiClient::new(
-            region,
-            config,
-            None,
-            None,
-            SekaiClient::build_http_client(None).unwrap(),
-            None,
+        config
+    }
+
+    async fn make_client(
+        region: ServerRegion,
+        api_url: &str,
+        root: &Path,
+        tweak: impl FnOnce(&mut ServerConfig),
+    ) -> Arc<SekaiClient> {
+        Arc::new(
+            SekaiClient::new(
+                region,
+                test_config(api_url, root, tweak),
+                None,
+                None,
+                SekaiClient::build_http_client(None).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
         )
-        .await
-        .unwrap();
+    }
+
+    /// The producer of `client`'s region on this node's own accounts.
+    fn local_updater(
+        client: &Arc<SekaiClient>,
+        asset_updaters: Vec<AssetUpdaterInfo>,
+    ) -> MasterUpdater {
         MasterUpdater::new(
-            region,
-            Arc::new(client),
+            client.context().clone(),
+            Box::new(LocalAccounts::new(client.clone())),
             None,
             None,
             asset_updaters,
             None,
             crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
-            None,
         )
+    }
+
+    async fn make_updater(
+        region: ServerRegion,
+        api_url: &str,
+        root: &Path,
+        asset_updaters: Vec<AssetUpdaterInfo>,
+    ) -> MasterUpdater {
+        local_updater(
+            &make_client(region, api_url, root, |_| {}).await,
+            asset_updaters,
+        )
+    }
+
+    async fn make_updater_with(
+        region: ServerRegion,
+        root: &Path,
+        tweak: impl FnOnce(&mut ServerConfig),
+    ) -> MasterUpdater {
+        local_updater(
+            &make_client(region, "http://127.0.0.1:1", root, tweak).await,
+            Vec::new(),
+        )
+    }
+
+    fn remote_source(region: ServerRegion, url: &str) -> RemoteMasterSource {
+        RemoteMasterSource::new(
+            region,
+            &MasterRemoteSourceConfig {
+                url: url.to_string(),
+                token: "token".to_string(),
+            },
+            crate::upstream::build_internal_http_client().unwrap(),
+        )
+    }
+
+    /// A remote-account producer as the scheduler builds it: a bare region
+    /// context (no client, no accounts) and the peer at `url`.
+    fn remote_updater(region: ServerRegion, url: &str, root: &Path) -> MasterUpdater {
+        let config = test_config(url, root, |_| {});
+        let state = Arc::new(VersionState::for_server(region, &config));
+        let ctx = RegionContext::new(
+            region,
+            config,
+            SekaiClient::build_http_client(None).unwrap(),
+            None,
+            state,
+        )
+        .unwrap();
+        MasterUpdater::new(
+            Arc::new(ctx),
+            Box::new(remote_source(region, url)),
+            None,
+            None,
+            Vec::new(),
+            None,
+            crate::ingest_engine::DEFAULT_INGEST_CONCURRENCY,
+        )
+    }
+
+    /// No splits to fetch (a Nuverse version, or a CP login without any).
+    struct NoSplits;
+
+    impl PayloadSource for NoSplits {
+        fn fetch_split<'a>(
+            &'a self,
+            api_path: &'a str,
+            _dest: &'a Path,
+        ) -> futures::future::BoxFuture<'a, Result<u64, AppError>> {
+            Box::pin(async move { Err(AppError::Internal(format!("unexpected split {api_path}"))) })
+        }
+    }
+
+    fn cp_session() -> Arc<AccountSession> {
+        Arc::new(AccountSession::new(crate::client::AccountType::CP(
+            crate::client::SekaiAccountCP {
+                user_id: "1".to_string(),
+                device_id: "device".to_string(),
+                credential: "credential".to_string(),
+            },
+        )))
     }
 
     fn version_info() -> VersionInfo {
@@ -1632,7 +1416,10 @@ mod tests {
 
         let mut no_split = login_response();
         no_split.data_version = "6.0.0.49".to_string();
-        updater.update_master_data(None, &no_split).await.unwrap();
+        updater
+            .update_master_data(&NoSplits, &no_split)
+            .await
+            .unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1640,7 +1427,7 @@ mod tests {
     async fn computes_required_updates_and_publishes_version() {
         let root = temp_dir();
         let updater = make_updater(ServerRegion::Jp, "http://127.0.0.1:1", &root, Vec::new()).await;
-        updater.client.refresh_version().await.unwrap();
+        updater.ctx.version_state().reread().await.unwrap();
         let mut login = login_response();
         login.data_version = "6.0.0.49".to_string();
         login.asset_version = "broken".to_string();
@@ -1655,9 +1442,12 @@ mod tests {
             .save_publish_and_notify(version_info(), &login, None, true)
             .await
             .unwrap();
-        assert_eq!(updater.client.version().data_version, "6.0.0.49");
+        assert_eq!(
+            updater.ctx.version_state().current().data_version,
+            "6.0.0.49"
+        );
         {
-            let headers = updater.client.identity_headers();
+            let headers = updater.ctx.version_state().headers();
             assert_eq!(headers.get("X-Data-Version").unwrap(), login.data_version);
             assert_eq!(headers.get("X-Asset-Version").unwrap(), login.asset_version);
         }
@@ -1765,7 +1555,7 @@ mod tests {
         assert_eq!(updater.login_app_version(Some(&remote(" 6.5.1 "))), "6.5.1");
         assert_eq!(updater.login_app_version(Some(&remote(""))), "");
         updater
-            .client
+            .ctx
             .version_state()
             .apply(VersionEvent::FileReread(version_info()))
             .await
@@ -2143,16 +1933,20 @@ mod tests {
     #[tokio::test]
     async fn restores_master_with_separate_cipher_and_rejects_partial_override() {
         let root = temp_dir();
-        let mut updater =
-            make_updater(ServerRegion::Tw, "http://127.0.0.1:1", &root, Vec::new()).await;
-        let client = Arc::get_mut(&mut updater.client).unwrap();
-        client.config.master_aes_key_hex = IV.to_string();
-        client.config.master_aes_iv_hex = KEY.to_string();
+        let updater = make_updater_with(ServerRegion::Tw, &root, |config| {
+            config.master_aes_key_hex = IV.to_string();
+            config.master_aes_iv_hex = KEY.to_string();
+        })
+        .await;
         let master_cipher = sekai_crypto::SekaiCryptor::from_hex(IV, KEY).unwrap();
         let body = master_cipher
             .pack(&serde_json::json!({"cards": [{"id": 640}]}))
             .unwrap();
-        assert!(client.cryptor.unpack::<serde_json::Value>(&body).is_err());
+        assert!(updater
+            .ctx
+            .cryptor()
+            .unpack::<serde_json::Value>(&body)
+            .is_err());
         let cipher = root.join("master.bin");
         std::fs::write(&cipher, body).unwrap();
         let master = root.join("master");
@@ -2164,13 +1958,12 @@ mod tests {
         let cards: serde_json::Value =
             serde_json::from_slice(&std::fs::read(master.join("cards.json")).unwrap()).unwrap();
         assert_eq!(cards[0]["id"], 640);
-        Arc::get_mut(&mut updater.client)
-            .unwrap()
-            .config
-            .master_aes_iv_hex
-            .clear();
+        let partial = make_updater_with(ServerRegion::Tw, &root, |config| {
+            config.master_aes_key_hex = IV.to_string();
+        })
+        .await;
         assert!(matches!(
-            updater
+            partial
                 .decode_master_payload(&cipher, master.to_str().unwrap())
                 .await,
             Err(AppError::CryptoError(_))
@@ -2213,7 +2006,7 @@ mod tests {
         std::fs::remove_file(master_dir.join("cards.json")).unwrap();
         let mut login = login_response();
         login.cdn_version = 1;
-        updater.update_master_data(None, &login).await.unwrap();
+        updater.update_master_data(&NoSplits, &login).await.unwrap();
         assert!(root.join("master/cards.json").exists());
         server.abort();
         // A failing download surfaces the last transport error.
@@ -2238,29 +2031,17 @@ mod tests {
         })
         .await;
         let root = temp_dir();
-        let updater = make_updater(ServerRegion::Jp, &url, &root, Vec::new()).await;
-        let session = AccountSession::new(crate::client::AccountType::CP(
-            crate::client::SekaiAccountCP {
-                user_id: "1".to_string(),
-                device_id: "device".to_string(),
-                credential: "credential".to_string(),
-            },
-        ));
+        let client = make_client(ServerRegion::Jp, &url, &root, |_| {}).await;
+        let updater = local_updater(&client, Vec::new());
+        let splits = SessionSplits::new(&client, cp_session());
         let cipher = root.join("split.bin");
-        updater
-            .download_cp_master_split(&session, "/split", &cipher)
-            .await
-            .unwrap();
+        splits.fetch_split("/split", &cipher).await.unwrap();
         assert_eq!(std::fs::read(&cipher).unwrap(), encrypted);
         let mut login = login_response();
         login.suite_master_split_path = vec!["split".to_string(), "/split".to_string()];
         std::fs::create_dir_all(root.join("master")).unwrap();
         updater
-            .download_master_files(
-                Some(&session),
-                &login,
-                root.join("master").to_str().unwrap(),
-            )
+            .download_master_files(&splits, &login, root.join("master").to_str().unwrap())
             .await
             .unwrap();
         assert!(root.join("master/events.json").exists());
@@ -2272,18 +2053,8 @@ mod tests {
             body: encrypted.clone(),
         })
         .await;
-        let remote = RemoteMasterSource::new(
-            ServerRegion::Jp,
-            &MasterRemoteSourceConfig {
-                url,
-                token: String::new(),
-            },
-            crate::upstream::build_internal_http_client().unwrap(),
-        );
-        updater
-            .download_cp_master_split_remote(&remote, "/split", &cipher)
-            .await
-            .unwrap();
+        let remote = remote_source(ServerRegion::Jp, &url);
+        remote.fetch_split("/split", &cipher).await.unwrap();
         assert_eq!(std::fs::read(&cipher).unwrap(), encrypted);
         let master_dir = root.join("master");
         std::fs::remove_file(master_dir.join("events.json")).unwrap();
@@ -2338,14 +2109,9 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let root = temp_dir();
-        let updater = make_updater(ServerRegion::Jp, &url, &root, Vec::new()).await;
-        let session = AccountSession::new(crate::client::AccountType::CP(
-            crate::client::SekaiAccountCP {
-                user_id: "1".to_string(),
-                device_id: "device".to_string(),
-                credential: "credential".to_string(),
-            },
-        ));
+        let client = make_client(ServerRegion::Jp, &url, &root, |_| {}).await;
+        let updater = local_updater(&client, Vec::new());
+        let splits = SessionSplits::new(&client, cp_session());
         let master = root.join("master");
         std::fs::create_dir_all(&master).unwrap();
         std::fs::write(master.join("dropped.json"), "[]").unwrap();
@@ -2358,7 +2124,7 @@ mod tests {
 
         // A failed split aborts the update before any pruning (or pending).
         assert!(updater
-            .update_master_data(Some(&session), &login(&["/a", "/bad"]))
+            .update_master_data(&splits, &login(&["/a", "/bad"]))
             .await
             .is_err());
         assert!(!root.join("prune-pending.json").exists());
@@ -2366,14 +2132,14 @@ mod tests {
         // First complete dump over two splits: the union is kept and the
         // missing table only becomes pending.
         updater
-            .update_master_data(Some(&session), &login(&["/a", "b"]))
+            .update_master_data(&splits, &login(&["/a", "b"]))
             .await
             .unwrap();
         assert!(master.join("dropped.json").exists());
         assert!(root.join("prune-pending.json").exists());
         // Missing again from the next complete dump: deleted.
         updater
-            .update_master_data(Some(&session), &login(&["/a", "b"]))
+            .update_master_data(&splits, &login(&["/a", "b"]))
             .await
             .unwrap();
         for name in ["a.json", "b.json", "c.json", "d.json", "notes.txt"] {
@@ -2385,7 +2151,7 @@ mod tests {
         // A dump far smaller than the directory trips the guard: the update
         // succeeds but nothing is deleted.
         updater
-            .update_master_data(Some(&session), &login(&["/a"]))
+            .update_master_data(&splits, &login(&["/a"]))
             .await
             .unwrap();
         for name in ["a.json", "b.json", "c.json", "d.json", "dropped.json"] {
@@ -2405,17 +2171,16 @@ mod tests {
             })
             .await;
             let root = temp_dir();
-            let mut updater =
-                make_updater(ServerRegion::Jp, "http://127.0.0.1:1", &root, Vec::new()).await;
-            Arc::get_mut(&mut updater.client)
-                .unwrap()
-                .config
-                .master_sync
-                .notify
-                .push(crate::config::MasterSyncPeer {
-                    url,
-                    token: "secret".to_string(),
-                });
+            let updater = make_updater_with(ServerRegion::Jp, &root, |config| {
+                config
+                    .master_sync
+                    .notify
+                    .push(crate::config::MasterSyncPeer {
+                        url,
+                        token: "secret".to_string(),
+                    });
+            })
+            .await;
             updater.notify_sync_peers("data").await;
             server.abort();
             std::fs::remove_dir_all(root).unwrap();
@@ -2496,16 +2261,9 @@ mod tests {
             })
             .await;
             let root = temp_dir();
-            let mut updater = make_updater(ServerRegion::Cn, &url, &root, Vec::new()).await;
-            updater.client.refresh_version().await.unwrap();
-            updater.remote_source = Some(RemoteMasterSource::new(
-                ServerRegion::Cn,
-                &MasterRemoteSourceConfig {
-                    url,
-                    token: "token".to_string(),
-                },
-                crate::upstream::build_internal_http_client().unwrap(),
-            ));
+            // As the scheduler builds it: no client for the region.
+            let updater = remote_updater(ServerRegion::Cn, &url, &root);
+            updater.ctx.version_state().reread().await.unwrap();
             updater.check_update().await;
             assert!(root.join("master/cards.json").exists());
             let cn = ("region", "cn");
@@ -2527,11 +2285,12 @@ mod tests {
             assert_eq!(persisted.cdn_version, 160);
             assert_eq!(persisted.app_version, expected_version, "{remote_version}");
             assert_eq!(persisted.app_hash, expected_hash, "{remote_version}");
-            // The running client logs in with what the file now says.
-            let headers = updater.client.identity_headers();
+            // The region's identity follows what the file now says.
+            let state = updater.ctx.version_state();
+            let headers = state.headers();
             assert_eq!(headers.get("X-App-Version").unwrap(), expected_version);
             assert_eq!(headers.get("X-App-Hash").unwrap(), expected_hash);
-            assert_eq!(updater.client.version().app_version, expected_version);
+            assert_eq!(state.current().app_version, expected_version);
             server.abort();
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -2620,15 +2379,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = temp_dir();
-        let mut updater = make_updater(ServerRegion::Cn, &url, &root, Vec::new()).await;
-        updater.remote_source = Some(RemoteMasterSource::new(
-            ServerRegion::Cn,
-            &MasterRemoteSourceConfig {
-                url,
-                token: "token".to_string(),
-            },
-            crate::upstream::build_internal_http_client().unwrap(),
-        ));
+        let updater = remote_updater(ServerRegion::Cn, &url, &root);
         let count =
             |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
         let cn = ("region", "cn");
@@ -2768,13 +2519,93 @@ mod tests {
         assert_eq!(existing["appHash"], "pushed-hash");
     }
 
+    /// A producer on this node's own accounts: the version check logs in
+    /// through `LocalAccounts` (`probe_login`), and the version's splits are
+    /// downloaded with the session that check used.
+    #[tokio::test]
+    async fn check_update_runs_the_local_cp_pipeline_on_the_checked_session() {
+        let cryptor = sekai_crypto::SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let login = cryptor
+            .pack(&serde_json::json!({
+                "sessionToken": "checked-session",
+                "dataVersion": "6.0.0.49",
+                "assetVersion": "6.0.0.1",
+                "assetHash": "stale-asset-hash",
+                "suiteMasterSplitPath": ["suite/master/1"],
+            }))
+            .unwrap();
+        let master = cryptor
+            .pack(&serde_json::json!({"cards": [{"id": 1}]}))
+            .unwrap();
+        let logins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let split_tokens = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let app = Router::new().fallback({
+            let (logins, split_tokens) = (logins.clone(), split_tokens.clone());
+            move |method: axum::http::Method,
+                  uri: axum::http::Uri,
+                  headers: axum::http::HeaderMap| {
+                let (logins, split_tokens) = (logins.clone(), split_tokens.clone());
+                let (login, master) = (login.clone(), master.clone());
+                async move {
+                    let body =
+                        if method == axum::http::Method::PUT && uri.path() == "/api/user/1/auth" {
+                            logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            login
+                        } else {
+                            assert_eq!(uri.path(), "/api/suite/master/1");
+                            split_tokens
+                                .lock()
+                                .unwrap()
+                                .push(headers["x-session-token"].to_str().unwrap().to_string());
+                            master
+                        };
+                    Response::builder()
+                        .header("content-type", "application/octet-stream")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = temp_dir();
+        let client = make_client(ServerRegion::Jp, &url, &root, |_| {}).await;
+        std::fs::write(
+            root.join("accounts/1.json"),
+            r#"{"userId":"1","deviceId":"d","credential":"c"}"#,
+        )
+        .unwrap();
+        client.init().await.unwrap();
+        let updater = local_updater(&client, Vec::new());
+        let capture = crate::telemetry::testing::capture();
+
+        updater.check_update().await;
+        assert!(root.join("master/cards.json").exists());
+        let count = logins.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(count, 2, "the startup login and the version check");
+        assert_eq!(*split_tokens.lock().unwrap(), vec!["checked-session"]);
+        let persisted: VersionInfo =
+            sonic_rs::from_slice(&std::fs::read(root.join("version.json")).unwrap()).unwrap();
+        assert_eq!(persisted.data_version, "6.0.0.49");
+        assert_eq!(
+            capture.gauge(
+                crate::telemetry::names::MASTER_LAST_RESULT,
+                &[("region", "jp"), ("result", "ok")]
+            ),
+            Some(1.0)
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn check_update_returns_cleanly_without_session_or_version_file() {
         let root = temp_dir();
         let capture = crate::telemetry::testing::capture();
         let updater = make_updater(ServerRegion::Jp, "http://127.0.0.1:1", &root, Vec::new()).await;
         updater.check_update().await;
-        std::fs::remove_file(&updater.client.config.version_path).unwrap();
+        std::fs::remove_file(&updater.ctx.config().version_path).unwrap();
         updater.check_update().await;
         let jp = ("region", "jp");
         assert_eq!(

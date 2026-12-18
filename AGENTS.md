@@ -16,7 +16,8 @@ Cargo.toml                 – [workspace] (members, shared [workspace.package] 
                              [workspace.dependencies], release profile) + the app package
 crates/
   sekai-core/              – Domain types every role shares; no client, HTTP or DB deps:
-    region.rs              – ServerRegion and ServerRegion::ALL (the one all-regions list)
+    region.rs              – ServerRegion and ServerRegion::ALL (the one all-regions list),
+                             ProtocolFamily (Cp / Nuverse) and ServerRegion::family
     version.rs             – VersionInfo (version file), AppInfo, AppIdentity,
                              compare_version / cmp_version, effective_app_version
     manifest.rs            – MasterManifest(+File), manifest_content_hash (contentHash
@@ -51,6 +52,8 @@ crates/
                              RequireCapability tower layer (runs before body extraction)
     client.rs              – InternalClient: the only way a node calls a peer's /internal
                              (bearer, x-haruki-internal-proto header, typed CallError)
+    gate.rs                – GateReason (identity / route) and GATE_HEADER (x-haruki-gate):
+                             the login gate verdict on a relayed call's error envelope
     tests/client.rs        – The client against a stand-in peer (sent bytes, every reply shape)
 src/
   main.rs                  – App bootstrap (config, public + optional internal listener,
@@ -101,11 +104,57 @@ src/
                              src/testdata/wire/ (DTOs, envelopes, handler responses), plus
                              capability tokens, auth-before-body and the protocol header
   client/
-    sekai_client.rs        – Core game client (login, encrypted API calls, retry)
+    context.rs             – RegionContext: a region apart from its accounts (settings,
+                             protocol, API and master cipher, schema bundle, default HTTP
+                             client, VersionState); a SekaiClient is built on one, the
+                             master producer takes one instead of a client
+    sekai_client.rs        – SekaiClient: the struct, its construction and accessors; one
+                             module per concern below (fields stay private to these;
+                             outside the client use the accessors: `region()`, `config()`,
+                             `context()`, `cryptor()`, `egress_status()`, ...)
+    sekai_client/identity.rs – The identity/cookie headers a call is sent with
+    sekai_client/accounts.rs – Session pool: account reloads, account watcher/pollers,
+                             session selection
+    sekai_client/calls.rs  – One game call through GameTransport (`send_api`, Target) and
+                             the decoding of its answer
+    sekai_client/login.rs  – Serving login (gate, standby probes), version-check login
+                             (`probe_login`), Nuverse login metadata
+    sekai_client/failover.rs – Standby probes after route failures, operator switch,
+                             failback monitor
+    sekai_client/game_api.rs – Game API entry points (decoded GET/POST, raw relay GET)
+    sekai_client/images.rs – CP images/blobs, Nuverse photos and housing thumbnails
+    sekai_client/tests.rs  – The client's stub-server tests
+    sekai_client/tests/protocol_wire.rs – Golden request transcripts of a CP and a Nuverse
+                             client (method, path, headers, body digest per request)
+    sekai_client/tests/cluster.rs – Fault injection across a primary and a standby node
+                             (restart, partition, ping-pong, relogin storm, identity and IP-ban
+                             gates), judged by login counts
+    sekai_client/recovery.rs – RecoveryDriver<M>: the one recovery state machine for
+                             decoded and raw game calls (ResponseMode Decoded / Raw),
+                             classify_status (the one game status table), relogin /
+                             cookie / 426 recoveries
+    protocol.rs            – Protocol trait (Cp, Nuverse; `for_region`): everything that
+                             differs between the publisher families (login request/response,
+                             version metadata, master source, API paths, images, restore,
+                             account format, empty assetHash)
     egress.rs              – EgressPool: per-region egress routes, differential
-                             standby probe, login gate, failback
+                             standby probe, login gate (and its GateReason), failback
+    login_budget.rs        – LoginBudget: the per-region token bucket rationing relogins
+                             (`servers.<region>.login_rate`)
+    transport.rs           – GameTransport: the one place a request to the game API host
+                             is built and sent (identity + configured headers, device id,
+                             session token, token rotation, route-alive report, the
+                             per-route request metric)
     account.rs             – CP and Nuverse account types, SekaiAccount trait
-    session.rs             – AccountSession with per-account API locking
+    credentials.rs         – CredentialSource: where a region's accounts come from
+                             (LocalFiles, PushedSet on a standby, ProviderSource), each
+                             owning load/reload, login credential, call decoration and
+                             login-failure classification; account file parsing, the
+                             pushed-set store (SYNCED_ACCOUNTS_FILE)
+    account_provider.rs    – External account provider HTTP client and the per-account
+                             Provider credential state (revision, deferral)
+    session.rs             – AccountSession with per-account locking: ApiGuard (proof the
+                             api lock is held) and LoginGuard (login lock, api lock under it)
     helper.rs              – CookieHelper, VersionHelper (standalone file reader kept for lib
                              users; unused by the service), response body streaming; re-exports
                              the version types and AppError wrappers of the version comparison
@@ -127,7 +176,12 @@ src/
     scheduler.rs           – Cron jobs: cookie refresh, master update (local or
                              remote-account), master sync poll; warns that the old
                              app-hash polling settings are ignored
-    master.rs              – MasterUpdater: version check, download, git push, DB ingest
+    master.rs              – MasterUpdater: version check, download, git push, DB ingest;
+                             takes a RegionContext and a VersionSource, never a client
+    master_source.rs       – VersionSource / PayloadSource: where the producer's version
+                             check and CP master splits come from (LocalAccounts +
+                             SessionSplits on this node's accounts, RemoteMasterSource on a
+                             peer's)
     master_fixture_tests.rs – Byte-equality harness of the decoder on private real
                              payloads (`HARUKI_MASTER_FIXTURES_DIR`, docs/master-fixtures.md)
     account_sync.rs        – Master-side account push to standby nodes
@@ -232,10 +286,26 @@ shares. Rules:
 - A new crate goes into `members`/`default-members` in the root `Cargo.toml`, is copied by the
   Dockerfile (`COPY crates ./crates`, already covering `crates/`) and gets `publish = false`
 
-### Server Regions & Protocols
+### Server Regions & Protocols (`client/protocol.rs`)
 - **CP servers** (Jp, En): Use cookies, JWT credentials, `PUT` login, direct AES-encrypted responses
 - **Nuverse servers** (Tw, Kr, Cn): Use access tokens, `POST` login, CDN-based master data, flat array responses that need restoration
-- Branch with `ServerRegion::is_cp_server()`
+- A region's family is a fact of the region (`ServerRegion::family()` → `ProtocolFamily`),
+  never configured. What differs between the families is a method of the `Protocol` trait
+  (`Cp`, `Nuverse`), reached with `protocol::for_region(region)` or `SekaiClient::protocol()`:
+  the login request (`login_request`), the user id a login reports (`login_user_id`), whether a
+  login carries its versions (`login_carries_versions`, `login_carries_version_metadata`), the
+  login metadata endpoint (`metadata_path`), schema restoration (`uses_schema_bundle`,
+  `restore_api`, `master_schema`), the master source and payloads (`master_source`,
+  `master_payloads`), API path variants (`ranking_border_path`), image access (`mysekai_photo`,
+  `housing_thumbnail`, `profile_card_thumbnail`, `music_score`), account file format
+  (`parse_account`, `login_needs_user_id`), the account provider (`supports_account_provider`)
+  and the version file's empty `assetHash` rule (`empty_asset_hash_is_valid`)
+- Never branch on the family elsewhere: add a `Protocol` method instead (a test in
+  `tests/module_boundaries.rs` rejects `is_cp_server(` anywhere in `src/`; the method stays on
+  `ServerRegion` for library users). The protocol describes requests and decisions; sending
+  stays with the client and `GameTransport`. `client::sekai_client::tests::protocol_wire` pins
+  every request a CP and a Nuverse client send (method, path and query, headers, body digest):
+  a failure there is a change to what the game servers see
 
 ### Data Flow (Game API Call)
 1. `RegionRouter` picks a target in ascending priority order (local client at
@@ -243,18 +313,111 @@ shares. Rules:
    an open circuit breaker
 2. Local target: select account session (round-robin), serialize request body →
    MessagePack → AES-128-CBC encrypt, send HTTP with session token + headers
-   through the region's active egress route (see "Egress Failover")
+   through the region's active egress route (see "Egress Failover" and "Game Transport")
 3. Remote target: forward via the peer's `POST /internal/sekai-api` (the peer
    executes on its local client only, so forwarding cannot loop)
 4. Receive encrypted response → AES decrypt → MessagePack → JSON
 5. Return ordered JSON to API caller
+
+### Game Transport (`client/transport.rs`)
+Every request to a region's game API host goes out through `GameTransport::send`: game API
+calls (decoded and raw, CP master splits and `/internal/game-stream` included), logins and
+standby/failback probes, the Nuverse login metadata, CP images and blobs. Rules:
+
+- Never build a game-host request anywhere else (no `http_client` / route client
+  `.get()`): headers, token rotation, route reporting and
+  `haruki_sekai_game_http_requests_total` would be missed. CDN downloads, public
+  thumbnails, cookies and the account provider are not game-host traffic and keep their
+  own clients
+- `send` applies the headers in one order: identity (from `VersionState`; `Exchange::Metadata`
+  sends only `X-App-Version` / `X-App-Hash` and drops configured data/asset version headers),
+  configured headers and the JP cookie (never a configured `x-request-id`, nor a configured
+  `device_id` when a Provider device id is given), `device_id`, `X-Session-Token`, a fresh
+  `X-Request-Id`. A login by credential (`Exchange::CredentialLogin`, a Provider login)
+  carries no session token
+- It stores the response's rotated session token for every exchange except a login by
+  credential (the client reads its token from the response itself), and reports an HTTP answer to a
+  game call or image on the active route (`note_route_alive`). Login verdicts
+  (`note_login_success` / `note_failure`, standby probes) and a call that got no answer
+  (`handle_route_failure`) stay with the client, which can log in through other routes
+- Game calls and CP images go through `SekaiClient::send_api` (`Target::Api` / `Target::Image`):
+  the account's api lock is held from before the token is read (`Sent`) until the response
+  headers are in, so the token the response rotates is stored before the next call on the
+  account reads it; a game-call GET is retried once on a network failure. Logins and metadata
+  reads take an `ApiGuard` (the proof the caller holds the api lock) and read the session from it
+- CP images are reachable without auth (the public image routes), so they must never crowd
+  out game calls: `get_cp_image` takes the account's image slot (`AccountSession::lock_image`)
+  before queueing for the api lock (at most one image in front of a game call per account), is
+  tried once (no retry) and gets its headers within `IMAGE_HEADER_TIMEOUT` (10 s); the body is
+  read after the lock is released. A game call waits behind at most one image, for at most
+  that long
+- The transport is a borrowed view built per call (`SekaiClient::transport`), so it always
+  sees the client's current `egress` pool and `headers`
+
+### Game-Call Recovery (`client/sekai_client/recovery.rs`)
+Every game call that recovers goes through `RecoveryDriver<M>`: decoded calls
+(`get_game_api`, `post_game_api_body`, mode `Decoded`) and raw GETs (`get_game_api_raw`: CP
+master splits, `/internal/game-stream`; mode `Raw`). Rules:
+
+- One status table, `classify_status(status, content_type)`, for every game response (decoded
+  and raw calls, logins, the login metadata). 200/400/404/409 octet-stream are answers;
+  403/426 octet-stream and XML-403 are recovered (relogin, version refresh + relogin, cookie
+  refresh); 503 is `UnderMaintenance` whatever the type; a status the game never sends (a
+  proxy's 502/504/429) is `InvalidHttpStatus`, a target fault, so routers fail over (the
+  standby also covers primary IP bans); anything else is `Unknown` with the body. Never
+  classify a game response anywhere else
+- A mode decides only what it reads: `Decoded` reads the body whole before classifying;
+  `Raw` returns an answer unread and reads a rejection's body only for the message, within
+  the header bound
+- Recoveries are the same on both paths: the `Sent` single-flight check, futility (one
+  relogin per request and error kind), and the gate-aware 426 branch (a relogin refused with
+  426 waits `UPGRADE_RETRY_WAIT` (10 s) and logs in once more, unless the login gate is
+  closed: then it fails at once)
+- A failed relogin (a recovery's, or the login before a session's first use) reports
+  `UnderMaintenance` when the game is in maintenance (`relogin_failure`), and otherwise the
+  class of the rejection it recovered from (`SessionError` / `UpgradeRequired`). Maintenance
+  is not a target fault: routers return it instead of falling back to a node that would be
+  in maintenance too. Never collapse it again, and never narrow the other relogin failures:
+  they must keep triggering the standby fallback
+
+### Credential Sources (`client/credentials.rs`)
+A region client gets its accounts from one `CredentialSource`, chosen from its config by
+`credentials::for_server`: `ProviderSource` (`account_provider: external`, never a
+standby), `PushedSet` (`ServerConfig::is_standby`: `account_sync.receive` on local
+accounts) or `LocalFiles`. Rules:
+
+- The client never branches on the account kind (`session.provider()`,
+  `account_sync.receive`): it asks its source. Loading and reloading (`load`: file sources
+  read the directory, a Provider re-reads every session's credential in place), the
+  storage setup (`prepare`), pushes (`import`, standby only; `export`), updates (`updates`:
+  directory watcher or Provider polling), first use (`first_use`: a Provider logs in under
+  the call's api lock), the login credential (`login_credential`: payload, device id and
+  `LoginStyle`: `Session` for file accounts, `Credential` for a Provider, which sends no
+  session token, accepts only a 200 and takes its token from the response; never inferred
+  from the device id), the photo-read recovery (`recovers_photo_reads`: only a Provider's
+  MySekai photo read goes through the recovery driver; file accounts read it with one call),
+  the per-call check and device id (`decorate_call`), and login-failure classification
+  (`classify_login_failure`: a Provider 403/500 is `LoginFailure::Credential`, re-read,
+  retried once with a different fingerprint, deferred when it stays rejected)
+- `logs_in_at_load` is false for `PushedSet` (a standby never logs in at load: the master
+  is logged in with the same accounts) and for `ProviderSource` (logs in on first use)
+- A reload keeps the session of every unchanged account (`AccountSession::loaded_from`, the
+  account as loaded, whatever a login changed since), token included; new and changed
+  accounts get new sessions, removed ones leave the pool. Only `LocalFiles` logs in at a
+  reload: new sessions and kept ones without a usable login. A reload resets the login gate
+  and futility verdict only when the set changed or a session has to log in. So the account
+  watcher's reload right after a push (the standby's "double reload") changes nothing (the
+  gate included), and an unrelated file edit does not log every account in again
+- Account file formats, the pushed set's 0600 atomic write and the export order (files
+  sorted by path) are unchanged; a new source implements the trait and is picked in
+  `for_server`
 
 ### Version Identity (`client/version_state.rs`)
 A region's version identity is the version file (`servers.<region>.version_path`), the state
 last applied from it and the identity request headers (`X-App-Version`, `X-App-Hash`,
 `X-Data-Version`, `X-Asset-Version`). One `VersionState` per region and node owns all three
 (`AppState::version_states`; a served region's is its client's, a remote-account producer's
-headless client shares the region's, a registry or peer-only region has a standalone one).
+`RegionContext` shares the region's, a registry or peer-only region has a standalone one).
 Nothing else writes the file or the identity headers. Rules:
 
 - Every writer calls `VersionState::apply(VersionEvent)`: persist (under the region's version
@@ -282,6 +445,7 @@ Nothing else writes the file or the identity headers. Rules:
   construction and is replaced by the first apply). Read them with `identity_headers()` /
   `wire_header(name)`, the applied state with `version()`
 - A state belongs to one client (`SekaiClient::with_version_state`; a second attach fails).
+  A `RegionContext` built without a client (the remote-account producer) attaches nothing.
   Never hold its lock outside `VersionState`
 - File formats are unchanged; `VersionHelper` is a standalone reader kept for library users
 
@@ -317,8 +481,9 @@ thumbnails keep the node's default client. Rules to keep when touching this code
 - Call failures (no HTTP response) and login failures are separate streaks. Any HTTP
   answer clears the call streak; a login that never reached the game (`NetworkError`)
   never closes the gate; on a single-route region call failures are not counted at all
-- Version-check logins (the producer's `login_with_version_refresh`, `/internal/login-probe`) go
-  through `probe_login_locked`, never `login_locked`: a failure is logged and counted
+- Version checks (the producer's every-minute check, `/internal/login-probe`) call
+  `SekaiClient::probe_login`, never `login` (`login_locked` is private): it holds the api lock
+  for the whole check and logs in through `probe_login_locked`. A failure is logged and counted
   (`haruki_sekai_version_probe_logins_total`) but never enters the failure streak, probes no
   standby and never closes the gate. The gate rations them like any login (`check_gate`): closed,
   it fails them fast; expired, the check is the half-open probe and re-arms it with a doubled
@@ -326,16 +491,53 @@ thumbnails keep the node's default client. Rules to keep when touching this code
   success is reported like any login (a login-caused gate reopens, a futility gate does not); a
   Provider account rejected with 403/500 after its re-read is deferred (`defer_provider_login`)
   as on a serving login
-- Lock order is `login_lock` then `api_lock` wherever both are held (`egress_tick`, the
-  metadata fetch inside a recovery). No parking_lot guard is held across an `.await`
+- A check login refused with 426 recovers inside `probe_login` (never re-implement it in a
+  caller): re-read the version file, log in once more and adopt that login's data/asset versions
+  (a CP login's own, a Nuverse one's from the login metadata read the check does anyway), so
+  serving calls do not each hit the same 426. It counts no futility and never waits
+  `UPGRADE_RETRY_WAIT`: a second 426 fails the check, and the next one comes within a minute. A
+  Provider account's login before first use (`send_api`) recovers a 426 the same way
+  (`adopt_login_versions_locked`)
+- Lock order is `login_lock` then `api_lock` wherever both are held (`ensure_logged_in`, the
+  recoveries, `handle_route_failure`, `egress_tick`, the metadata fetch inside a recovery). The
+  types carry it: both are taken as `session.lock_login()` then `LoginGuard::lock_api()`, the
+  api guard borrows the login guard (so it is released first), and every login or metadata read
+  takes an `&ApiGuard` and reads its session from it. Never call `lock_login` while holding an
+  `ApiGuard`. The Provider first-use login in `send_api` and the version check hold only the api
+  lock. No parking_lot guard is held across an `.await`
 - A switch invalidates every other session (`needs_login`); they log in through the
   new route before their next call. Tokens are never reused across routes
 - `reload_accounts` drops an account only when another account logged in and its own
   error is not transient. When every login fails the accounts are kept: the cause is
-  the route or the identity, and an empty pool would need a restart
+  the route or the identity, and an empty pool would need a restart. Kept sessions that
+  are logged in are not logged in again; when only the reload's own logins leave the
+  decision open (a non-transient failure, no success), kept sessions log in one at a time
+  until one succeeds, as the witness the rule needs. The witnesses stop when the gate is
+  closed or one fails transiently (the open decision keeps every account). Whenever the
+  route moved during the reload's logins (a witness's failure can complete the streak and
+  switch), every failed login is retried on the new route before anything is judged
 - Failback (`egress_failback: auto`) probes the primary with one login every 30 min,
   doubling to 6 h; `PUT /internal/egress {server, egress?, hold?}` switches or holds a
   route without a restart, `GET /internal/egress` reports every region
+- A closed gate carries a `GateReason`: `Identity` only when a standby route's probe login
+  was refused by the game with 426 (`Evaluation::note_refused_elsewhere`), `Route`
+  otherwise (single route, standbys unreachable or resting, a 403 through another route,
+  futility). A 403 is never identity evidence: the game refuses an egress IP with 403 too,
+  and relays can share a ban a standby node's IP does not. It only moves from `Route` to
+  `Identity` while the gate stays closed. `gate_reason()` is `None` once the gate refuses
+  nothing; `GET /internal/egress` shows it as `gateReason` (`/health` does not).
+  `gate_reason_for(error)` is what a relayed error's `x-haruki-gate` carries: the verdict
+  only for a login-class error (`SessionError`, `UpgradeRequired`), the class the gate
+  refuses with; any other error fails over at the peer as before
+- Relogins are rationed by the region's `LoginBudget` (`servers.<region>.login_rate`, on by
+  default: burst 2 × accounts (at least 10), 6 per minute; `per_minute: 0` turns it off with a
+  startup warning, a negative or non-finite value fails config loading). `login_locked(api, LoginCause)`:
+  `Relogin` (recoveries, logins before first use, the Provider first use) takes a token after
+  the gate check and, with none left, fails with `SessionError` without sending or judging
+  anything; `Load` (`login`: startup, reloads, witnesses) is never refused. Version checks
+  (`probe_login_locked`) take no token: their every-minute schedule bounds them and serving
+  relogins draining the bucket must not starve the producer. Standby and failback probes
+  (`login_via`) are not rationed. Never add a login path that bypasses both the gate and the budget
 - `/health` lists local regions (`sessions`, `egress`, `primary`, `gated`,
   `lastSuccessAt`) and reports `status: degraded` when one has no sessions or is gated.
   It also lists each region router's targets (`routers`: name, priority, kind, breaker,
@@ -357,9 +559,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `account_sync.peers` (`POST /internal/accounts`). There is no endpoint that returns
   credentials, so a leaked internal token cannot be used to read accounts. Never log
   account JSON
-- A standby (`account_sync.receive`) loads only `<account_dir>/synced-accounts.json`
-  (owner-only, written atomically), ignores other account files, and does not log in at
-  load: the same account logged in on two nodes displaces the other's session. Its
+- A standby (`account_sync.receive`, `PushedSet`) loads only
+  `<account_dir>/synced-accounts.json` (owner-only, written atomically), ignores other
+  account files, and does not log in at load: the same account logged in on two nodes
+  displaces the other's session. A reload keeps the sessions of unchanged accounts with
+  their logins. Its
   sessions log in on first use, which happens only when its router cannot hand the call
   to the master (`upstreams` entry with a priority below `local_priority`)
 - An empty pushed set and a set with an invalid account are refused whole. The one
@@ -376,7 +580,12 @@ See `docs/failover.md` for the three roles and their config. Rules:
   in, and the standby may need it while it serves through a primary IP ban).
   `is_standby` is false on an external `account_provider` (receive has no effect there). The standby's own fallback is its router's
   `TargetKind::Local`, which calls the client directly and never passes the guard; keep it
-  that way. Check new `/internal` endpoints that log in or touch sessions against it.
+  that way. A relayed call's error envelope (`sekai-api`, `sekai-image`) carries the
+  answering node's gate verdict in `x-haruki-gate` (`api::internal::relayed_error_response`);
+  a router does not hand a target fault on when the verdict is `identity` (`upstream::Failure`,
+  outcome `identity_gate`), so a standby stays out while the master is gated for a shared
+  cause. `route`, no header, and an unreachable master fail over as before (the standby also
+  covers master IP bans): never widen `identity` beyond refusals seen through another route. Check new `/internal` endpoints that log in or touch sessions against it.
   `Config::forwarding_to_standby` warns at startup when a master's `upstreams` or
   `master_remote_source` points at its own `account_sync.peers`
 - A session records the egress epoch of its last login (`mark_logged_in(epoch)`);
@@ -450,7 +659,11 @@ See `docs/failover.md` for the three roles and their config. Rules:
 - Remote-account master production: a node with `master_remote_source.url` runs
   the region's master pipeline locally but borrows a peer's accounts for the
   login probe and (CP) the encrypted master-split fetch, relayed as untouched
-  bytes via `/internal/game-stream`
+  bytes via `/internal/game-stream`. It builds no `SekaiClient` for the region: the
+  producer runs on a `RegionContext` (settings, cipher, schema, the default HTTP client
+  for the Nuverse CDN, the region's shared `VersionState`) and the `RemoteMasterSource`
+  as its `VersionSource`/`PayloadSource`; a local producer uses `LocalAccounts`
+  (`probe_login`, then the splits on the same session through `SessionSplits`)
 - App identity is not polled on a node: it arrives via `POST /internal/app-identity`
   (`src/api/internal.rs`; sekai-apphash, or the registry's `PUT /v1/app`), which writes
   unconditionally, reloads the login headers and, on a change, notifies the region's
@@ -684,6 +897,9 @@ See `docs/failover.md` for the three roles and their config. Rules:
   `upstream::tests::app_error_kinds_match_the_wire_table` means a wire change. Make it additive
   (new optional fields) and update the fixture on purpose; never edit a fixture to make an
   unintended change pass
+- `client::sekai_client::tests::protocol_wire` is the game-facing equivalent: the golden
+  request transcripts of a CP and a Nuverse client. Update them only for an intended change to
+  what the game servers see, and say so in the commit
 - Router-level behaviour (auth, `/internal` gating) is tested through
   `create_router(state).oneshot(...)`; `test_support` has a fake Redis, a fake peer node and a
   bare `AppState`
@@ -784,6 +1000,8 @@ the current `v3.24` index.
    only when the whole path is content hashes (`ImageKind::content_addressed`: the music score).
    Thumbnails are keyed by an object id that may survive an edit, so they are never kept. Never
    add per-user data to that cache; the mysekai route stays authenticated and uncached
+   A CP fetch shares the bot account with game calls; see "Game Transport" for how images are
+   kept from holding them up (one image slot per account, one attempt, 10 s header bound)
 
 ### Adding a New Error Variant
 1. Add variant to `AppError` enum in `src/error.rs`

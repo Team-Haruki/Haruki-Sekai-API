@@ -7,6 +7,8 @@
 //!   layer that enforces them before a handler extracts its body
 //! - [`client`]: [`InternalClient`], the only way a node calls another
 //!   node's `/internal` endpoints
+//! - [`gate`]: the login gate verdict a node adds to a relayed call's error
+//!   ([`GATE_HEADER`])
 //!
 //! Transport conventions every endpoint keeps: a non-2xx status means the
 //! node itself failed (or refused the caller); a request or game failure is
@@ -17,11 +19,13 @@
 pub mod auth;
 pub mod client;
 pub mod dto;
+pub mod gate;
 pub mod paths;
 
 pub use auth::{Capability, CapabilityTokens, InternalAuth, RequireCapability};
 pub use client::{CallError, GameStream, InternalClient, RemoteError};
 pub use dto::*;
+pub use gate::{GateReason, GATE_HEADER};
 
 /// Request header naming the protocol revision the caller speaks. Sent on
 /// every [`InternalClient`] request; receivers accept requests without it

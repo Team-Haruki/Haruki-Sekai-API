@@ -78,6 +78,22 @@ fn envelope_response(envelope: &InternalApiResponse) -> Response {
     }
 }
 
+/// The error envelope of a call this node relayed for a peer
+/// (`sekai-api`, `sekai-image`), with the region's login gate verdict in
+/// `x-haruki-gate` while the gate is closed and the error is login-class
+/// (`SekaiClient::gate_reason_for`): the peer's router fails over on it
+/// unless the verdict is `identity` (`sekai_internal::gate`).
+fn relayed_error_response(client: &SekaiClient, e: &AppError) -> Response {
+    let mut response = envelope_response(&error_envelope(e));
+    if let Some(reason) = client.gate_reason_for(e) {
+        response.headers_mut().insert(
+            sekai_internal::GATE_HEADER,
+            axum::http::HeaderValue::from_static(reason.as_str()),
+        );
+    }
+    response
+}
+
 fn error_envelope(e: &AppError) -> InternalApiResponse {
     let status = match e {
         AppError::Unknown { status, .. } => Some(*status),
@@ -180,14 +196,14 @@ pub async fn post_sekai_api(
 
     match result {
         Ok((data, status)) => envelope_response(&InternalApiResponse::data(Some(status), data)),
-        Err(e) => envelope_response(&error_envelope(&e)),
+        Err(e) => relayed_error_response(client, &e),
     }
 }
 
 pub use sekai_internal::EgressSwitchRequest;
 
 fn egress_report(client: &SekaiClient) -> JsonValue {
-    let mut report = serde_json::to_value(client.egress.status()).unwrap_or(JsonValue::Null);
+    let mut report = serde_json::to_value(client.egress_status()).unwrap_or(JsonValue::Null);
     if let Some(object) = report.as_object_mut() {
         object.insert("sessions".to_string(), client.session_count().into());
     }
@@ -230,7 +246,7 @@ pub async fn put_egress(
     let result = match (req.egress.as_deref(), req.hold) {
         (Some(name), hold) => client.switch_egress(name, hold),
         (None, Some(hold)) => {
-            client.egress.set_hold(hold);
+            client.hold_egress(hold);
             Ok(())
         }
         (None, None) => Err(AppError::ParseError(
@@ -302,27 +318,13 @@ pub async fn post_login_probe(
     let Some(session) = client.get_session() else {
         return envelope_response(&error_envelope(&AppError::NoAccountError));
     };
-    // Hold the account's api lock for the whole login: the probe rotates the
-    // one-time session token, so racing an in-flight serving request on the
-    // same account would invalidate that request's token mid-call and force a
-    // relogin retry. Serializing here keeps probe ticks invisible to serving.
-    let _api_guard = session.lock_api().await;
-    // Mirror the master updater's own login recovery: a 426 means the version
-    // file moved on, so refresh it and retry once.
-    // A version-check login: it never counts against this node's serving
-    // egress route or closes its login gate (`probe_login_locked`).
-    let login = match client.probe_login_locked(&session).await {
-        Ok(r) => Ok(r),
-        Err(AppError::UpgradeRequired) => match client.refresh_version().await {
-            Ok(()) => client.probe_login_locked(&session).await,
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
-    };
-    let login = match login {
-        Ok(login) => client.resolve_login_version_metadata(&session, login).await,
-        Err(e) => Err(e),
-    };
+    // The client's version check: the account's api lock is held for the
+    // whole check (it rotates the one-time session token, so this keeps probe
+    // ticks invisible to serving requests on the same account), a 426
+    // re-reads the version file and logs in once more, and a failure never
+    // counts against this node's serving egress route or closes its login
+    // gate.
+    let login = client.probe_login(&session).await;
     let probe = match login {
         Ok(login) => {
             // Report the identity this login actually used (post-426 refresh
@@ -537,7 +539,7 @@ pub async fn post_sekai_image(
             bytes,
         )
             .into_response(),
-        Err(e) => envelope_response(&error_envelope(&e)),
+        Err(e) => relayed_error_response(client, &e),
     }
 }
 
@@ -1238,7 +1240,7 @@ mod tests {
         )
         .await;
         assert_eq!(switched["ok"], true, "{switched}");
-        assert!(client.egress.status().hold, "the switch was applied");
+        assert!(client.egress_status().hold, "the switch was applied");
         let report =
             json_body(call(&app, "GET", paths::EGRESS, serde_json::Value::Null).await).await;
         assert_eq!(report["ok"], true);

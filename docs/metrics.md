@@ -66,7 +66,8 @@ event happened since.
 | `haruki_sekai_login_success_total` | counter | `region` | Logins the game accepted |
 | `haruki_sekai_login_failures_total` | counter | `region`, `reason` | Failed logins. `reason` is the error kind (`session_error` for a CP login refused with 403, `upgrade_required`, `network`, ...) or `http_<status>` for an unexpected 4xx/5xx |
 | `haruki_sekai_login_gate_rejections_total` | counter | `region` | Logins refused locally because the login gate is closed (nothing was sent) |
-| `haruki_sekai_version_probe_logins_total` | counter | `region`, `result` | Version-check logins (the producer's every-minute check, `/internal/login-probe`): `ok`, `failed`, `gated` (gate closed, nothing sent). Their failures never count against the egress route or close the gate, so they show here instead |
+| `haruki_sekai_login_throttled_total` | counter | `region`, `kind` | Logins the region's login budget (`servers.<region>.login_rate`) refused (nothing was sent): `relogin` (a recovery or a login before first use). Version checks are not rationed, so no other `kind` occurs today. Any steady rate here means something keeps needing new logins (two nodes displacing each other's sessions, a relogin loop) |
+| `haruki_sekai_version_probe_logins_total` | counter | `region`, `result` | Version-check logins (the producer's every-minute check, `/internal/login-probe`): `ok`, `failed`, `gated` (gate closed, nothing sent). The login budget never refuses them: their schedule (one a minute per region) bounds them. Their failures never count against the egress route or close the gate, so they show here instead. A check login refused with 426 re-reads the version file and logs in once more: both logins count here, neither in `haruki_sekai_relogins_total` nor as a futile recovery |
 | `haruki_sekai_relogins_total` | counter | `region`, `trigger` | Recoveries that went for a new login: `403` (session rejected), `426` (upgrade required; versions refreshed first), `xml403` (cookies expired; a cookie refresh), `provider` (a Provider credential re-read after a rejected login), `first_use` (a session without a usable token, e.g. after an egress switch). The gate may still refuse the login itself |
 | `haruki_sekai_futile_recoveries_total` | counter | `region`, `kind` | A relogin succeeded but the game rejected the retried call with the same error (`kind`) |
 | `haruki_sekai_sessions` | gauge | `region` | Account sessions in the pool (refreshed on scrape) |
@@ -79,6 +80,7 @@ event happened since.
 | `haruki_sekai_api_lock_waiters` | gauge | `region` | Calls currently queued on an account api lock |
 | `haruki_sekai_game_api_requests_total` | counter | `region`, `endpoint`, `outcome` | Game API calls executed on this node's client, recovery included. `outcome` is `ok` or the error kind |
 | `haruki_sekai_game_api_duration_seconds` | histogram | `region`, `endpoint` | Duration of those calls (retries and recoveries included) |
+| `haruki_sekai_game_http_requests_total` | counter | `region`, `route`, `exchange`, `result` | Every HTTP request this node sent to the game API host (`client::transport`, the one place they are sent): each network retry, login, standby/failback probe, metadata read and image counts once. `route` is the egress route it went out on (`default` without `egress`); `exchange`: `api` (game calls and CP master splits), `image` (CP images and blobs), `login`, `metadata` (Nuverse login metadata); `result`: `2xx`, `3xx`, `4xx`, `5xx`, `other`, `network_error` (no HTTP response), `header_timeout` (headers late; raw streams and CP images). A request that could not be built (an invalid configured header) was never sent and is not counted. Per route, this is the request rate and answer mix an egress IP shows |
 
 `endpoint` is one of `profile`, `system`, `information`, `ranking`, `ranking_border`,
 `housing_competition`, `custom_music_score`, `mysekai_photo`, `master` (CP master
@@ -88,7 +90,7 @@ splits), `login_metadata`, `other`.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `haruki_sekai_router_requests_total` | counter | `region`, `target`, `kind`, `outcome` | Attempts per target. `kind`: `api` / `image`; `outcome`: `ok`, `target_fault` (failed over, counts toward the breaker), `game_error` (returned as is) |
+| `haruki_sekai_router_requests_total` | counter | `region`, `target`, `kind`, `outcome` | Attempts per target. `kind`: `api` / `image`; `outcome`: `ok`, `target_fault` (failed over, counts toward the breaker), `game_error` (returned as is), `identity_gate` (a target fault the peer answered with `x-haruki-gate: identity`: returned as is, not handed to the next target, not counted by the breaker) |
 | `haruki_sekai_router_fallbacks_total` | counter | `region`, `target` | Calls served by a target other than the top-priority one (it failed over, or its breaker was open). On a standby node whose master is the top target this is the local serving rate |
 | `haruki_sekai_router_breaker_state` | gauge | `region`, `target` | 0 closed, 1 open, 2 half-open (cooldown over, the next call probes it) |
 | `haruki_sekai_router_breaker_opens_total` | counter | `region`, `target` | Breaker (re-)openings |

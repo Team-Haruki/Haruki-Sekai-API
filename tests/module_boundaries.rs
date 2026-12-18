@@ -44,3 +44,24 @@ fn registry_and_ingest_do_not_import_the_api_or_the_client() {
     }
     assert!(offenders.is_empty(), "{}", offenders.join("\n"));
 }
+
+/// What differs between CP and Nuverse is a method of
+/// `client::protocol::Protocol`; the service never branches on the family
+/// itself (`ServerRegion::is_cp_server` stays for library users only).
+#[test]
+fn the_service_asks_the_protocol_instead_of_branching_on_the_family() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(files.len() > 20, "found only {files:?}");
+    let mut offenders = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("is_cp_server(") {
+                offenders.push(format!("{}:{}: {}", file.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "{}", offenders.join("\n"));
+}

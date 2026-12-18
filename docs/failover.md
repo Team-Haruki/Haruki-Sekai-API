@@ -9,7 +9,8 @@ its accounts is in trouble.
 | The account node itself is down | Standby node | A standby that already holds the accounts serves the calls. Callers need its address as a backup. |
 
 A relogin loop is what led to the first kind of failure on 2026-11-12 (about five logins
-a second after a data update), so the client also refuses to loop: see "Login gate" below.
+a second after a data update), so the client also refuses to loop: see "Login gate" and
+"Login budget" below.
 
 ## Roles
 
@@ -62,8 +63,12 @@ How the master decides:
 With `egress_failback: auto` the master logs one account in through the primary every
 30 minutes (doubling to 6 hours while it keeps failing) and returns when that works.
 
-Only game API traffic follows the active route. CDN downloads and public thumbnails keep
-using the node's default client.
+Only game API traffic follows the active route: game calls, logins, the Nuverse login
+metadata and the CP images and blobs fetched with an account (which also count toward
+the route's failures when they get no answer, including no response headers within 10 s;
+an image is tried once). CDN downloads and public thumbnails keep
+using the node's default client. `haruki_sekai_game_http_requests_total` shows every
+request sent to the game per route (`docs/metrics.md`).
 
 ### Login gate
 
@@ -76,8 +81,53 @@ using the node's default client.
 - During a data update, calls that were sent with the old data version retry without
   logging in once another call has brought the new version in. Expect about one relogin
   per account, not one per request.
-- A pushed app identity (`POST /internal/app-identity`) or an account reload resets the
-  gate, so recovery is immediate once the cause is fixed.
+- A pushed app identity (`POST /internal/app-identity`) or an account reload that changes
+  the account set (or has sessions to log in) resets the gate, so recovery is immediate once
+  the cause is fixed. A reload that finds the same set with nothing to log in (the standby's
+  account-watcher reload right after a push) leaves the gate and its verdict as they are.
+- An account reload (an account-file change) keeps the session of every unchanged account,
+  login included. Only new and changed accounts, and sessions that lost their login, log in.
+- A gate closed after a standby route was refused with 426 as well (the app identity,
+  through another IP) is an `identity` verdict; any other closure is `route`, including a
+  403 through another route: the game refuses an IP with 403 too, and the relays may share
+  a ban that a standby node's IP does not. The verdict shows as `gateReason` in
+  `GET /internal/egress` (not in `/health`), and peers relaying calls through this node get it
+  in `x-haruki-gate` on login-class errors (403/426) (see "Layer 2" and `docs/internal-protocol.md`, "Login gate verdict").
+
+### Login budget
+
+The gate stops logins that fail, and the futility rule relogins that do not cure the call.
+Neither stops logins that *work* and are needed again right away: two nodes logging the
+same account in turn (each login displaces the other node's session), or any loop that
+relogs per request. Every region on every node therefore rations its relogins with a token
+bucket (`servers.<region>.login_rate`, on by default):
+
+```yaml
+servers:
+  cn:
+    login_rate:
+      burst: 0        # bucket size; 0 = twice the account count, at least 10
+      per_minute: 6   # refill; 0 turns the budget off
+```
+
+- A relogin takes one token: a recovery (403, 426, the 426 retry after the app-update wait),
+  and a login before a session's first use (after an egress switch, a standby's first call,
+  a Provider account). With the bucket empty it fails at once with
+  `Session expired` (a recovery reports the class it recovered from, as for any failed
+  relogin), sends nothing and counts toward nothing (no failure streak, no standby probe,
+  no gate). `haruki_sekai_login_throttled_total` counts these.
+- Startup and account reloads are never refused (the account set bounds them), nor are the
+  egress standby and failback probes (their own schedule bounds them, and they leave
+  through other IPs), nor version-check logins (the producer's every-minute check and
+  `/internal/login-probe`: their schedule holds them to about one a minute per region, and
+  relogin demand that takes every token as it refills must not stop the producer from
+  seeing new versions). The login gate still applies to them.
+- `per_minute: 0` turns the budget off (logged at startup); a negative or non-finite value
+  is a config error.
+- The default allows a full relogin round of every account twice over (an egress switch, a
+  data update right after a restart), then one relogin every 10 s. A loop at five logins a
+  second gets its burst out and is then held to that rate. The gate is checked first: a
+  login refused by the closed gate takes no token.
 
 ### Operating it
 
@@ -149,10 +199,23 @@ servers:
   account directory or files with no usable account do not: that looks like a broken
   mount, and the standby keeps what it has.
 - The standby stores the set in `synced-accounts.json` (owner-only), loads nothing else
-  from that directory, and does not log in.
+  from that directory, and does not log in. A push that changes some accounts keeps the
+  sessions of the others, so an account that logged in to serve a call keeps its login.
 - A call that reaches the standby goes to the master first. Only when the master cannot
-  serve it does the standby log an account in and serve the call itself. When the master
+  serve it does the standby log an account in and serve the call itself. "Cannot serve"
+  is a target fault: the master's sessions, accounts or route failed (a relogin that did
+  not work included, and a proxy's 502/504/429). Game maintenance is not: it is returned to
+  the caller, also when the master ran into it while logging in again, because the
+  standby would be in maintenance too. When the master
   is back, calls go to it again and its sessions log in again on their next use.
+- Nor is a master whose login gate is closed with the `identity` verdict
+  (`x-haruki-gate: identity` on a 403/426 error): its egress failover saw the game refuse
+  the same account with 426 (the app identity) through another IP too, so the standby would be refused alike and its logins would
+  displace the master's sessions. The standby returns the master's error instead. A gate
+  closed with `route` (the master's IP may be the problem: no egress relays, none reached
+  the game, or they were refused with 403, which an IP ban shared by the relays explains),
+  no header, any other error class, and a master that is down still fail over to the standby
+  exactly as before; that is the standby's job for regions without egress relays.
 - The standby serves only its own callers. For a region it receives, it refuses peers'
   `/internal/sekai-api`, `sekai-image`, `login-probe` and `game-stream` with a
   `no_client` envelope, which a peer's router treats as a target fault and moves past.
@@ -173,6 +236,41 @@ servers:
   request headers only when they differ from the ones last applied, so versions a relogin
   supplied are never taken back by a lagging file (`VersionState`, AGENTS.md "Version
   Identity").
+
+### Master restart and session displacement
+
+A master restart (about 10 s) while the standby's router keeps calling plays out like this:
+
+1. The master target fails (connection refused); after 3 failures its breaker opens for
+   30 s and the standby serves, logging in each account it uses (first use, rationed by its
+   login budget). Each such login displaces the master's session for that account.
+2. A restarted master with file accounts logs every account in at startup (sessions live
+   in memory only), which displaces the standby's sessions. A region whose accounts come
+   from the external account provider (CN, TW and KR on the production master) logs
+   nothing in at startup: each account logs in on its first use (the standby's half-open
+   probe relayed to it, or a direct caller's call), once, rationed by the master's login
+   budget, and that login displaces the standby's session for that account only.
+   Accounts nobody uses after the restart cost nothing.
+3. Until the breaker's cooldown ends, the standby keeps serving its callers locally while
+   the master serves its own (direct) callers on the same accounts: each finds its session
+   displaced by the other's last login and logs in again (ping-pong). Both login budgets
+   bound this: once the standby's is spent, its relogin fails fast and its router hands the
+   call to the master (the last resort behind an open breaker), whose session is valid; the
+   breaker closes and the standby's sessions go unused. Futility can close the master's
+   gate meanwhile if a relogin is displaced before its retry; any working call reopens it.
+4. After the cooldown the next call is the half-open probe. The master serves it from its
+   startup sessions (Provider regions: a first-use login for the account it lands on, if
+   that account has not been used since the restart): no relogin, and from then on the
+   standby does not log in.
+
+When the master did not restart but was unreachable from the standby (a partition), it
+logs in again only the accounts the standby displaced, once each, on their next use.
+
+What remains: a restart logs every file account in on the master (Provider accounts: one
+first-use login per account in use), and up to 30 s of
+standby serving can each cost one relogin per account in use on both nodes, within the
+budgets. The fault-injection tests in `src/client/sekai_client/tests/cluster.rs` pin these
+counts.
 
 Callers reach the standby only if they know its address. Each caller needs the standby's
 URL as a backup that is used when the master's address does not answer.

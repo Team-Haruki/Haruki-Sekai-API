@@ -5,6 +5,7 @@ use axum::{
 };
 use regex::Regex;
 
+use crate::client::protocol;
 use crate::config::ServerRegion;
 use crate::error::AppError;
 use crate::upstream::ImageKind;
@@ -59,29 +60,23 @@ pub async fn get_mysekai_image(
     static DIGITS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let hex64 = HEX64.get_or_init(|| Regex::new(r"^[a-f0-9]{64}$").unwrap());
     let digits = DIGITS.get_or_init(|| Regex::new(r"^\d+$").unwrap());
-    let image_result = if region.is_cp_server() {
-        if !hex64.is_match(&param1) || !hex64.is_match(&param2) {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Invalid path format for colorful palette servers (expected 64-char hex)",
-            )
-                .into_response();
-        }
-        router
-            .get_image(ImageKind::CpMysekai, &param1, &param2)
-            .await
-    } else {
-        if !digits.is_match(&param1) || !digits.is_match(&param2) {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Invalid path format for nuverse servers (expected numeric user_id and index)",
-            )
-                .into_response();
-        }
-        router
-            .get_image(ImageKind::NuverseMysekai, &param1, &param2)
-            .await
+    // The photo's path parameters follow how the region's protocol reads
+    // it: two content hashes on the CP API host, a Nuverse user id and index.
+    let kind = protocol::for_region(region).mysekai_photo();
+    let (format, invalid_message) = match kind {
+        ImageKind::NuverseMysekai => (
+            digits,
+            "Invalid path format for nuverse servers (expected numeric user_id and index)",
+        ),
+        _ => (
+            hex64,
+            "Invalid path format for colorful palette servers (expected 64-char hex)",
+        ),
     };
+    if !format.is_match(&param1) || !format.is_match(&param2) {
+        return (StatusCode::BAD_REQUEST, invalid_message).into_response();
+    }
+    let image_result = router.get_image(kind, &param1, &param2).await;
     match image_result {
         Ok(bytes) => (StatusCode::OK, [("content-type", "image/png")], bytes).into_response(),
         Err(e) => image_error_response("Fetch image failed", e),
@@ -121,11 +116,7 @@ pub async fn get_mysekai_housing_thumbnail(
     }
     match router
         .get_public_image(
-            if region.is_cp_server() {
-                ImageKind::CpHousingThumbnail
-            } else {
-                ImageKind::NuverseHousingThumbnail
-            },
+            protocol::for_region(region).housing_thumbnail(),
             &param1,
             &param2,
         )
@@ -150,13 +141,13 @@ pub async fn get_custom_profile_card_thumbnail(
                 .into_response();
         }
     };
-    if !region.is_cp_server() {
+    let Some(kind) = protocol::for_region(region).profile_card_thumbnail() else {
         return (
             StatusCode::BAD_REQUEST,
             "Custom profile card thumbnails are only supported for colorful palette servers",
         )
             .into_response();
-    }
+    };
     let Some(router) = state.routers.get(&region) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Server not initialized").into_response();
     };
@@ -174,10 +165,7 @@ pub async fn get_custom_profile_card_thumbnail(
         )
             .into_response();
     }
-    match router
-        .get_public_image(ImageKind::CpProfileCardThumbnail, &param1, &param2)
-        .await
-    {
+    match router.get_public_image(kind, &param1, &param2).await {
         Ok(bytes) => (StatusCode::OK, [("content-type", "image/png")], bytes).into_response(),
         Err(e) => image_error_response("Fetch image failed", e),
     }
@@ -197,13 +185,13 @@ pub async fn get_custom_music_score(
                 .into_response();
         }
     };
-    if !region.is_cp_server() {
+    let Some(kind) = protocol::for_region(region).music_score() else {
         return (
             StatusCode::BAD_REQUEST,
             "Custom music scores are only supported for colorful palette servers",
         )
             .into_response();
-    }
+    };
     let Some(router) = state.routers.get(&region) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Server not initialized").into_response();
     };
@@ -216,10 +204,7 @@ pub async fn get_custom_music_score(
         )
             .into_response();
     }
-    match router
-        .get_public_image(ImageKind::CpMusicScore, &param1, &param2)
-        .await
-    {
+    match router.get_public_image(kind, &param1, &param2).await {
         Ok(bytes) => (
             StatusCode::OK,
             [("content-type", "application/octet-stream")],

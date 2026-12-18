@@ -1,0 +1,206 @@
+//! What a region is on this node, apart from its accounts: its settings,
+//! the protocol its game server speaks, the cipher of its payloads, its
+//! schema bundle, the node's default HTTP client, and its version identity.
+//!
+//! A [`SekaiClient`](super::SekaiClient) is built on one and adds the
+//! accounts, logins and egress routes. Code that needs the region but no
+//! game session (the master producer's decode, CDN download and version
+//! writes) takes the context instead of the whole client, so a node that
+//! produces a region's master data with a peer's accounts needs no client
+//! for that region.
+
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use reqwest::Client;
+use sekai_crypto::SekaiCryptor;
+
+use super::nuverse_schema::NuverseSchemaStore;
+use super::protocol::{self, Protocol};
+use super::version_state::VersionState;
+use crate::config::{ServerConfig, ServerRegion};
+use crate::error::AppError;
+
+pub struct RegionContext {
+    region: ServerRegion,
+    config: ServerConfig,
+    /// The API cipher (`aes_key_hex` / `aes_iv_hex`).
+    cryptor: SekaiCryptor,
+    /// The region's Nuverse schema bundle, when it has one.
+    schema: Option<Arc<NuverseSchemaStore>>,
+    /// The node's default HTTP client (top-level `proxy`), used for traffic
+    /// that is not the game API: CDN master downloads, public thumbnails.
+    http_client: Client,
+    /// The region's version identity: version file, applied state and the
+    /// identity headers. Every version write goes through it.
+    version_state: Arc<VersionState>,
+}
+
+impl RegionContext {
+    /// Fails when the configured API cipher is invalid.
+    pub fn new(
+        region: ServerRegion,
+        config: ServerConfig,
+        http_client: Client,
+        schema: Option<Arc<NuverseSchemaStore>>,
+        version_state: Arc<VersionState>,
+    ) -> Result<Self, AppError> {
+        let cryptor = SekaiCryptor::from_hex(&config.aes_key_hex, &config.aes_iv_hex)?;
+        Ok(Self {
+            region,
+            config,
+            cryptor,
+            schema,
+            http_client,
+            version_state,
+        })
+    }
+
+    pub fn region(&self) -> ServerRegion {
+        self.region
+    }
+
+    /// The region's `servers.<region>` settings.
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// The protocol the region's game server speaks (from its family).
+    pub fn protocol(&self) -> &'static dyn Protocol {
+        protocol::for_region(self.region)
+    }
+
+    /// The API cipher.
+    pub fn cryptor(&self) -> &SekaiCryptor {
+        &self.cryptor
+    }
+
+    /// The cipher of the master payloads: `master_aes_key_hex` /
+    /// `master_aes_iv_hex` when either is set (both must be valid then),
+    /// otherwise the API cipher.
+    pub fn master_cryptor(&self) -> Result<SekaiCryptor, AppError> {
+        let config = &self.config;
+        if config.master_aes_key_hex.is_empty() && config.master_aes_iv_hex.is_empty() {
+            return Ok(self.cryptor.clone());
+        }
+        Ok(SekaiCryptor::from_hex(
+            &config.master_aes_key_hex,
+            &config.master_aes_iv_hex,
+        )?)
+    }
+
+    /// The region's Nuverse schema bundle, when it has one.
+    pub fn schema(&self) -> Option<&Arc<NuverseSchemaStore>> {
+        self.schema.as_ref()
+    }
+
+    /// The node's default HTTP client (not the game API's egress routes).
+    pub fn http_client(&self) -> &Client {
+        &self.http_client
+    }
+
+    /// The region's version identity (`VersionState`): every version write
+    /// goes through its `apply`.
+    pub fn version_state(&self) -> &Arc<VersionState> {
+        &self.version_state
+    }
+
+    /// Decrypt a master payload and restore it through the schema bundle
+    /// when the region has one.
+    pub fn restore_nuverse_master(
+        &self,
+        body: &[u8],
+    ) -> Result<IndexMap<String, serde_json::Value>, AppError> {
+        if let Some(store) = &self.schema {
+            let msgpack = self.cryptor.decrypt_msgpack(body)?;
+            store.restore_master_msgpack(&msgpack)
+        } else {
+            Ok(self.cryptor.unpack_ordered(body)?)
+        }
+    }
+
+    /// Restore a decoded API response through the schema bundle when the
+    /// region has one.
+    pub fn restore_nuverse_api_response(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, AppError> {
+        if let Some(store) = &self.schema {
+            store.restore_api_json(path, body)
+        } else {
+            Ok(body)
+        }
+    }
+
+    /// The settings, for a test that changes them after construction. The
+    /// context must not be shared yet.
+    #[cfg(test)]
+    pub(crate) fn config_mut(self: &mut Arc<Self>) -> &mut ServerConfig {
+        &mut Arc::get_mut(self)
+            .expect("the region context is not shared yet")
+            .config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "00112233445566778899aabbccddeeff";
+    const IV: &str = "ffeeddccbbaa99887766554433221100";
+
+    fn context(master_key: &str, master_iv: &str) -> Result<RegionContext, AppError> {
+        let mut config: ServerConfig = serde_yaml::from_str("{}").unwrap();
+        config.aes_key_hex = KEY.to_string();
+        config.aes_iv_hex = IV.to_string();
+        config.master_aes_key_hex = master_key.to_string();
+        config.master_aes_iv_hex = master_iv.to_string();
+        let state = Arc::new(VersionState::for_server(ServerRegion::Tw, &config));
+        RegionContext::new(ServerRegion::Tw, config, Client::new(), None, state)
+    }
+
+    #[test]
+    fn the_master_cipher_defaults_to_the_api_cipher() {
+        let api = SekaiCryptor::from_hex(KEY, IV).unwrap();
+        let swapped = SekaiCryptor::from_hex(IV, KEY).unwrap();
+        let body = serde_json::json!({"cards": [{"id": 1}]});
+
+        let ctx = context("", "").unwrap();
+        let packed = api.pack(&body).unwrap();
+        assert_eq!(
+            ctx.master_cryptor()
+                .unwrap()
+                .unpack::<serde_json::Value>(&packed)
+                .unwrap(),
+            body
+        );
+        assert_eq!(
+            ctx.restore_nuverse_master(&packed).unwrap()["cards"][0]["id"],
+            1
+        );
+
+        let ctx = context(IV, KEY).unwrap();
+        let packed = swapped.pack(&body).unwrap();
+        assert!(ctx.cryptor().unpack::<serde_json::Value>(&packed).is_err());
+        assert_eq!(
+            ctx.master_cryptor()
+                .unwrap()
+                .unpack::<serde_json::Value>(&packed)
+                .unwrap(),
+            body
+        );
+        // Half an override is an invalid cipher, not the API one.
+        assert!(context(IV, "").unwrap().master_cryptor().is_err());
+        assert!(context("", "").unwrap().schema().is_none());
+        assert_eq!(context("", "").unwrap().region(), ServerRegion::Tw);
+    }
+
+    #[test]
+    fn an_invalid_api_cipher_fails_construction() {
+        let mut config: ServerConfig = serde_yaml::from_str("{}").unwrap();
+        config.aes_key_hex = "zz".to_string();
+        let state = Arc::new(VersionState::for_server(ServerRegion::Jp, &config));
+        assert!(RegionContext::new(ServerRegion::Jp, config, Client::new(), None, state).is_err());
+    }
+}
