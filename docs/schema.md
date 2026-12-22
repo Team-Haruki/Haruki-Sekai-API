@@ -150,9 +150,24 @@ inserting until the build is done.
 Apply it before deploying a `master_ingest` whose `schema_info.json` adds tables
 or columns or changes a key. The dated files next to it are the hand-written
 history (a tool test checks they agree with the generated DDL).
-`create_tables: true` targets keep creating their own tables
-(`ingest::target::typed_table_ddl`: `bigserial`, `text`, index
-`<table>_ingest_key`), unchanged so existing targets keep their mapping hashes.
+### Existing tables on targets with automatic creation
+
+With `create_tables: true`, the ingester creates missing tables using
+`ingest::target::typed_table_ddl` (`bigserial`, `text`, index
+`<table>_ingest_key`). It leaves existing tables unchanged. Add any new
+columns to those tables before the next ingest. For chart levels, run this
+on each target that already has `musicdifficulties`.
+
+```sql
+ALTER TABLE "musicdifficulties" ADD COLUMN IF NOT EXISTS "is_plus" boolean;
+```
+
+Keep the column nullable. Older regions may omit `isPlus`. If ingest already
+ran without the column, add it and run ingest again. The live column set
+changes the mapping hash, so the file is replayed even at the same data
+version. Verify the stored flags against the source before upgrading readers.
+See [cutover and rollback](master-registry-storage-and-ingest.md#cutover-and-rollback)
+if another writer replaced the rows.
 
 ## Engine version and mapping hash
 
@@ -211,10 +226,11 @@ A bump is a full rewrite and must be scheduled with the owner:
    to the game is added there too, with its regions.
 3. Run the generator and commit the model, the overrides, the stem list and
    every generated file together.
-4. Rollout order: apply `docs/migrations/master_tables.sql` to every
-   `create_tables: false` target (dry run first); update Haruki-Cloud's copy of the Ent schemas
-   (below); deploy `master_ingest`. The changed tables are rewritten once
-   (mapping hash), the others are not touched.
+4. Apply `docs/migrations/master_tables.sql` to every `create_tables: false`
+   target (dry run first). For `create_tables: true`, update
+   [existing tables](#existing-tables-on-targets-with-automatic-creation) separately.
+   Update Haruki-Cloud's copy of the Ent schemas (below). Deploy `master_ingest`
+   and verify the changed tables were rewritten before deploying new readers.
 
 ## Haruki-Cloud
 
