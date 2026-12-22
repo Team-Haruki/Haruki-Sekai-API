@@ -6,8 +6,8 @@
 //!
 //! One run walks the stages in a fixed order ([`MasterPublisher::run`]):
 //!
-//! 1. [`PublishStage::Exports`]: the compact JP catalog exports (the syncer's
-//!    JP region only), before pruning, so the derived files count as produced
+//! 1. [`PublishStage::Exports`]: the compact catalog exports (the syncer's JP
+//!    and EN only), before pruning, so the derived files count as produced
 //! 2. [`PublishStage::Prune`]: delete `*.json` files the complete dump did not
 //!    produce (`updater::prune`, with every guard; the producer's two-dump rule
 //!    keyed by the dump's version)
@@ -170,7 +170,7 @@ pub(crate) trait PublishStep: Send + Sync {
     ) -> BoxFuture<'a, Result<(), AppError>>;
 }
 
-/// The compact JP catalog exports (`updater::compact`).
+/// The compact catalog exports (`updater::compact`).
 pub(crate) struct ExportStep {
     enabled: bool,
 }
@@ -189,10 +189,11 @@ impl PublishStep for ExportStep {
             if !self.enabled {
                 return Ok(());
             }
+            let region = target.region;
             let master_dir = PathBuf::from(&target.master_dir);
             let sources = publication.produced.clone();
             let (changed, exports) = tokio::task::spawn_blocking(move || {
-                super::compact::ensure_exports(&master_dir, sources.as_ref())
+                super::compact::ensure_exports(region, &master_dir, sources.as_ref())
             })
             .await
             .map_err(|e| AppError::Internal(format!("compact master export task: {e}")))??;
@@ -622,7 +623,7 @@ impl PublishStep for NotifyStep {
 /// How a [`MasterPublisher`] is put together.
 pub(crate) struct PublisherConfig {
     pub target: PublishTarget,
-    /// Write the compact JP catalog exports.
+    /// Write the compact catalog exports.
     pub exports: bool,
     pub prune: PrunePolicy,
     /// The in-sync ingest's database and file concurrency.

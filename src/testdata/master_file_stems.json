@@ -1,5 +1,5 @@
 {
-  "description": "Master data file stems per region, from the registry's published master git repos. Used by the ingest resolver test.",
+  "description": "Master data file stems per region, from the registry's published master git repos, the registry's own compact exports (docs/compact-catalog-exports.md) included. Used by the ingest resolver test.",
   "data_versions": {"jp": "7.0.0.13", "en": "6.0.0.1", "tw": "6.4.0.8", "kr": "6.4.0.9", "cn": "6.4.0.15"},
   "files": {
     "actionSetLotteryConditions": "jp,en,tw,kr,cn",
@@ -96,9 +96,12 @@
     "colorfulPassV2s": "jp,en,tw,kr,cn",
     "colorfulPasses": "jp,en,tw,kr,cn",
     "compactBondsRewards": "tw,kr,cn",
+    "compactCards": "jp,en",
     "compactCostume3dModels": "tw,kr,cn",
     "compactCostume3dShopItemCosts": "tw,kr,cn",
     "compactCostume3dShopItems": "tw,kr,cn",
+    "compactCostume3ds": "jp,en",
+    "compactGachas": "jp,en",
     "compactIngameCutinCharacters": "tw,kr,cn",
     "compactResourceBoxDetails": "tw,kr,cn",
     "compactResourceBoxes": "tw,kr,cn",

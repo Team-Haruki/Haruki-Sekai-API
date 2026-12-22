@@ -254,6 +254,8 @@ src/
                              (webhook-triggered, cron fallback), unpack, then the publish
                              pipeline; reconciles git once after startup and retries
                              failed pushes at the same version
+    compact.rs             – The syncer's compact JP / EN catalog exports
+                             (docs/compact-catalog-exports.md)
     git.rs                 – GitHelper: stage, commit, push by running the `git` CLI
                              (wall-clock timeout, kills the process group on expiry);
                              fetches before every push and refuses to commit when the
@@ -319,6 +321,8 @@ docs/
                              their rollout order, the /version shapes, adding an endpoint
   master-fixtures.md       – Private real-payload fixtures for the master byte-equality harness:
                              layout, case.json, how to capture a case
+  compact-catalog-exports.md – The compact JP / EN catalog files: encoding, reading rules,
+                             when they are generated
   master-registry-storage-and-ingest.md – registry content in PostgreSQL (blob store) and the
                              registry-driven multi-target ingest design
   deprecations.md          – Deprecated features (in-sync ingest, run_ingest, registry file
@@ -876,8 +880,8 @@ See `docs/failover.md` for the three roles and their config. Rules:
 3. Saves JSON files directly into the region's `servers.<region>.master_dir`; a table whose
    bytes did not change is left untouched (mtime included), as the syncer's unpack does
 4. Hands them to the publish pipeline (`updater/publish.rs`, `MasterPublisher`), which the
-   syncer runs too after unpacking an owner's bundle. Stages, in this order: compact JP
-   exports (syncer only) → prune → in-sync ingest (`IngestionEngine`, optional; maps JSON
+   syncer runs too after unpacking an owner's bundle. Stages, in this order: compact
+   exports (syncer only, JP and EN) → prune → in-sync ingest (`IngestionEngine`, optional; maps JSON
    filenames → tables with `schema_info.json`) → version (forward-only peer identity
    adoption in the same write as the version: `VersionEvent::PublishedAdopting`) → git
    (optional) → notify (`master_sync.notify`, producer, new master data only)
@@ -908,6 +912,12 @@ See `docs/failover.md` for the three roles and their config. Rules:
   data/asset version, asset hash and cdnVersion). The version check (login) still runs every
   tick; only the download/decode/save and the asset updater calls wait. Another version, or
   a check with nothing to produce, starts afresh. Held-back checks count as `backoff` runs
+- Compact exports (`updater/compact.rs`, `docs/compact-catalog-exports.md`): the syncer writes
+  `compactCards`, `compactGachas` and `compactCostume3ds` for JP and EN only, never for a Nuverse
+  region, where `compact*` names belong to the game. They are published files that clients
+  decode: keep them lossless and their bytes stable, and give a changed encoding a new file name
+  (an export at least as new as its source is not rebuilt). An export is optional: whatever goes
+  wrong, drop it and publish the original. The whole-table writer is bounded by `MAX_TABLE_BYTES`
 - Every producer has a `ProducerStatus` (`MasterUpdater::status`), registered by the
   scheduler in `AppState::producers`: the last check's time and result, the last failure's
   step (`version_file`, `version_check`, `download` or a publish stage) and error kind (closed

@@ -84,7 +84,7 @@ pub struct MasterSyncer {
     /// Set from the start of a bundle unpack until its version file is
     /// written: the directory may be half unpacked meanwhile.
     unpack_incomplete: AtomicBool,
-    /// Everything after the unpack (`updater::publish`): the JP exports,
+    /// Everything after the unpack (`updater::publish`): the compact exports,
     /// stale-file pruning (the bundle is the owner's whole master directory,
     /// so it is the authoritative file set), the in-sync ingest (its failure
     /// makes the next trigger re-pull at an unchanged version), the version,
@@ -551,9 +551,8 @@ impl MasterSyncer {
                 version_path: server_config.version_path.clone(),
                 version_state: version_state.clone(),
             },
-            // The compact catalog exports exist for JP only
-            // (docs/compact-catalog-exports.md).
-            exports: region == ServerRegion::Jp,
+            // The compact catalog exports (docs/compact-catalog-exports.md).
+            exports: super::compact::exported_for(region),
             // Guards and protect list; no two-dump rule (the owner applied it).
             prune: PrunePolicy::from_config(server_config),
             db: publishing.master_db,
@@ -691,9 +690,12 @@ mod tests {
     }
 
     fn bundle_bytes(root: &Path, version: &VersionInfo) -> Vec<u8> {
+        bundle_of(root, version, &[("cards.json", "[{\"id\":1}]")])
+    }
+
+    fn bundle_of(root: &Path, version: &VersionInfo, files: &[(&str, &str)]) -> Vec<u8> {
         let source = root.join("bundle-source");
         std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("cards.json"), "[{\"id\":1}]").unwrap();
         std::fs::write(
             source.join(BUNDLE_VERSION_ENTRY),
             sonic_rs::to_string(version).unwrap(),
@@ -702,9 +704,12 @@ mod tests {
         let tar_path = root.join("bundle.tar");
         let file = std::fs::File::create(&tar_path).unwrap();
         let mut builder = tar::Builder::new(file);
-        builder
-            .append_path_with_name(source.join("cards.json"), "cards.json")
-            .unwrap();
+        for (name, contents) in files {
+            std::fs::write(source.join(name), contents).unwrap();
+            builder
+                .append_path_with_name(source.join(name), name)
+                .unwrap();
+        }
         builder
             .append_path_with_name(source.join(BUNDLE_VERSION_ENTRY), BUNDLE_VERSION_ENTRY)
             .unwrap();
@@ -1217,41 +1222,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jp_exports_survive_sync_and_backfill_without_a_version_change() {
-        let root =
-            std::env::temp_dir().join(format!("haruki_compact_sync_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let remote = version("2.0.0.1", 0);
-        let (url, server) = spawn_sync_source(SyncReply {
-            version: sonic_rs::to_vec(&remote).unwrap(),
-            bundle: bundle_bytes(&root, &remote),
-        })
-        .await;
-        let mut config: Config = serde_yaml::from_str("backend: {}").unwrap();
-        let mut settings: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
-        settings.master_dir = root.join("master").to_string_lossy().into_owned();
-        settings.version_path = root.join("version.json").to_string_lossy().into_owned();
-        settings.master_sync.source_url = url;
-        config.servers.insert(ServerRegion::Jp, settings);
-        let syncers = build_syncers(&config, None, &HashMap::new());
-        let syncer = &syncers[&ServerRegion::Jp];
-        assert!(syncer.sync_once().await.unwrap());
-        let compact = root.join("master/compactCards.json");
-        assert!(compact.exists());
-        assert!(!syncer.sync_once().await.unwrap());
-        std::fs::remove_file(&compact).unwrap();
-        assert!(
-            syncer.sync_once().await.unwrap(),
-            "backfill triggers publication"
-        );
-        assert!(compact.exists());
-        assert!(!syncer.sync_once().await.unwrap());
-        // Re-pull the same source files: pruning must retain derived exports.
-        std::fs::remove_file(root.join("version.json")).unwrap();
-        assert!(syncer.sync_once().await.unwrap());
-        assert!(compact.exists());
-        server.abort();
-        std::fs::remove_dir_all(root).unwrap();
+    async fn exports_survive_sync_and_backfill_without_a_version_change() {
+        let files = [
+            ("cards.json", "[{\"id\":1}]"),
+            ("gachas.json", "[{\"id\":2}]"),
+            ("costume3ds.json", "[{\"id\":3},{\"id\":4,\"name\":\"x\"}]"),
+        ];
+        let exports = [
+            "compactCards.json",
+            "compactCostume3ds.json",
+            "compactGachas.json",
+        ];
+        for region in [ServerRegion::Jp, ServerRegion::En, ServerRegion::Tw] {
+            let root =
+                std::env::temp_dir().join(format!("haruki_compact_sync_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let remote = version("2.0.0.1", 0);
+            let (url, server) = spawn_sync_source(SyncReply {
+                version: sonic_rs::to_vec(&remote).unwrap(),
+                bundle: bundle_of(&root, &remote, &files),
+            })
+            .await;
+            let mut config: Config = serde_yaml::from_str("backend: {}").unwrap();
+            let mut settings: crate::config::ServerConfig = serde_yaml::from_str("{}").unwrap();
+            settings.master_dir = root.join("master").to_string_lossy().into_owned();
+            settings.version_path = root.join("version.json").to_string_lossy().into_owned();
+            settings.master_sync.source_url = url;
+            config.servers.insert(region, settings);
+            let syncers = build_syncers(&config, None, &HashMap::new());
+            let syncer = &syncers[&region];
+            let exported = || {
+                let mut names = std::fs::read_dir(root.join("master"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| !files.iter().any(|(file, _)| file == name))
+                    .collect::<Vec<_>>();
+                names.sort();
+                names
+            };
+            assert!(syncer.sync_once().await.unwrap());
+            assert!(!syncer.sync_once().await.unwrap());
+            if region == ServerRegion::Tw {
+                assert!(exported().is_empty(), "{:?}", exported());
+            } else {
+                assert_eq!(exported(), exports);
+                for export in exports {
+                    std::fs::remove_file(root.join("master").join(export)).unwrap();
+                    assert!(
+                        syncer.sync_once().await.unwrap(),
+                        "backfill triggers publication"
+                    );
+                    assert_eq!(exported(), exports);
+                }
+                assert!(!syncer.sync_once().await.unwrap());
+                // Re-pull the same source files: pruning must retain derived exports.
+                std::fs::remove_file(root.join("version.json")).unwrap();
+                assert!(syncer.sync_once().await.unwrap());
+                assert_eq!(exported(), exports);
+            }
+            server.abort();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[tokio::test]

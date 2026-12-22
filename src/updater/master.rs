@@ -107,7 +107,7 @@ impl MasterUpdater {
                 version_path: config.version_path.clone(),
                 version_state: ctx.version_state().clone(),
             },
-            // The compact JP exports are the syncer's (docs/compact-catalog-exports.md).
+            // The compact exports are the syncer's (docs/compact-catalog-exports.md).
             exports: false,
             prune: PrunePolicy::for_producer(config, region),
             db,
