@@ -114,10 +114,18 @@ rollback, or it stays next to newer originals.
 ### Memory of the git push
 
 The exports are more large files in the mirror, and git's delta search holds several of them
-at once. With git's defaults, pushing an update that changes all three EN catalogs peaked at
-634 MB with the exports and at 450 MB without them; with the settings below it was 440 MB with
-them. On a node with a memory limit, set them in the worktree of each region that has exports
-(git reads them on every push, no restart needed):
+at once. The same search runs in the maintenance git starts by itself after a fetch. Largest
+git process for one real EN update, with the image's git, two CPUs and a limit of 768 MB:
+
+| | git's defaults | with the settings below |
+|---|---|---|
+| push without the exports | 708 MB | 231 MB |
+| push with the exports | 749 MB | 251 MB |
+| maintenance after a fetch | killed at the limit | 209 MB |
+
+Maintenance that is killed leaves the objects loose, and the next fetch tries again. On a node
+with a memory limit, set these in the worktree of each region that has exports (git reads them
+on every run, no restart needed):
 
 ```sh
 git config pack.threads 1

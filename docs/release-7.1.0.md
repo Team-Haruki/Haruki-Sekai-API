@@ -69,8 +69,8 @@ master DDL 分步执行、目录模式可以开启、客户端与鉴权的若干
    主控 API → registry → ingest → 中继的顺序推进（与 7.0.0 相同，见 7.0.0 文档第 7 节）。
 2. 切换 6.4.0-r2：把 `Data/structures/6.4.0-r2/` 放进挂载的 `Data/structures`，TW/KR/CN 的
    `nuverse_schema_bundle_path` 改指向它，随本次重启生效。master 生产者下一次 dump 时发布两张表的新内容。
-3. registry 有内存上限时，先在 EN 的 git worktree 里设好 pack 内存限制，再升级：EN 多三个大文件，
-   git 默认设置下推送的内存峰值会高出约 40%
+3. registry 有内存上限时，先在 EN 的 git worktree 里设好 pack 内存限制，再升级：git 默认设置下，
+   EN 一次推送的内存峰值本来就有约 710 MB，多三个大文件后约 750 MB；设好后约 250 MB
    （[说明与命令](compact-catalog-exports.md#memory-of-the-git-push)）。
 4. 需要中继指标时，在中继配置加 `backend.internal_tokens.metrics`。
 5. 有新的唯一键时才需要跑 DDL；先 `dry_run`，按计划里的 "new ingest key" 行评估整表重写。
