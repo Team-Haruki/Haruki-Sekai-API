@@ -739,14 +739,31 @@ fields to its webhook body, and the ingester runs only when started with an
 5. Watch `master_ingest_version` (`status`, `error`, `unknown_keys`) and the
    ingester's `/health`.
 
-Rollback: stop the ingester (or remove its target), remove it from
-`registry.subscribers`, set `master_database.enabled: true` again on the
-syncer and restart it. The next sync ingests with the old path, which deletes
-and reinserts each table's region rows, so nothing from the new path needs
-undoing. The state tables (`master_ingest_*`, `master_raw`) can stay or be
-dropped; a later cutover re-checks every table (the old path does not update
-`master_ingest_state`, so re-enabling the ingester after a rollback period
-first compares the recorded sha256 values and rewrites whatever changed).
+For rollback, first check that the fallback writer handles every field in
+use, including `musicDifficulties.isPlus`. If it cannot preserve a field,
+roll back the dependent readers first. Stop the ingester (or remove its
+target), remove it from `registry.subscribers`, then enable
+`master_database.enabled` on the syncer and restart it. This writer replaces
+the region's rows and leaves `master_ingest_state` unchanged.
+
+Before switching back, stop the fallback writer. If it may have omitted
+fields, keep readers on the older version and back up the affected state.
+With both writers stopped, invalidate the recorded mapping for each affected
+target, region and file. For example, in psql with the target and region
+variables set, the following preserves the row count used for integrity checks.
+
+```sql
+UPDATE master_ingest_state
+SET mapping_hash = ''
+WHERE target = :'target' AND region = :'region'
+  AND file = 'musicDifficulties.json' AND table_name = 'musicdifficulties';
+```
+
+Check the [target columns](schema.md#existing-tables-on-targets-with-automatic-creation)
+and run `master_ingest` with the new mapping. Confirm the mapping hash and
+the per-chart `is_plus` values against the source before restoring the new
+readers. Without a replay, an unchanged source and mapping can yield
+`upToDate` even when the fallback writer has erased the flags.
 
 ### Decisions (defaults)
 

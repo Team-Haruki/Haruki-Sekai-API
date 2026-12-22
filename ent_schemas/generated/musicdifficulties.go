@@ -19,6 +19,7 @@ func (Musicdifficultie) Fields() []ent.Field {
 		field.Int64("music_id").Optional(),
 		field.String("music_difficulty").Optional(),
 		field.Int64("play_level").Optional(),
+		field.Bool("is_plus").Optional(),
 		field.Int64("total_note_count").Optional(),
 		field.Int64("release_condition_id").Optional(),
 		field.String("server_region"),
