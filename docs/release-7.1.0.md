@@ -18,7 +18,7 @@ master DDL 分步执行、目录模式可以开启、客户端与鉴权的若干
 | 指标 | 锁等待覆盖所有路径（`purpose` 标签）、登录区分 `purpose`、换出口后的重登记为 `egress_switch`、registry 发布区分 `kind`、重启后立即有 `master_data_version_info`、syncer 与中继埋点、鉴权结果计数、router 标签去重 | #210 |
 | 版本身份 | 发布与采纳 owner 身份合成一次写入（`PublishedAdopting`），中断不会留下新身份配旧数据；快照先写；文件回读不让请求头倒退；每区服共享一个实例 | #208 |
 | master 流水线 | Nuverse dump 键只看 cdnVersion；生产者只重写内容变化的文件；git 推送失败后的对账按退避重试（1 分钟起翻倍，最多 30 分钟） | #208 |
-| 紧凑导出 | JP、EN 的 syncer（registry）新增 `compactCostume3ds.json`（整表按列编码，JP 58.6 → 8.4 MB）；`compactCards.json`、`compactGachas.json` 扩展到 EN。原表不变，JP 已有的两个导出逐字节不变。格式见 [compact-catalog-exports.md](compact-catalog-exports.md) | — |
+| 紧凑导出 | JP、EN 的 syncer（registry）新增 `compactCostume3ds.json`（整表按列编码，JP 58.6 → 8.4 MB）；`compactCards.json`、`compactGachas.json` 扩展到 EN。原表不变，JP 已有的两个导出逐字节不变。格式见 [compact-catalog-exports.md](compact-catalog-exports.md) | #216 |
 | DDL | `master_tables.sql` 改为分步执行的 psql 脚本（先出计划、`dry_run`、逐条事务、并发建索引、删除被取代的唯一索引、全部标识符加引号、会话 advisory lock）；`master_ingest` 忽略尚未生效的唯一索引 | #211 |
 | 客户端 | decoded 路径读不到 body 的拒绝按状态码归类；拒绝 body 最多读 10 秒；登录闸门关闭时版本检查立即失败；协议 golden 覆盖 master 下载 | #212 |
 | 鉴权 | 两种鉴权的 `leeway_secs` 可配置；Hydra 不透明 token 可选用 introspection（默认关闭，带并发上限、合并请求、分开缓存） | #212 |
@@ -113,7 +113,7 @@ existing config files are unchanged. Every new setting is optional and defaults 
   - The Nuverse dump key is the cdnVersion.
   - Unchanged tables keep their mtime.
   - Git reconciliation backs off after a failed push.
-- **Compact exports:**
+- **Compact exports (#216):**
   - The JP and EN syncers (the registry) also write `compactCostume3ds.json`, the whole table as columns. JP goes from 58.6 to 8.4 MB.
   - `compactCards.json` and `compactGachas.json` now exist for EN too. The JP ones keep their bytes, and so does every original table.
   - The first poll after the upgrade writes them. `contentHash` changes once and `dataVersion` does not.
