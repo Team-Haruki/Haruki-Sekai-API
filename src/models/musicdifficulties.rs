@@ -26,6 +26,8 @@ pub struct MusicdifficultieElement {
 
     pub play_level: Option<i64>,
 
+    pub is_plus: Option<bool>,
+
     pub total_note_count: Option<i64>,
 
     pub release_condition_id: Option<i64>,

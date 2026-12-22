@@ -1172,6 +1172,33 @@ mod tests {
     }
 
     #[test]
+    fn music_difficulties_keep_plus_separate_from_the_numeric_level() {
+        use sea_orm::sea_query::{SimpleExpr, Value as SqlValue};
+
+        let schema = MasterSchema::parse(include_str!("../schema_info.json")).unwrap();
+        let table = schema.resolve_table_name("musicDifficulties").unwrap();
+        let (columns, _) = schema.table(&table).unwrap();
+        let data = [
+            json!({"playLevel": 29, "isPlus": true}),
+            json!({"playLevel": 29, "isPlus": false}),
+            json!({"playLevel": 29}),
+        ];
+        let batch = build_batch(&data, &table, columns, "jp", true);
+        let index = |name: &str| batch.column_names.iter().position(|c| c == name).unwrap();
+        assert_eq!(batch.rows.len(), data.len());
+        for (row, flag) in batch.rows.iter().zip([Some(true), Some(false), None]) {
+            assert_eq!(
+                row[index("play_level")],
+                SimpleExpr::Value(SqlValue::BigInt(Some(29)))
+            );
+            assert_eq!(
+                row[index("is_plus")],
+                SimpleExpr::Value(SqlValue::Bool(flag))
+            );
+        }
+    }
+
+    #[test]
     fn large_rows_cut_batches_by_size_not_only_by_count() {
         // 300 rows of ~20 KB each: one row-count batch would be the whole
         // file; the size cap splits it and keeps every row, in order.

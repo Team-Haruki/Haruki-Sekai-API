@@ -1235,6 +1235,7 @@
       "music_id:int64",
       "music_difficulty:string",
       "play_level:int64",
+      "is_plus:bool",
       "total_note_count:int64",
       "release_condition_id:int64",
       "server_region:string"
