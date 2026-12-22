@@ -18,6 +18,7 @@ master DDL 分步执行、目录模式可以开启、客户端与鉴权的若干
 | 指标 | 锁等待覆盖所有路径（`purpose` 标签）、登录区分 `purpose`、换出口后的重登记为 `egress_switch`、registry 发布区分 `kind`、重启后立即有 `master_data_version_info`、syncer 与中继埋点、鉴权结果计数、router 标签去重 | #210 |
 | 版本身份 | 发布与采纳 owner 身份合成一次写入（`PublishedAdopting`），中断不会留下新身份配旧数据；快照先写；文件回读不让请求头倒退；每区服共享一个实例 | #208 |
 | master 流水线 | Nuverse dump 键只看 cdnVersion；生产者只重写内容变化的文件；git 推送失败后的对账按退避重试（1 分钟起翻倍，最多 30 分钟） | #208 |
+| 紧凑导出 | JP、EN 的 syncer（registry）新增 `compactCostume3ds.json`（整表按列编码，JP 58.6 → 8.4 MB）；`compactCards.json`、`compactGachas.json` 扩展到 EN。原表不变，JP 已有的两个导出逐字节不变。格式见 [compact-catalog-exports.md](compact-catalog-exports.md) | #216 |
 | DDL | `master_tables.sql` 改为分步执行的 psql 脚本（先出计划、`dry_run`、逐条事务、并发建索引、删除被取代的唯一索引、全部标识符加引号、会话 advisory lock）；`master_ingest` 忽略尚未生效的唯一索引 | #211 |
 | 客户端 | decoded 路径读不到 body 的拒绝按状态码归类；拒绝 body 最多读 10 秒；登录闸门关闭时版本检查立即失败；协议 golden 覆盖 master 下载 | #212 |
 | 鉴权 | 两种鉴权的 `leeway_secs` 可配置；Hydra 不透明 token 可选用 introspection（默认关闭，带并发上限、合并请求、分开缓存） | #212 |
@@ -40,6 +41,8 @@ master DDL 分步执行、目录模式可以开启、客户端与鉴权的若干
 - **Nuverse dump 键：** 升级后第一次完整 dump 会被当作新的一次。只有当那次 dump 重新下载同一个
   CDN 包时，表才可能比原规则早一个 dump 被清理；只发生一次。
 - **producer 写文件：** 内容未变的表保持原 mtime。
+- **registry 多出文件：** JP 的 manifest 和 git 镜像多一个 `compactCostume3ds.json`，EN 多三个
+  `compact*.json`。升级后的第一次轮询就会补写，`contentHash` 随之变化一次，`dataVersion` 不变。
 - **git 对账：** 开了 git 的 producer 也会在版本未变时补推送；推送失败后按退避重试，
   registry/syncer 不再每次轮询都重试（`/health` 的 `gitPending` 不变）。
 - **客户端错误归类：** 有状态码但 body 中途断开的拒绝，按状态码处理（503 维护、403 恢复），
@@ -66,12 +69,17 @@ master DDL 分步执行、目录模式可以开启、客户端与鉴权的若干
    主控 API → registry → ingest → 中继的顺序推进（与 7.0.0 相同，见 7.0.0 文档第 7 节）。
 2. 切换 6.4.0-r2：把 `Data/structures/6.4.0-r2/` 放进挂载的 `Data/structures`，TW/KR/CN 的
    `nuverse_schema_bundle_path` 改指向它，随本次重启生效。master 生产者下一次 dump 时发布两张表的新内容。
-3. 需要中继指标时，在中继配置加 `backend.internal_tokens.metrics`。
-4. 有新的唯一键时才需要跑 DDL；先 `dry_run`，按计划里的 "new ingest key" 行评估整表重写。
+3. registry 有内存上限时，先在 EN 的 git worktree 里设好 pack 内存限制，再升级：git 默认设置下，
+   EN 一次推送的内存峰值本来就有约 710 MB，多三个大文件后约 750 MB；设好后约 250 MB
+   （[说明与命令](compact-catalog-exports.md#memory-of-the-git-push)）。
+4. 需要中继指标时，在中继配置加 `backend.internal_tokens.metrics`。
+5. 有新的唯一键时才需要跑 DDL；先 `dry_run`，按计划里的 "new ingest key" 行评估整表重写。
    部署新的 `master_ingest` 先于（或同时于）DDL。
 
 **回滚：** 镜像换回 7.0.0 即可；`nuverse_schema_bundle_path` 改回 `6.4.0`。7.1.0 没有改变
-磁盘格式或节点间协议，7.0.0 能读 7.1.0 写出的所有文件。
+磁盘格式或节点间协议，7.0.0 能读 7.1.0 写出的所有文件。7.0.0 不认识的 `compact*.json` 会在该区服
+下一次同步 bundle 时、发布之前被清理。关了 `prune_stale`，或被 `prune_max_files`、`prune_min_ratio`、
+`prune_protect` 拦下时不会清理：回滚后请确认它们已消失，否则手动删除，以免与更新后的原表不一致。
 
 ## 5. 仍未处理
 
@@ -106,6 +114,12 @@ existing config files are unchanged. Every new setting is optional and defaults 
   - The Nuverse dump key is the cdnVersion.
   - Unchanged tables keep their mtime.
   - Git reconciliation backs off after a failed push.
+- **Compact exports (#216):**
+  - The JP and EN syncers (the registry) also write `compactCostume3ds.json`, the whole table as columns. JP goes from 58.6 to 8.4 MB.
+  - `compactCards.json` and `compactGachas.json` now exist for EN too. The JP ones keep their bytes, and so does every original table.
+  - The first poll after the upgrade writes them. `contentHash` changes once and `dataVersion` does not.
+  - If the registry has a memory limit, first set git's pack limits in the EN worktree ([why and how](compact-catalog-exports.md#memory-of-the-git-push)).
+  - See [compact-catalog-exports.md](compact-catalog-exports.md) for the format.
 - **DDL (#211):**
   - The master DDL is a planned, phased psql script, with `dry_run`, concurrent index builds and an advisory lock. It needs psql 10+ and must not run with `-1`.
   - `master_ingest` ignores unique indexes that are not yet valid.
@@ -117,4 +131,5 @@ existing config files are unchanged. Every new setting is optional and defaults 
 - **Dependencies (#207):** 19 minor/patch updates.
 
 **Rollback:** redeploy 7.0.0 and point `nuverse_schema_bundle_path` back at `6.4.0`. 7.1.0 changed
-no on-disk format and no node-to-node protocol.
+no on-disk format and no node-to-node protocol. 7.0.0 prunes the `compact*.json` files it does not
+know with the region's next bundle sync, before publishing. They stay when `prune_stale` is off or a guard (`prune_max_files`, `prune_min_ratio`, `prune_protect`) keeps them: check after a rollback and delete them by hand if needed.
