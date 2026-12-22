@@ -78,7 +78,8 @@ master DDL 分步执行、目录模式可以开启、客户端与鉴权的若干
 
 **回滚：** 镜像换回 7.0.0 即可；`nuverse_schema_bundle_path` 改回 `6.4.0`。7.1.0 没有改变
 磁盘格式或节点间协议，7.0.0 能读 7.1.0 写出的所有文件。7.0.0 不认识的 `compact*.json` 会在该区服
-下一次同步 bundle 时、发布之前被清理；关了 `prune_stale` 的节点要手动删除，否则它们会与更新后的原表不一致。
+下一次同步 bundle 时、发布之前被清理。关了 `prune_stale`，或被 `prune_max_files`、`prune_min_ratio`、
+`prune_protect` 拦下时不会清理：回滚后请确认它们已消失，否则手动删除，以免与更新后的原表不一致。
 
 ## 5. 仍未处理
 
@@ -131,4 +132,4 @@ existing config files are unchanged. Every new setting is optional and defaults 
 
 **Rollback:** redeploy 7.0.0 and point `nuverse_schema_bundle_path` back at `6.4.0`. 7.1.0 changed
 no on-disk format and no node-to-node protocol. 7.0.0 prunes the `compact*.json` files it does not
-know with the region's next bundle sync, before publishing. With `prune_stale` off, delete them by hand.
+know with the region's next bundle sync, before publishing. They stay when `prune_stale` is off or a guard (`prune_max_files`, `prune_min_ratio`, `prune_protect`) keeps them: check after a rollback and delete them by hand if needed.

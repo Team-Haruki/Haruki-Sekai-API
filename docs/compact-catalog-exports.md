@@ -108,8 +108,9 @@ it. A release that changes an encoding must therefore use another file name, or 
 exports deleted from the master directory so the next poll writes them again.
 
 An older release that does not know an export prunes it with the next bundle sync, before
-publishing. With pruning off (`prune_stale: false`), delete the export by hand after such a
-rollback, or it stays next to newer originals.
+publishing. It stays next to newer originals when pruning is off (`prune_stale: false`) or a
+guard keeps the file (`prune_max_files`, `prune_min_ratio`, `prune_protect`): after such a
+rollback, check that the exports are gone and delete them by hand if not.
 
 ### Memory of the git push
 
