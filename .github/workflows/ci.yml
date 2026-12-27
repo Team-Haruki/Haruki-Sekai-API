@@ -20,7 +20,7 @@ concurrency:
 jobs:
   rust:
     name: Rust
-    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@9ce637dab44626a8009b99fbca3b6ed34a23b6eb
+    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@v1
     secrets:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
@@ -107,7 +107,7 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@9ce637dab44626a8009b99fbca3b6ed34a23b6eb
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
     secrets:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
