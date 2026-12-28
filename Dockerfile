@@ -1,4 +1,4 @@
-FROM rust:1.99-alpine AS chef
+FROM rust:1.100-alpine AS chef
 RUN apk add --no-cache musl-dev \
     && cargo install cargo-chef --version 0.1.78 --locked
 WORKDIR /app
@@ -21,7 +21,7 @@ RUN cargo build --release --locked \
     --bin haruki-sekai-api --bin master_registry --bin master_ingest --bin run_ingest \
     --bin egress_relay
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk --no-cache add \
     ca-certificates=20261020-r0 \
     tzdata=2026f-r0 \
